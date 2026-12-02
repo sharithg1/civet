@@ -266,7 +266,7 @@ impl HostManager {
     }
 
     fn publish(&self, host: &Host, u: HostStateUpdate) {
-        let upgrade = {
+        let (upgrade, instance_id) = {
             let mut st = lock(&host.status);
             st.state = u.state;
             st.transport = u.transport.or(match u.state {
@@ -274,7 +274,7 @@ impl HostManager {
                 _ => st.transport,
             });
             st.rtt_ms = u.rtt_ms;
-            st.upgrade.clone()
+            (st.upgrade.clone(), st.instance_id.map(|i| i.to_string()))
         };
         self.inner.ui.host_state(HostStateEvent {
             host_id: host.id.clone(),
@@ -283,6 +283,7 @@ impl HostManager {
             rtt_ms: u.rtt_ms,
             message: u.message,
             upgrade,
+            instance_id,
         });
     }
 

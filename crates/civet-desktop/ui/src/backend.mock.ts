@@ -1121,12 +1121,16 @@ export class MockBackend implements CivetBackend {
     return h
   }
 
-  private hostState(hostId: string, e: Omit<HostStateEvent, 'hostId' | 'upgrade'>): void {
+  private hostState(
+    hostId: string,
+    e: Omit<HostStateEvent, 'hostId' | 'upgrade' | 'instanceId'>
+  ): void {
     const h = this.hosts.get(hostId)
     if (h) h.summary = { ...h.summary, state: e.state, transport: e.transport }
     this.emitter.emit<HostStateEvent>('civet://host-state', {
       hostId,
       upgrade: h?.summary.upgrade ?? null,
+      instanceId: h?.summary.instanceId ?? null,
       ...e
     })
   }

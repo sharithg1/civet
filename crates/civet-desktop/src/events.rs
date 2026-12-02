@@ -257,6 +257,11 @@ pub struct HostStateEvent {
     pub message: Option<String>,
     /// See [`HostSummary::upgrade`].
     pub upgrade: Option<DaemonUpgrade>,
+    /// The daemon instance (see [`HostSummary::instance_id`]); `None` before
+    /// the first connect. A new value means the daemon restarted and its panes
+    /// are gone, even when the host never left `connected` (a sub-second
+    /// re-bootstrap).
+    pub instance_id: Option<String>,
 }
 
 /// `civet://bootstrap-progress` steps.

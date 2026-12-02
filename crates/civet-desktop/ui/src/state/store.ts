@@ -349,7 +349,7 @@ export function onHostState(e: HostStateEvent): void {
       state: e.state,
       transport: e.transport,
       daemonVersion: upgrade?.runningVersion ?? prev?.daemonVersion ?? null,
-      instanceId: prev?.instanceId ?? null,
+      instanceId: e.instanceId ?? prev?.instanceId ?? null,
       upgrade
     },
     {
@@ -360,11 +360,16 @@ export function onHostState(e: HostStateEvent): void {
     }
   )
   if (upgrade) announceUpgrade(e.hostId)
+  // Why the instance id: a daemon that restarts and is re-bootstrapped within
+  // a second never shows a non-connected state, yet all its panes are gone.
+  const restarted =
+    e.instanceId != null && prev?.instanceId != null && e.instanceId !== prev.instanceId
+  if (restarted) dropHostPanes(e.hostId)
   // After a re-bootstrap the daemon may be a new instance with different
   // panes; re-sync whenever we come back to connected.
-  if (e.state === 'connected' && prevState && prevState !== 'connected') {
+  if (e.state === 'connected' && ((prevState && prevState !== 'connected') || restarted)) {
     void refreshHost(e.hostId)
-    if (prevState === 'reconnecting') {
+    if (prevState === 'reconnecting' && !restarted) {
       pushToast(
         { kind: 'info', title: `Reconnected to ${prev?.label ?? e.hostId} · sessions resumed` },
         3200
@@ -688,6 +693,25 @@ async function refreshPanes(hostId: string): Promise<void> {
       for (const pane of tabPanes(tab)) if (!map[pane]) removePaneEverywhere(hostId, pane)
     }
   }
+}
+
+/**
+ * The host's daemon restarted: none of its panes exist any more. Drop them
+ * and their tab leaves now (file tabs stay) rather than after the re-list.
+ * Why: a new daemon numbers its panes from 1 again, so a leftover leaf would
+ * claim the next new pane with the same id and openPaneInTab would open no tab.
+ */
+function dropHostPanes(hostId: string): void {
+  const stale = new Set<PaneId>(Object.values(get().panes[hostId] ?? {}).map((p) => p.id))
+  for (const [key, ws] of Object.entries(get().workspaces)) {
+    if (!key.startsWith(`${hostId}\u0000`)) continue
+    for (const tab of ws.tabs) for (const pane of tabPanes(tab)) stale.add(pane)
+  }
+  for (const pane of stale) removePaneEverywhere(hostId, pane)
+  for (const key of [...setupPanes.keys()]) {
+    if (key.startsWith(`${hostId}\u0000`)) setupPanes.delete(key)
+  }
+  set((s) => ({ panes: { ...s.panes, [hostId]: {} } }))
 }
 
 // ── Hosts ─────────────────────────────────────────────────────────────────
