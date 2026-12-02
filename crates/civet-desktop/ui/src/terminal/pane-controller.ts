@@ -29,6 +29,7 @@ import {
   pasteFileName
 } from './file-drop'
 import { attachWebgl, type WebglHandle } from './webgl'
+import { purgeDisposedDecorations } from './decoration-leak'
 import { FileResolver, type FileLink, fileLinkProvider, webLinkProvider } from './file-links'
 import type { HostFile } from '../types'
 
@@ -122,6 +123,10 @@ export class PaneController {
     this.term.loadAddon(new Unicode11Addon())
     this.term.unicode.activeVersion = '11'
     this.term.loadAddon(this.search)
+    // Each search (ours, or the addon re-highlighting as output arrives)
+    // disposes the previous highlights; xterm can keep painting some of them.
+    const d0 = this.search.onAfterSearch(() => this.purgeFindHighlights())
+    this.cleanups.push(() => d0.dispose())
     this.term.open(container)
     this.webgl = attachWebgl(this.term, (reason) => this.cb.onRenderer('dom', reason))
     if (this.webgl.active) this.cb.onRenderer('webgl')
@@ -339,7 +344,13 @@ export class PaneController {
   /** Drop the find highlights; the selected match stays selected (Cmd+C). */
   clearFind(): void {
     this.search.clearDecorations()
+    purgeDisposedDecorations(this.term)
     this.repaintAfterFind()
+  }
+
+  /** Erase highlights xterm left painted after disposing them (see decoration-leak). */
+  private purgeFindHighlights(): void {
+    if (purgeDisposedDecorations(this.term) > 0) this.repaintAfterFind()
   }
 
   // The DOM renderer keeps painting a disposed highlight's background until
