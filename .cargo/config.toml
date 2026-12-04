@@ -1,5 +1,5 @@
 [alias]
-# Fast check of everything except the Tauri desktop crate.
-check-core = "check --workspace --exclude civet-desktop --all-targets"
-test-core = "test --workspace --exclude civet-desktop"
-clippy-core = "clippy --workspace --exclude civet-desktop --all-targets -- -D warnings"
+# Fast check of everything except the GPUI desktop app (macOS only).
+check-core = "check --workspace --exclude civet-app --all-targets"
+test-core = "test --workspace --exclude civet-app"
+clippy-core = "clippy --workspace --exclude civet-app --all-targets -- -D warnings"

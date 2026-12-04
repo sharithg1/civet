@@ -197,9 +197,9 @@ pub fn decode_all(msg: &[u8]) -> Result<Vec<(RecordHeader, &[u8])>, DecodeError>
 mod tests {
     use super::*;
 
-    /// Shared with `ui/src/terminal/records.fixture.test.ts`: both sides must
-    /// produce/parse exactly these bytes.
-    const FIXTURE: &str = include_str!("../../civet-desktop/ui/src/terminal/records.fixture.json");
+    /// The record bytes of docs/INTERFACES.md 6.2: encoding must produce,
+    /// and decoding parse, exactly these.
+    const FIXTURE: &str = include_str!("../testdata/records.fixture.json");
 
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]

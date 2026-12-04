@@ -146,7 +146,7 @@ impl BinarySource {
     }
 
     /// Like [`BinarySource::from_env`] with an explicit bundled resource dir
-    /// (e.g. Tauri's resource directory) searched first.
+    /// (e.g. the app bundle's `Contents/Resources`) searched first.
     pub fn with_bundled(bundled: Option<PathBuf>) -> Self {
         let mut chain = Vec::new();
         if let Some(d) = bundled.filter(|d| d.is_dir()) {

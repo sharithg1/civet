@@ -1,11 +1,11 @@
 <h1 align="center">
-  <img src="crates/civet-desktop/icons/icon.png" alt="Civet" width="64" valign="middle" /> Civet
+  <img src="crates/civet-app/assets/civet-icon.png" alt="Civet" width="64" valign="middle" /> Civet
 </h1>
 
 <p align="center">
   <a href="https://github.com/sharithg1/civet/releases/latest"><img src="https://img.shields.io/github/v/release/sharithg1/civet?style=flat&color=08C" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/macOS%20app%20%C2%B7%20Linux%20hosts-4493F8?style=flat" alt="macOS app, Linux hosts" />
-  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri-orange?style=flat" alt="Built with Rust and Tauri" />
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-orange?style=flat" alt="Built with Rust and GPUI" />
 </p>
 
 <p align="center">

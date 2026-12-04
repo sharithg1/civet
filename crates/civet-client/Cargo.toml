@@ -7,8 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Shared by the Tauri app (crates/civet-desktop) and the GPUI app
-# (crates/civet-app); no UI toolkit dependency, so it builds and tests fast.
+# The desktop app's client core (used by crates/civet-app); no UI toolkit
+# dependency, so it builds and tests fast.
 
 [dependencies]
 civet-proto.workspace = true

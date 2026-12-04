@@ -155,16 +155,27 @@ async fn local_mode_quic_then_stdio_tunnel() {
 
 /// The packaged app's Local path: `SshConnector::new` with the app's resource
 /// dir finds the bundled `civet-dist/civetd-<this triple>` (no CIVET_CIVETD,
-/// no local_civetd) and bootstraps it. Uses `CIVET_TEST_RESOURCES` (e.g.
-/// `target/release/bundle/macos/Civet.app/Contents/Resources`) or the
-/// `crates/civet-desktop` dir, whose `civet-dist/` `scripts/build-remote.sh
-/// --bundle` fills.
+/// no local_civetd) and bootstraps it. Uses `CIVET_TEST_RESOURCES/civet-dist`
+/// (e.g. `target/bundle/Civet.app/Contents/Resources`) or else
+/// `target/civet-dist-bundle`, which `scripts/build-remote.sh --bundle`
+/// fills.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs bundled daemons (scripts/build-remote.sh --bundle)"]
 async fn local_mode_uses_the_bundled_civetd() {
-    let resources = std::env::var_os("CIVET_TEST_RESOURCES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    // A resource dir holding `civet-dist`: the given one, or a temporary one
+    // linking it to `target/civet-dist-bundle`.
+    let linked = tempfile::tempdir().unwrap();
+    let resources = match std::env::var_os("CIVET_TEST_RESOURCES") {
+        Some(r) => PathBuf::from(r),
+        None => {
+            let built = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/civet-dist-bundle")
+                .canonicalize()
+                .expect("run scripts/build-remote.sh --bundle first");
+            std::os::unix::fs::symlink(built, linked.path().join("civet-dist")).unwrap();
+            linked.path().to_path_buf()
+        }
+    };
     let dist = resources.join("civet-dist");
     let bundled = civet_client::connect::bundled_local_civetd(&dist).unwrap_or_else(|| {
         panic!(

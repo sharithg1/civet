@@ -73,8 +73,6 @@ prepare_tree() { # <dir> <version>
     rsync -a --exclude /target --exclude .git --exclude node_modules --exclude .claude ./ "$dir/"
     if [ "$v" != "$v_n" ]; then
         sed -i '' "s/^version = \"$v_n\"$/version = \"$v\"/" "$dir/Cargo.toml"
-        local conf="$dir/crates/civet-desktop/tauri.conf.json"
-        if [ -f "$conf" ]; then sed -i '' "s/^  \"version\": \"$v_n\"/  \"version\": \"$v\"/" "$conf"; fi
         (cd "$dir" && cargo update --workspace --offline -q)
     fi
     local app_rs="$dir/crates/civet-app/src/app.rs"

@@ -7,16 +7,14 @@ members = [
     "crates/civet-session",
     "crates/civetd",
     "crates/civet-client",
-    "crates/civet-desktop",
     "crates/civet-app",
     # Hardening / end-to-end harness (impairment proxy, resume, throughput,
     # memory). Not a default member: `cargo test -p civet-e2e`.
     "tests/e2e",
 ]
-# civet-desktop pulls in Tauri (hundreds of crates + webview bindings) and
-# civet-app pulls in GPUI. Keep both out of the default build so `cargo check`
-# / `cargo test` at the root stay fast for the daemon/transport crates. Build
-# them explicitly with `cargo check -p civet-desktop` / `-p civet-app`.
+# civet-app (the desktop app) pulls in GPUI. Keep it out of the default
+# build so `cargo check` / `cargo test` at the root stay fast for the
+# daemon/transport crates. Build it explicitly with `cargo check -p civet-app`.
 default-members = [
     "crates/civet-proto",
     "crates/civet-transport",
@@ -40,7 +38,7 @@ civet-transport = { path = "crates/civet-transport" }
 civet-term = { path = "crates/civet-term" }
 civet-session = { path = "crates/civet-session" }
 civet-client = { path = "crates/civet-client" }
-# civet-desktop uses only the client-side `bootstrap` module.
+# The clients (civet-client, civet-app) use only the client-side `bootstrap` module.
 civetd = { path = "crates/civetd", default-features = false }
 
 # --- async runtime ---
@@ -87,23 +85,6 @@ notify = "8.2.0"
 dirs = "7.0.0"
 # Host stats (CPU / memory / disks / network / processes) on Linux and macOS.
 sysinfo = { version = "0.39.6", default-features = false, features = ["system", "disk", "network"] }
-
-# --- desktop (only used by civet-desktop, which is not a default member) ---
-tauri = { version = "2.12.4", features = [] }
-tauri-build = { version = "2.7.3", features = [] }
-tauri-plugin-notification = "2.7.0"
-tauri-plugin-dialog = "=2.7.3"
-# In-app updates. It needs zip ^4 (Windows only, never built here), and every
-# zip 4.x is yanked: Cargo.lock pins the yanked 4.6.1, which a locked build
-# accepts. A full `cargo update` fails to resolve until the plugin moves on.
-tauri-plugin-updater = "2.14.0"
-# macOS wake notification (NSWorkspaceDidWakeNotification) and the
-# clipboard (NSPasteboard, OSC 52 / Cmd+C); already in the
-# graph via tao/wry, only features are added.
-objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSString"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSPasteboard"] }
-block2 = "0.6.2"
 
 # --- GPUI app (only used by civet-app, which is not a default member) ---
 # GPUI comes from the `gpui-pre-*` crates.io snapshots of Zed's crates, the

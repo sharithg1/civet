@@ -1,7 +1,7 @@
 //! HostManager: one [`ClientSession`] per host, the per-host event task
 //! (screen updates → pane views, daemon events → UI, link state → host
 //! state with the 1 s "reconnecting" rule, automatic re-bootstrap), and the
-//! logic behind every command. Independent of Tauri: the app plugs in a
+//! logic behind every command. Independent of the UI: the app plugs in a
 //! [`UiEvents`] and a [`Connector`]; tests plug in recorders and an
 //! in-process daemon.
 

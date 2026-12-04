@@ -7,8 +7,7 @@
 # The one source is [workspace.package] version in the root Cargo.toml,
 # inherited by every crate (civetd and the GPUI app alike; the app refuses
 # daemons built from another version). scripts/bundle.sh writes it into
-# Civet.app's Info.plist. While the Tauri app's crates/civet-desktop/
-# tauri.conf.json still exists, its "version" must agree too.
+# Civet.app's Info.plist.
 # Used by scripts/release.sh, scripts/bundle.sh and the release workflow.
 set -euo pipefail
 
@@ -24,14 +23,6 @@ cv=$(awk '
 [ -n "$cv" ] || { echo "error: no version in Cargo.toml [workspace.package]" >&2; exit 1; }
 
 status=0
-tauri_conf=crates/civet-desktop/tauri.conf.json
-if [ -f "$tauri_conf" ]; then
-    tv=$(sed -n 's/^  "version": *"\([^"]*\)".*/\1/p' "$tauri_conf" | head -n1)
-    if [ "$cv" != "$tv" ]; then
-        echo "error: Cargo.toml version $cv != $tauri_conf version ${tv:-(none)}" >&2
-        status=1
-    fi
-fi
 if [ $# -gt 0 ] && [ "$cv" != "${1#v}" ]; then
     echo "error: tag $1 does not match Cargo.toml ($cv);" \
         "run scripts/release.sh ${1#v} and tag that commit" >&2

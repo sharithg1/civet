@@ -28,7 +28,6 @@ Run only the groups that match what changed, and fix failures before going on:
 | --- | --- |
 | any Rust | `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` |
 | Rust behaviour | `cargo nextest run --workspace --all-features --locked` (falls back to `cargo test` if nextest is missing) |
-| `crates/civet-desktop/ui` | in that dir: `pnpm typecheck`, `pnpm lint`, `pnpm test` |
 | versions | `scripts/check-version.sh` |
 
 If a check can't be run here (no toolchain, too slow, needs a real

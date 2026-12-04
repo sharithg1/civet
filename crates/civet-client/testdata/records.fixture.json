@@ -1,5 +1,5 @@
 {
-  "description": "Shared binary channel record fixture (docs/INTERFACES.md 6.2). Checked by src/records.rs (Rust) and records.fixture.test.ts (UI). payload is UTF-8 text.",
+  "description": "Shared binary channel record fixture (docs/INTERFACES.md 6.2). Checked by civet-client src/records.rs. payload is UTF-8 text.",
   "records": [
     {
       "kind": 1,

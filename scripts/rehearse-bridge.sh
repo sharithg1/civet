@@ -88,10 +88,6 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
     if [ "$version" != "$workspace_version" ]; then
         echo "(building it as $version, newer than the Tauri app's $from)"
         sed -i '' "s/^version = \"$workspace_version\"$/version = \"$version\"/" "$src/Cargo.toml"
-        conf="$src/crates/civet-desktop/tauri.conf.json"
-        if [ -f "$conf" ]; then
-            sed -i '' "s/^  \"version\": \"$workspace_version\"/  \"version\": \"$version\"/" "$conf"
-        fi
         (cd "$src" && cargo update --workspace --offline -q)
     fi
     if ! grep -q 'updater::init(cx)' "$src/crates/civet-app/src/app.rs"; then

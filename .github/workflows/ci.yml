@@ -27,14 +27,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Cargo.toml and tauri.conf.json versions agree
+      - name: Cargo.toml and the app bundle's versions agree
         run: scripts/check-version.sh
       - name: Rust (rust-toolchain.toml)
         run: rustup toolchain install
       - run: cargo fmt --all --check
 
-  # The whole workspace, including the Tauri desktop crate (macOS-only app)
-  # and the civet-e2e hardening harness. The one macOS job: GitHub's hosted
+  # The whole workspace, including the desktop app (civet-app, GPUI,
+  # macOS-only) and the civet-e2e hardening harness. The one macOS job: GitHub's hosted
   # macOS runners are scarce, and a job that waits too long for one is
   # cancelled, so CI asks for a single runner.
   #
@@ -69,8 +69,8 @@ jobs:
         run: cargo test --doc --workspace --all-features --locked
 
   # civetd runs on Linux remotes: build and test everything but the desktop
-  # apps there too (Tauri on Linux would need webkit2gtk, the GPUI app its
-  # Linux platform deps; neither is shipped for Linux).
+  # app there too (GPUI on Linux would need its Linux platform deps; the app
+  # is not shipped for Linux).
   rust-linux:
     name: clippy + test (Linux, daemon crates)
     runs-on: ubuntu-latest
@@ -83,33 +83,13 @@ jobs:
         with:
           tool: nextest@0.9
       - name: clippy
-        run: cargo clippy --workspace --exclude civet-desktop --exclude civet-app --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --workspace --exclude civet-app --all-targets --all-features --locked -- -D warnings
       - name: test
         id: test
         env:
           CIVETD_BIN: ${{ github.workspace }}/target/debug/civetd
-        run: cargo nextest run --profile ci --workspace --exclude civet-desktop --exclude civet-app --all-features --locked
+        run: cargo nextest run --profile ci --workspace --exclude civet-app --all-features --locked
       - name: doctests
         if: ${{ !cancelled() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure') }}
-        run: cargo test --doc --workspace --exclude civet-desktop --exclude civet-app --all-features --locked --no-fail-fast
+        run: cargo test --doc --workspace --exclude civet-app --all-features --locked --no-fail-fast
 
-  ui:
-    name: desktop UI (typecheck, lint, test)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: crates/civet-desktop/ui
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.18.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: crates/civet-desktop/ui/pnpm-lock.yaml
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm lint
-      - run: pnpm test
