@@ -1,0 +1,620 @@
+//! App.tsx: the main window's root. Cursor-style columns: the sidebar and
+//! the right panel run the full height with their own header rows; the main
+//! column stacks the title bar (tabs), the workspace and the status bar.
+//! Over them: settings, the connect dialog, the confirm dialog, the toasts.
+//! With no host yet, the connect screen fills the window instead.
+//!
+//! The global shortcuts (`useShortcuts`) are actions bound in the
+//! `Workspace` key context (this view's; see `keymap`). A handler that
+//! doesn't apply calls `cx.propagate()`, so the key reaches the focused
+//! terminal as it would in the Tauri app.
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Subscription, Window, div, px,
+};
+use kit::panel_resize::{self, Edge, ResizeDrag};
+
+use super::confirm::ConfirmView;
+use super::connect_screen::ConnectScreen;
+use super::placeholders;
+use super::status_bar::StatusBar;
+use super::title_bar::TitleBar;
+use super::toasts::ToastsView;
+use super::workspace::WorkspaceView;
+use crate::actions::*;
+use crate::app_state::AppState;
+use crate::keymap::{WORKSPACE, option_shortcut_applies};
+use crate::logic::pane_tree::SplitDirection;
+use crate::models::layout::{AddProjectRequest, NewWorktreeRequest, SettingsPage};
+use crate::models::prefs::{AgentKind, PrefValues, clamp_right_panel_width, clamp_sidebar_width};
+use crate::theme::ActivePalette as _;
+
+/// A panel edge being dragged, and the width it has reached.
+#[derive(Debug, Clone, Copy)]
+struct PanelDrag {
+    drag: ResizeDrag,
+    width: f32,
+}
+
+/// The main window's root view.
+pub struct RootView {
+    state: AppState,
+    title_bar: Entity<TitleBar>,
+    workspace: Entity<WorkspaceView>,
+    status_bar: Entity<StatusBar>,
+    toasts: Entity<ToastsView>,
+    confirm: Entity<ConfirmView>,
+    /// While the connect screen shows (dropped when it closes: the form
+    /// starts empty each time, as the React component remounts).
+    connect: Option<Entity<ConnectScreen>>,
+    resize: Option<PanelDrag>,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl std::fmt::Debug for RootView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RootView").finish_non_exhaustive()
+    }
+}
+
+impl RootView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state = AppState::global(cx).clone();
+        let toaster = state.toaster.clone();
+        let subs = vec![
+            cx.observe(&state.layout, |_, _, cx| cx.notify()),
+            cx.observe(&state.store, |_, _, cx| cx.notify()),
+            cx.observe(&state.prefs, |_, _, cx| cx.notify()),
+            // Native notifications only while no window is focused; back in
+            // focus, catch up on what changed (store.ts's focus listener).
+            cx.observe_window_activation(window, |_, window, cx| {
+                let focused = window.is_window_active();
+                AppState::global(cx).clone().set_window_focused(focused, cx);
+            }),
+        ];
+        state.client.focused.store(
+            window.is_window_active(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Self {
+            title_bar: cx.new(TitleBar::new),
+            workspace: cx.new(WorkspaceView::new),
+            status_bar: cx.new(StatusBar::new),
+            toasts: cx.new(|cx| ToastsView::new(toaster, cx)),
+            confirm: cx.new(ConfirmView::new),
+            connect: None,
+            resize: None,
+            focus: cx.focus_handle(),
+            state,
+            _subs: subs,
+        }
+    }
+
+    pub fn workspace(&self) -> &Entity<WorkspaceView> {
+        &self.workspace
+    }
+
+    pub fn connect_screen(&self) -> Option<&Entity<ConnectScreen>> {
+        self.connect.as_ref()
+    }
+
+    /// App.tsx's `overlay`: an open dialog (`[role=dialog]`).
+    fn overlay(&self, cx: &App) -> bool {
+        let l = self.state.layout.read(cx);
+        l.show_connect
+            || l.switcher_open
+            || l.confirm.is_some()
+            || l.new_worktree.is_some()
+            || l.add_project.is_some()
+            || l.remove_worktree.is_some()
+    }
+
+    fn has_hosts(&self, cx: &App) -> bool {
+        !self.state.store.read(cx).host_order.is_empty()
+    }
+
+    /// The active worktree, when the ⌘ tab actions apply (not while it is
+    /// being removed).
+    fn tab_target(&self, cx: &App) -> Option<(String, String)> {
+        let s = self.state.store.read(cx);
+        let a = s.active.as_ref()?;
+        (!s.is_removing(&a.host_id, &a.worktree)).then(|| (a.host_id.clone(), a.worktree.clone()))
+    }
+
+    /// The active worktree, on a connected host.
+    fn connected_target(&self, cx: &App) -> Option<(String, String)> {
+        let s = self.state.store.read(cx);
+        let a = s.active.as_ref()?;
+        s.is_connected(&a.host_id)
+            .then(|| (a.host_id.clone(), a.worktree.clone()))
+    }
+
+    /// ⌘ actions after ⌘, : nothing while a dialog or settings is open.
+    fn blocked(&self, cx: &App) -> bool {
+        self.overlay(cx) || self.state.layout.read(cx).settings.is_some()
+    }
+
+    // ── Actions ─────────────────────────────────────────────────────────
+
+    fn on_send_prompt(&mut self, _: &SendPrompt, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_hosts(cx) {
+            return cx.propagate();
+        }
+        self.state.layout.update(cx, |l, cx| {
+            l.set_switcher_open(false, cx);
+            l.set_settings(None, cx);
+        });
+        // TODO(merge): views::prompt_dialog (Phase 6) — `openSendPrompt()`.
+    }
+
+    fn on_toggle_switcher(&mut self, _: &ToggleSwitcher, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_hosts(cx) {
+            return cx.propagate();
+        }
+        self.state.layout.update(cx, |l, cx| {
+            let open = !l.switcher_open;
+            l.set_switcher_open(open, cx);
+            l.set_settings(None, cx);
+        });
+    }
+
+    fn on_add_project(&mut self, _: &AddProject, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay(cx) {
+            return cx.propagate();
+        }
+        self.state.layout.update(cx, |l, cx| {
+            l.set_add_project(Some(AddProjectRequest { host_id: None }), cx);
+            l.set_settings(None, cx);
+        });
+    }
+
+    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.layout.update(cx, |l, cx| {
+            let page = if l.settings.is_some() {
+                None
+            } else {
+                Some(SettingsPage::General)
+            };
+            l.set_settings(page, cx);
+        });
+    }
+
+    fn on_new_terminal(&mut self, _: &NewTerminal, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((h, w)) = self.tab_target(cx).filter(|_| !self.blocked(cx)) else {
+            return cx.propagate();
+        };
+        self.state
+            .store
+            .update(cx, |s, cx| s.new_terminal_tab(&h, &w, None, cx))
+            .detach();
+    }
+
+    fn split(&mut self, dir: SplitDirection, cx: &mut Context<Self>) {
+        if self.blocked(cx) || self.tab_target(cx).is_none() {
+            return cx.propagate();
+        }
+        self.state
+            .store
+            .update(cx, |s, cx| s.split_focused(dir, cx))
+            .detach();
+    }
+
+    fn on_close_focused(&mut self, _: &CloseFocused, _: &mut Window, cx: &mut Context<Self>) {
+        if self.blocked(cx) || self.tab_target(cx).is_none() {
+            return cx.propagate();
+        }
+        let has_tab = {
+            let s = self.state.store.read(cx);
+            s.active_workspace().and_then(|w| w.active()).is_some()
+        };
+        if !has_tab {
+            return cx.propagate();
+        }
+        self.state.store.update(cx, |s, cx| s.close_focused(cx));
+    }
+
+    /// The ⌥ shortcuts: only when the keystroke doesn't compose a character
+    /// and nothing modal is open; `run` returns false when it doesn't apply.
+    fn option(
+        &mut self,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Self, &mut Context<Self>) -> bool,
+    ) {
+        if self.blocked(cx) || !option_shortcut_applies(cx) || !run(self, cx) {
+            cx.propagate();
+        }
+    }
+
+    fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        let layout = self.state.layout.clone();
+        let (switcher, settings) = {
+            let l = layout.read(cx);
+            (l.switcher_open, l.settings.is_some())
+        };
+        if switcher {
+            layout.update(cx, |l, cx| l.set_switcher_open(false, cx));
+        } else if settings && !self.overlay(cx) {
+            layout.update(cx, |l, cx| l.set_settings(None, cx));
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn on_paste_as_file(&mut self, _: &PasteAsFile, _: &mut Window, cx: &mut Context<Self>) {
+        // A focused terminal pane handles it first (terminal::view); here
+        // nothing that can took it.
+        self.state.toaster.info(
+            cx,
+            "Paste as File works in a terminal pane",
+            std::time::Duration::from_millis(3200),
+        );
+    }
+
+    // ── Panel resizing ──────────────────────────────────────────────────
+
+    fn begin_resize(&mut self, edge: Edge, e: &MouseDownEvent, cx: &mut Context<Self>) {
+        let prefs = self.state.prefs.read(cx).get();
+        if e.click_count >= 2 {
+            // Double click: back to the default width.
+            let d = PrefValues::default();
+            self.state.prefs.update(cx, |p, cx| {
+                p.update(cx, |v| match edge {
+                    Edge::Right => v.sidebar_width = d.sidebar_width,
+                    _ => v.right_panel_width = d.right_panel_width,
+                })
+            });
+            return;
+        }
+        let width = match edge {
+            Edge::Right => prefs.sidebar_width_px(),
+            _ => prefs.right_panel_width_px(),
+        } as f32;
+        self.resize = Some(PanelDrag {
+            drag: ResizeDrag::begin(edge, e.position, width),
+            width,
+        });
+        cx.notify();
+    }
+
+    fn move_resize(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(r) = &mut self.resize else { return };
+        let w = f64::from(r.drag.size_at(e.position));
+        r.width = match r.drag.edge() {
+            Edge::Right => clamp_sidebar_width(w),
+            _ => clamp_right_panel_width(w),
+        } as f32;
+        cx.notify();
+    }
+
+    fn end_resize(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.resize.take() else { return };
+        let w = f64::from(r.width);
+        self.state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| match r.drag.edge() {
+                Edge::Right => v.sidebar_width = w,
+                _ => v.right_panel_width = w,
+            })
+        });
+        cx.notify();
+    }
+
+    fn panel_width(&self, edge: Edge, cx: &App) -> f32 {
+        if let Some(r) = self.resize.filter(|r| r.drag.edge() == edge) {
+            return r.width;
+        }
+        let prefs = self.state.prefs.read(cx).get();
+        (match edge {
+            Edge::Right => prefs.sidebar_width_px(),
+            _ => prefs.right_panel_width_px(),
+        }) as f32
+    }
+
+    fn resize_handle(&self, edge: Edge, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.resize.is_some_and(|r| r.drag.edge() == edge);
+        let this = cx.entity().downgrade();
+        let id = if edge == Edge::Right {
+            "sidebar-resize"
+        } else {
+            "right-panel-resize"
+        };
+        let label = if edge == Edge::Right {
+            "Resize sidebar"
+        } else {
+            "Resize right panel"
+        };
+        let h = panel_resize::handle(
+            id,
+            edge,
+            active,
+            cx.palette().border_strong,
+            move |e, _, cx| {
+                let _ = this.update(cx, |v, cx| v.begin_resize(edge, e, cx));
+            },
+        )
+        .top_0()
+        .bottom_0()
+        .tooltip(super::chrome::tooltip(label));
+        let half = panel_resize::HANDLE / 2.;
+        if edge == Edge::Right {
+            h.right(-half).into_any_element()
+        } else {
+            h.left(-half).into_any_element()
+        }
+    }
+
+    // ── Rendering ───────────────────────────────────────────────────────
+
+    fn sync_connect(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match (show, &self.connect) {
+            (true, None) => {
+                let view = cx.new(|cx| ConnectScreen::new(window, cx));
+                view.update(cx, |v, cx| v.focus_input(window, cx));
+                self.connect = Some(view);
+            }
+            (false, Some(_)) => self.connect = None,
+            _ => {}
+        }
+    }
+
+    fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = cx.palette().clone();
+        let width = self.panel_width(Edge::Right, cx);
+        div()
+            .id("sidebar")
+            .relative()
+            .flex_none()
+            .h_full()
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(p.border)
+            .bg(p.sidebar)
+            .child(self.resize_handle(Edge::Right, cx))
+            .child(placeholders::sidebar_top(window, cx))
+            .child(placeholders::sidebar_body(cx))
+            .into_any_element()
+    }
+
+    fn right_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = cx.palette().clone();
+        let width = self.panel_width(Edge::Left, cx);
+        let folder = {
+            let s = self.state.store.read(cx);
+            s.active
+                .as_ref()
+                .is_some_and(|a| s.is_folder_worktree(&a.host_id, &a.worktree))
+        };
+        div()
+            .id("right-panel")
+            .relative()
+            .flex_none()
+            .min_h_0()
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(p.border)
+            .bg(p.background)
+            .child(self.resize_handle(Edge::Left, cx))
+            .child(placeholders::right_panel_top(folder, cx))
+            .child(placeholders::right_panel_body(cx))
+            .into_any_element()
+    }
+}
+
+impl Focusable for RootView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for RootView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.palette().clone();
+        let (show_connect, sidebar_open, right_open, settings) = {
+            let l = self.state.layout.read(cx);
+            (
+                l.show_connect,
+                l.sidebar_open,
+                l.right_panel_open,
+                l.settings.is_some(),
+            )
+        };
+        let hosts = self.has_hosts(cx);
+        self.sync_connect(show_connect, window, cx);
+        // Keys need a focused element on the root's path to reach the
+        // Workspace bindings (no pane yet, a dialog just closed).
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
+        let root = div()
+            .id("root")
+            .key_context(WORKSPACE)
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .font_family(kit::theme::UI_FONT)
+            .text_size(kit::theme::text::SM)
+            .line_height(kit::theme::text::SM_LINE)
+            .text_color(p.body)
+            .bg(p.background)
+            .on_action(cx.listener(Self::on_send_prompt))
+            .on_action(cx.listener(Self::on_toggle_switcher))
+            .on_action(cx.listener(Self::on_add_project))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_new_terminal))
+            .on_action(
+                cx.listener(|this, _: &SplitRight, _, cx| this.split(SplitDirection::Row, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SplitDown, _, cx| this.split(SplitDirection::Column, cx)),
+            )
+            .on_action(cx.listener(Self::on_close_focused))
+            .on_action(cx.listener(|this, _: &PreviousWorktree, _, cx| {
+                this.option(cx, |this, cx| {
+                    this.state
+                        .store
+                        .update(cx, |s, cx| s.select_previous_worktree(cx));
+                    true
+                })
+            }))
+            .on_action(cx.listener(|this, _: &NextWorktreeInList, _, cx| {
+                this.option(cx, |this, cx| {
+                    this.state.store.update(cx, |s, cx| s.cycle_worktree(1, cx));
+                    true
+                })
+            }))
+            .on_action(cx.listener(|this, _: &PrevWorktreeInList, _, cx| {
+                this.option(cx, |this, cx| {
+                    this.state
+                        .store
+                        .update(cx, |s, cx| s.cycle_worktree(-1, cx));
+                    true
+                })
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.option(cx, |this, cx| {
+                    this.state.layout.update(cx, |l, cx| l.toggle_sidebar(cx));
+                    true
+                })
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
+                this.option(cx, |this, cx| {
+                    this.state
+                        .layout
+                        .update(cx, |l, cx| l.toggle_right_panel(cx));
+                    true
+                })
+            }))
+            .on_action(cx.listener(|this, a: &ActivateTab, _, cx| {
+                let i = a.0;
+                this.option(cx, |this, cx| {
+                    if this.state.store.read(cx).active.is_none() {
+                        return false;
+                    }
+                    this.state
+                        .store
+                        .update(cx, |s, cx| s.activate_tab_index(i, cx));
+                    true
+                })
+            }))
+            .on_action(cx.listener(|this, _: &NewWorktree, _, cx| {
+                this.option(cx, |this, cx| {
+                    let Some((host_id, wt)) = this.connected_target(cx) else {
+                        return false;
+                    };
+                    let repo = this
+                        .state
+                        .store
+                        .read(cx)
+                        .worktree(&host_id, &wt)
+                        .map(|w| w.repo.0.clone());
+                    this.state.layout.update(cx, |l, cx| {
+                        l.set_new_worktree(Some(NewWorktreeRequest { host_id, repo }), cx)
+                    });
+                    true
+                })
+            }))
+            .on_action(cx.listener(|this, _: &OptionTerminal, _, cx| {
+                this.option(cx, |this, cx| {
+                    let Some((h, w)) = this.connected_target(cx) else {
+                        return false;
+                    };
+                    this.state
+                        .store
+                        .update(cx, |s, cx| s.new_terminal_tab(&h, &w, None, cx))
+                        .detach();
+                    true
+                })
+            }))
+            .on_action(cx.listener(|this, _: &NewClaudeTab, _, cx| {
+                this.option(cx, |this, cx| this.agent_tab(AgentKind::Claude, cx))
+            }))
+            .on_action(cx.listener(|this, _: &NewCodexTab, _, cx| {
+                this.option(cx, |this, cx| this.agent_tab(AgentKind::Codex, cx))
+            }))
+            .on_action(cx.listener(Self::on_dismiss))
+            .on_action(cx.listener(Self::on_paste_as_file))
+            // The Edit menu's Copy / Paste / Select All reach a terminal
+            // pane as its own actions.
+            .on_action(|_: &gpui_component::input::Copy, window, cx| {
+                window.dispatch_action(Box::new(crate::terminal::view::Copy), cx)
+            })
+            .on_action(|_: &gpui_component::input::Paste, window, cx| {
+                window.dispatch_action(Box::new(crate::terminal::view::Paste), cx)
+            })
+            .on_action(|_: &gpui_component::input::SelectAll, window, cx| {
+                window.dispatch_action(Box::new(crate::terminal::view::SelectAll), cx)
+            })
+            .when(self.resize.is_some(), |d| {
+                d.cursor_col_resize()
+                    .on_mouse_move(
+                        cx.listener(|this, e: &MouseMoveEvent, _, cx| this.move_resize(e, cx)),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.end_resize(cx)),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.end_resize(cx)),
+                    )
+            });
+
+        if show_connect && !hosts {
+            // First run: the connect screen, with the title row still
+            // draggable above the card.
+            let drag = kit::chrome::WindowDrag::new().apply(
+                div()
+                    .id("connect-drag")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(40.)),
+            );
+            return root
+                .children(self.connect.clone())
+                .child(drag)
+                .child(self.toasts.clone())
+                .into_any_element();
+        }
+
+        root.flex()
+            .when(sidebar_open, |d| d.child(self.sidebar(window, cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.title_bar.clone())
+                    .child(self.workspace.clone())
+                    .child(self.status_bar.clone()),
+            )
+            .when(right_open, |d| d.child(self.right_panel(cx)))
+            .when(settings, |d| d.child(placeholders::settings(cx)))
+            .children(self.connect.clone())
+            .child(self.confirm.clone())
+            .child(self.toasts.clone())
+            .into_any_element()
+    }
+}
+
+impl RootView {
+    fn agent_tab(&mut self, kind: AgentKind, cx: &mut Context<Self>) -> bool {
+        let Some((h, w)) = self.connected_target(cx) else {
+            return false;
+        };
+        self.state
+            .store
+            .update(cx, |s, cx| s.new_agent_tab(&h, &w, kind, cx))
+            .detach();
+        true
+    }
+}

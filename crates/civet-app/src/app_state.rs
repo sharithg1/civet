@@ -134,11 +134,7 @@ impl AppState {
             UiEvent::Clipboard(e) => s.on_clipboard(e, cx),
             UiEvent::Ports(e) => s.on_ports(e, cx),
             UiEvent::Forwards(e) => s.on_forwards(e, cx),
-            UiEvent::Notify { title, body } => {
-                // TODO(merge): notifications — the native notification
-                // (src/notifications.rs) for an unfocused window.
-                tracing::info!(%title, %body, "notify");
-            }
+            UiEvent::Notify { title, body } => crate::notifications::show(&title, &body, cx),
         });
     }
 }

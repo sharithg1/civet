@@ -46,6 +46,7 @@ use civet_proto::{AgentStatus, PaneId, PaneInfo, PullRequestInfo, TermSize, Work
 use civet_transport::TransportKind;
 use gpui::{Context, Entity, EventEmitter};
 
+pub use self::hosts::target_host_id;
 pub use self::sync::PR_REFRESH;
 pub use self::worktrees::{AgentChoice, CreateWorktree, MAX_BRANCH_SUFFIX};
 use super::layout::Layout;
@@ -499,6 +500,23 @@ impl Store {
         self.pull_requests
             .get(&wt_key(host_id, &wt.repo.0))?
             .get(branch)
+    }
+
+    /// "Later" on the upgrade banner: hides it until another version pair.
+    pub fn dismiss_upgrade(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        let Some(u) = self.hosts.get(host_id).and_then(|h| h.upgrade.as_ref()) else {
+            return;
+        };
+        let pair = format!("{}>{}", u.running_version, u.available_version);
+        self.dismissed_upgrades.insert(host_id.to_owned(), pair);
+        cx.notify();
+    }
+
+    /// Whether the upgrade line shows for a host (not postponed).
+    pub fn upgrade_banner(&self, host_id: &str) -> Option<&DaemonUpgrade> {
+        let u = self.hosts.get(host_id)?.upgrade.as_ref()?;
+        let pair = format!("{}>{}", u.running_version, u.available_version);
+        (self.dismissed_upgrades.get(host_id) != Some(&pair)).then_some(u)
     }
 
     // ── Internal helpers ──────────────────────────────────────────────────

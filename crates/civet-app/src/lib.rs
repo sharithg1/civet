@@ -10,7 +10,7 @@
 //! - [`theme`] / [`assets`]: colours, type scale, fonts, icons.
 //! - [`logic`]: pure functions ported from the TS (`ui/src/lib`).
 //! - [`models`]: the app's state entities (`ui/src/state`).
-//! - [`spike`]: the Phase 0 window (one live pane), replaced in Phase 1.
+//! - [`views`]: the main window (root, title bar, workspace, …) and About.
 //! - [`updater`] / [`models::updates`]: in-app updates on `kit::updater`;
 //!   [`notifications`]: native notifications; [`bundle`]: the `.app`
 //!   bundle's identity and Resources (the bundled daemons).
@@ -27,10 +27,10 @@ pub mod keymap;
 pub mod logic;
 pub mod models;
 pub mod notifications;
-pub mod spike;
 pub mod terminal;
 pub mod theme;
 pub mod updater;
+pub mod views;
 
 #[cfg(test)]
 mod tests;

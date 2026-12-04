@@ -6,15 +6,16 @@ use std::sync::Arc;
 
 use futures::StreamExt as _;
 use gpui::{
-    ActivationPolicy, App, AppContext as _, Bounds, Menu, MenuItem, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions, point, px, size,
+    ActivationPolicy, App, AppContext as _, Bounds, Menu, MenuItem, OsAction, SystemMenuType,
+    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, point, px, size,
 };
 use gpui_component::Root;
 
-use crate::actions::Quit;
+use crate::actions::{About, CheckForUpdates, OpenSettings, PasteAsFile, Quit};
+use crate::app_state::AppState;
 use crate::assets::Assets;
 use crate::client::{self, Client};
-use crate::spike::SpikeView;
+use crate::views::RootView;
 
 pub const APP_NAME: &str = "Civet";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -119,7 +120,10 @@ pub fn run() {
             ));
             let (client, events) = Client::new(handle.clone(), connector, Default::default());
             watch_platform(&client, cx);
-            let window = match open_main_window(client.clone(), cx) {
+            let state = AppState::init(client.clone(), &state_dir, WINDOW_SIZE.0, cx);
+            let init_store = state.store.update(cx, |s, cx| s.init_app(cx));
+            init_store.detach();
+            let window = match open_main_window(cx) {
                 Ok(w) => w,
                 Err(err) => {
                     tracing::error!("failed to open the main window: {err:#}");
@@ -127,7 +131,7 @@ pub fn run() {
                     return;
                 }
             };
-            spawn_event_loop(window, events, cx);
+            spawn_event_loop(events, cx);
             if !background() {
                 cx.activate(true);
             }
@@ -157,14 +161,10 @@ pub fn run() {
             }
             #[cfg(feature = "screenshot")]
             if let Some(out) = std::env::var_os("CIVET_DEV_BENCH") {
-                let terminal = window
-                    .read(cx)
-                    .ok()
-                    .and_then(|root| root.view().clone().downcast::<SpikeView>().ok())
-                    .map(|spike| spike.read(cx).terminal().clone());
-                if let Some(terminal) = terminal {
-                    crate::bench::run(terminal, window.into(), out.into(), cx);
-                }
+                dev::bench(window, out.into(), cx);
+            }
+            if std::env::var_os("CIVET_DEV_STATS").is_some() {
+                dev::log_stats(window, cx);
             }
             #[cfg(feature = "screenshot")]
             if let Some(path) = std::env::var_os("CIVET_SCREENSHOT") {
@@ -183,15 +183,47 @@ pub fn init(cx: &mut App) {
     crate::theme::init(cx);
     crate::keymap::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.set_menus(vec![
-        Menu::new(APP_NAME).items([MenuItem::action("Quit Civet", Quit)]),
-    ]);
+    cx.on_action(|_: &About, cx| crate::views::about::open(cx));
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        crate::views::about::open(cx);
+        crate::updater::check_now(cx);
+    });
+    cx.set_menus(menus());
     cx.on_window_closed(|cx, _| {
         if cx.windows().is_empty() {
             cx.quit();
         }
     })
     .detach();
+}
+
+/// The menu bar: Tauri's default menu with About / Check for Updates… at
+/// the top of the app menu (updater.rs `menu`), Settings… (⌘,) and Paste as
+/// File (⇧⌘V) under Edit → Paste.
+pub fn menus() -> Vec<Menu> {
+    use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+    vec![
+        Menu::new(APP_NAME).items([
+            MenuItem::action("About Civet", About),
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Quit Civet", Quit),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::action("Paste as File", PasteAsFile),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+    ]
 }
 
 /// Wake-ups and network changes: rebind and ping every session at once
@@ -219,13 +251,16 @@ fn watch_platform(client: &Client, cx: &mut App) {
 
 /// The client core's events → the views.
 fn spawn_event_loop(
-    window: WindowHandle<Root>,
     mut events: futures::channel::mpsc::UnboundedReceiver<client::UiEvent>,
     cx: &mut App,
 ) {
     cx.spawn(async move |cx| {
         while let Some(event) = events.next().await {
-            cx.update(|cx| crate::spike::on_ui_event(window, event, cx));
+            cx.update(|cx| {
+                if let Some(state) = AppState::try_global(cx).cloned() {
+                    state.on_ui_event(event, cx);
+                }
+            });
         }
     })
     .detach();
@@ -258,15 +293,105 @@ pub fn main_window_options(cx: &App) -> WindowOptions {
     }
 }
 
-/// Opens the main window: gpui-component's [`Root`] around the Phase 0
-/// spike view.
-pub fn open_main_window(client: Client, cx: &mut App) -> anyhow::Result<WindowHandle<Root>> {
+/// Opens the main window: gpui-component's [`Root`] around [`RootView`].
+/// Needs the [`AppState`] global.
+pub fn open_main_window(cx: &mut App) -> anyhow::Result<WindowHandle<Root>> {
     let options = main_window_options(cx);
     let handle = cx.open_window(options, |window, cx| {
-        let view = cx.new(|cx| SpikeView::new(client, window, cx));
+        let view = cx.new(|cx| RootView::new(window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     })?;
     Ok(handle)
+}
+
+/// The main window's [`RootView`].
+pub fn root_view(window: WindowHandle<Root>, cx: &App) -> Option<gpui::Entity<RootView>> {
+    window
+        .read(cx)
+        .ok()
+        .and_then(|root| root.view().clone().downcast::<RootView>().ok())
+}
+
+/// The dev hooks that measure the terminal.
+mod dev {
+    use std::time::Duration;
+
+    use gpui::{App, Entity, WindowHandle};
+    use gpui_component::Root;
+
+    use crate::terminal::TerminalView;
+
+    /// The focused pane's terminal in the main window.
+    fn focused_terminal(window: WindowHandle<Root>, cx: &App) -> Option<Entity<TerminalView>> {
+        let root = super::root_view(window, cx)?;
+        let ws = root.read(cx).workspace().read(cx);
+        let store = crate::app_state::AppState::try_store(cx)?;
+        let (host, pane) = store.read(cx).focused_pane()?;
+        Some(ws.pane_view(&host, pane)?.read(cx).terminal().clone())
+    }
+
+    /// `CIVET_DEV_STATS=1`: every 5 s, log the focused pane's frame /
+    /// latency numbers (and reset them).
+    pub fn log_stats(window: WindowHandle<Root>, cx: &mut App) {
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                cx.update(|cx| {
+                    let Some(terminal) = focused_terminal(window, cx) else {
+                        return;
+                    };
+                    let t = terminal.read(cx);
+                    let [prepaint, input, record, applied] = t.stats.summary();
+                    tracing::info!(
+                        "stats: prepaint p50 {} µs p95 {} µs max {} µs (n {}); \
+                         input→frame p50 {} µs p95 {} µs max {} µs (n {}); \
+                         record→frame p50 {} µs p95 {} µs max {} µs (n {}); \
+                         input→echo applied p50 {} µs p95 {} µs max {} µs (n {})",
+                        prepaint.0,
+                        prepaint.1,
+                        prepaint.2,
+                        prepaint.3,
+                        input.0,
+                        input.1,
+                        input.2,
+                        input.3,
+                        record.0,
+                        record.1,
+                        record.2,
+                        record.3,
+                        applied.0,
+                        applied.1,
+                        applied.2,
+                        applied.3,
+                    );
+                    t.stats.reset();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// `CIVET_DEV_BENCH=out.md`: once a pane is focused (run it with a
+    /// selected worktree that has a terminal tab, e.g. the dev fixtures),
+    /// the renderer benchmark feeds that pane's terminal.
+    #[cfg(feature = "screenshot")]
+    pub fn bench(window: WindowHandle<Root>, out: std::path::PathBuf, cx: &mut App) {
+        cx.spawn(async move |cx| {
+            for _ in 0..600 {
+                let found = cx.update(|cx| focused_terminal(window, cx));
+                if let Some(terminal) = found {
+                    cx.update(|cx| crate::bench::run(terminal, window.into(), out, cx));
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+            tracing::error!("CIVET_DEV_BENCH: no focused pane after 60 s");
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
 }
 
 #[cfg(feature = "screenshot")]
