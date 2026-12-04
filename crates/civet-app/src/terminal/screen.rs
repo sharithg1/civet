@@ -19,9 +19,7 @@ use civet_term::{
     Cell, CellFlags, CursorState, PaneTerminal, Row, Snapshot, TermConfig, TermModes,
 };
 
-/// Lines of local scrollback (terminal-options.ts `TERMINAL_SCROLLBACK_ROWS`).
-/// A Full replays the newest 1000; older lines are paged from the daemon.
-pub const SCROLLBACK_ROWS: usize = 10_000;
+pub use super::options::SCROLLBACK_ROWS;
 
 /// What applying a message changed, for the view.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -60,6 +58,16 @@ pub struct Selection {
     pub mode: SelectionMode,
 }
 
+/// A row's text with the cell of each byte (see [`Screen::line_cells`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineCells {
+    pub text: String,
+    /// First column of the cell of each byte of `text`.
+    pub cols: Vec<u16>,
+    /// Last column of that cell (wide characters: the next one).
+    pub ends: Vec<u16>,
+}
+
 /// One pane's client-side screen.
 #[derive(Debug)]
 pub struct Screen {
@@ -74,6 +82,9 @@ pub struct Screen {
     /// Rows scrolled up from the live screen (0 = following output).
     scroll: usize,
     selection: Option<Selection>,
+    /// Server history ranges replayed into the local scrollback since the
+    /// last Full, oldest first (pane-stream.ts `segments`).
+    segments: Vec<Range<u64>>,
 }
 
 impl Screen {
@@ -95,6 +106,7 @@ impl Screen {
             closed: false,
             scroll: 0,
             selection: None,
+            segments: Vec::new(),
         }
     }
 
@@ -161,10 +173,25 @@ impl Screen {
         }
         self.state = h.state;
         self.acked_input_seq = self.acked_input_seq.max(h.acked_input_seq);
-        if !full && (h.flags & flags::HISTORY_GAP != 0 || h.history_start > self.history_lines) {
+        if full {
+            // Full starts with RIS: the local scrollback is cleared, then
+            // history_start..history_lines is replayed.
+            self.segments.clear();
+            if h.history_lines > h.history_start {
+                self.segments.push(h.history_start..h.history_lines);
+            }
+        } else if h.flags & flags::HISTORY_GAP != 0 || h.history_start > self.history_lines {
             let gap = self.history_lines..h.history_start;
             if gap.end > gap.start {
                 out.gaps.push(gap);
+            }
+            if h.history_lines > h.history_start {
+                self.segments.push(h.history_start..h.history_lines);
+            }
+        } else if h.history_lines > self.history_lines {
+            match self.segments.last_mut() {
+                Some(last) if last.end == h.history_start => last.end = h.history_lines,
+                _ => self.segments.push(h.history_start..h.history_lines),
             }
         }
         self.history_lines = h.history_lines;
@@ -190,6 +217,28 @@ impl Screen {
 
     pub fn title(&self) -> &str {
         self.snapshot.title()
+    }
+
+    /// Server number of the oldest history line still in the local
+    /// scrollback (pane-stream.ts `oldestLocalLine`): where paging older
+    /// history from the daemon starts. The local scrollback drops its
+    /// oldest rows past [`SCROLLBACK_ROWS`].
+    pub fn oldest_local_line(&self) -> u64 {
+        self.oldest_line_with(self.history_len() as u64)
+    }
+
+    /// [`Self::oldest_local_line`] for a scrollback of `rows` rows.
+    pub fn oldest_line_with(&self, rows: u64) -> u64 {
+        let total: u64 = self.segments.iter().map(|s| s.end - s.start).sum();
+        let mut drop = total.saturating_sub(rows);
+        for s in &self.segments {
+            let len = s.end - s.start;
+            if drop < len {
+                return s.start + drop;
+            }
+            drop -= len;
+        }
+        self.history_lines
     }
 
     /// Local scrollback rows kept (not counting the screen).
@@ -313,6 +362,16 @@ impl Screen {
         }
     }
 
+    /// Select `start..=end` (a find match: xterm selects it, so ⌘C copies
+    /// it).
+    pub fn select_range(&mut self, start: Point, end: Point) {
+        self.selection = Some(Selection {
+            anchor: start,
+            head: end,
+            mode: SelectionMode::Cell,
+        });
+    }
+
     /// Select everything kept (⌘A).
     pub fn select_all(&mut self) {
         let last = self.end_line().saturating_sub(1);
@@ -395,6 +454,61 @@ impl Screen {
         // Blank rows below the text (⌘A on a short screen) are not copied.
         out.truncate(out.trim_end_matches('\n').len());
         Some(out)
+    }
+
+    /// A row's text and, per byte of it, the first and last column of the
+    /// cell it is drawn in (file-links.ts `lineCells`: wide characters take
+    /// two cells, so string offsets are not columns). Blank past the end of
+    /// a trimmed history row.
+    pub fn line_cells(&self, line: u64) -> LineCells {
+        let mut out = LineCells::default();
+        let Some(row) = self.row(line) else {
+            return out;
+        };
+        for (x, c) in row.cells().iter().enumerate() {
+            if c.flags.contains(CellFlags::WIDE_SPACER) {
+                continue;
+            }
+            let col = x as u16;
+            let end = if c.flags.contains(CellFlags::WIDE) {
+                col + 1
+            } else {
+                col
+            };
+            let start = out.text.len();
+            out.text.push(c.ch);
+            if let Some(z) = &c.zerowidth {
+                out.text.push_str(z);
+            }
+            for _ in start..out.text.len() {
+                out.cols.push(col);
+                out.ends.push(end);
+            }
+        }
+        out
+    }
+
+    /// The OSC 8 hyperlink at `p` and the columns of its run on that row
+    /// (xterm's OscLinkProvider: adjacent cells with the same URI).
+    pub fn hyperlink_at(&self, p: Point) -> Option<(std::sync::Arc<str>, u16, u16)> {
+        let row = self.row(p.line)?;
+        let cells = row.cells();
+        let uri = cells.get(usize::from(p.col))?.hyperlink.clone()?;
+        let same = |i: usize| {
+            cells
+                .get(i)
+                .and_then(|c| c.hyperlink.as_ref())
+                .is_some_and(|u| *u == uri)
+        };
+        let mut a = usize::from(p.col);
+        while a > 0 && same(a - 1) {
+            a -= 1;
+        }
+        let mut b = usize::from(p.col);
+        while same(b + 1) {
+            b += 1;
+        }
+        Some((uri, a as u16, b as u16))
     }
 
     fn is_word(&self, p: Point) -> bool {
@@ -628,5 +742,59 @@ mod tests {
             col: 2,
         });
         assert_eq!(s.selection_text().unwrap(), "0123456789abcdefghijKLM");
+    }
+
+    fn hdr(flags_: u8, state: u64, start: u64, lines: u64) -> Vec<u8> {
+        let mut h = RecordHeader::new(RecordKind::Screen);
+        (h.cols, h.rows, h.state, h.flags) = (20, 4, state, flags_);
+        (h.history_start, h.history_lines) = (start, lines);
+        encode(&h, &[])
+    }
+
+    #[test]
+    fn segments_gaps_and_the_oldest_local_line() {
+        // pane-stream.test.ts.
+        let mut s = Screen::new(TermSize::new(20, 4));
+        assert_eq!(s.oldest_line_with(0), 0);
+        s.apply_message(&hdr(flags::FULL, 1, 1000, 2000)).unwrap();
+        assert_eq!(s.segments, vec![1000..2000]);
+        assert_eq!(s.oldest_line_with(1000), 1000);
+        assert_eq!(s.oldest_line_with(5000), 1000, "more rows than replayed");
+        assert_eq!(s.oldest_line_with(400), 1600, "oldest rows trimmed");
+        assert_eq!(s.oldest_line_with(0), 2000);
+        // A contiguous diff extends the segment.
+        s.apply_message(&hdr(0, 2, 2000, 2050)).unwrap();
+        assert_eq!(s.segments, vec![1000..2050]);
+        // A coalesced burst: 2050..5000 skipped, 5000..7000 replayed.
+        let a = s
+            .apply_message(&hdr(flags::HISTORY_GAP, 3, 5000, 7000))
+            .unwrap();
+        assert_eq!(a.gaps, vec![2050..5000]);
+        assert_eq!(s.segments, vec![1000..2050, 5000..7000]);
+        assert_eq!(s.history_lines, 7000);
+        assert_eq!(s.oldest_line_with(2000), 5000);
+        assert_eq!(s.oldest_line_with(2100), 1950);
+        // A new Full starts over.
+        s.apply_message(&hdr(flags::FULL, 9, 6500, 7500)).unwrap();
+        assert_eq!(s.segments, vec![6500..7500]);
+    }
+
+    #[test]
+    fn line_cells_map_bytes_to_columns_and_links_to_runs() {
+        let mut srv = Server::new(20, 4);
+        let mut s = Screen::new(TermSize::new(20, 4));
+        srv.term
+            .feed("a界b \x1b]8;;https://x.dev\x1b\\link\x1b]8;;\x1b\\ z".as_bytes());
+        s.apply_message(&srv.record()).unwrap();
+        let top = s.screen_top();
+        let lc = s.line_cells(top);
+        assert!(lc.text.starts_with("a界b link z"), "{:?}", lc.text);
+        // The wide character is 3 bytes in cell 1 (ending in 2); "b" is in
+        // cell 3.
+        assert_eq!(&lc.cols[..5], &[0, 1, 1, 1, 3]);
+        assert_eq!(&lc.ends[..5], &[0, 2, 2, 2, 3]);
+        let (uri, a, b) = s.hyperlink_at(Point { line: top, col: 6 }).unwrap();
+        assert_eq!((&*uri, a, b), ("https://x.dev", 5, 8));
+        assert!(s.hyperlink_at(Point { line: top, col: 10 }).is_none());
     }
 }

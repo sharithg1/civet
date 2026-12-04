@@ -46,15 +46,7 @@ actions!(
     ]
 );
 
-/// Where a pane's input and resizes go: the daemon (through civet-client's
-/// `HostManager`) or a test double.
-pub trait PaneIo: 'static {
-    /// Send input bytes; returns the input seq (0 if nothing was sent).
-    fn write(&self, data: Vec<u8>) -> Result<u64, String>;
-    /// Ask the daemon for this size (fire and forget; the daemon's record
-    /// carries the answer).
-    fn resize(&self, size: TermSize);
-}
+pub use super::io::{PaneIo, RecordingIo};
 
 /// Timings for the Phase 0 measurements (docs/GPUI-PORT.md): how long the
 /// element takes to lay out a frame, and keystroke → frame with the echo.
@@ -529,7 +521,7 @@ impl TerminalView {
             return;
         }
         self.requested = Some(fit);
-        io.resize(fit);
+        drop(io.resize(fit));
     }
 
     /// Called after each layout: ask for a new size when the fit changed.
@@ -692,24 +684,5 @@ impl EntityInputHandler for TerminalView {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         None
-    }
-}
-
-/// A [`PaneIo`] for tests: records what was sent.
-#[derive(Debug, Default)]
-pub struct RecordingIo {
-    pub sent: std::cell::RefCell<Vec<Vec<u8>>>,
-    pub resizes: std::cell::RefCell<Vec<TermSize>>,
-}
-
-impl PaneIo for RecordingIo {
-    fn write(&self, data: Vec<u8>) -> Result<u64, String> {
-        let mut sent = self.sent.borrow_mut();
-        sent.push(data);
-        Ok(sent.len() as u64)
-    }
-
-    fn resize(&self, size: TermSize) {
-        self.resizes.borrow_mut().push(size);
     }
 }

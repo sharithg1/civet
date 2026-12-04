@@ -1,7 +1,7 @@
 //! The bridge to civet-client: the tokio runtime that runs the
 //! `HostManager` (every host session, pane view and port forward), its
 //! [`UiEvents`] delivered to the GPUI thread as [`UiEvent`]s, and the pane
-//! I/O used by [`crate::terminal::TerminalView`].
+//! I/O used by [`crate::terminal::TerminalView`] (`terminal::io`).
 //!
 //! This is what the Tauri app's `lib.rs` (`TauriUi`, `run`) and
 //! `commands.rs` do, minus the IPC: views call `HostManager` methods
@@ -19,10 +19,10 @@ use civet_client::events::{
     HostStateEvent, PortsEvent, UiEvents,
 };
 use civet_client::hosts::{Connector, HostManager, ManagerConfig};
-use civet_proto::{PaneId, TermSize};
+use civet_proto::PaneId;
 use futures::channel::mpsc;
 
-use crate::terminal::view::PaneIo;
+use crate::terminal::io::{ClientPane, PaneIo};
 
 /// What the client core reports, on the GPUI thread.
 #[derive(Debug)]
@@ -149,11 +149,7 @@ impl Client {
 
     /// The [`PaneIo`] of an attached pane.
     pub fn pane_io(&self, host: &str, pane: PaneId) -> Rc<dyn PaneIo> {
-        Rc::new(ClientPane {
-            client: self.clone(),
-            host: host.to_owned(),
-            pane,
-        })
+        Rc::new(ClientPane::new(self.clone(), host.to_owned(), pane))
     }
 }
 
@@ -164,35 +160,6 @@ struct ChannelSink(mpsc::UnboundedSender<Vec<u8>>);
 impl RecordSink for ChannelSink {
     fn send(&self, message: Vec<u8>) -> bool {
         self.0.unbounded_send(message).is_ok()
-    }
-}
-
-/// A pane's input and resizes through the `HostManager`.
-#[derive(Debug)]
-struct ClientPane {
-    client: Client,
-    host: String,
-    pane: PaneId,
-}
-
-impl PaneIo for ClientPane {
-    fn write(&self, data: Vec<u8>) -> Result<u64, String> {
-        // Synchronous: seq order is call order, so keystroke order holds
-        // without the Tauri app's one-invoke-in-flight queue.
-        self.client
-            .hosts
-            .write_input(&self.host, self.pane, data)
-            .map_err(|e| e.to_string())
-    }
-
-    fn resize(&self, size: TermSize) {
-        let client = self.client.clone();
-        let (host, pane) = (self.host.clone(), self.pane);
-        self.client.rt.spawn(async move {
-            if let Err(e) = client.hosts.resize_pane(&host, pane, size).await {
-                tracing::warn!(error = %e, "resize_pane failed");
-            }
-        });
     }
 }
 

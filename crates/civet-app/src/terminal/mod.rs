@@ -4,13 +4,19 @@
 //!   scrollback, viewport, selection (pure; pane-stream.ts).
 //! - [`keys`]: keystrokes → bytes (xterm's encoding + Civet's key handlers).
 //! - [`element`]: the GPUI element that paints the cell grid.
+//! - [`glyphs`]: box drawing, blocks and Powerline drawn on the grid.
+//! - [`io`]: a pane's I/O (`PaneIo`), real and recording.
 //! - [`view`]: `TerminalView`, one attached pane (pane-controller.ts).
 //! - [`pane`]: `TerminalPane`, the view the workspace places (TerminalPane.tsx).
 
 pub mod element;
+pub mod glyphs;
+pub mod io;
 pub mod keys;
+pub mod options;
 pub mod pane;
 pub mod screen;
+pub mod search;
 pub mod view;
 
 pub use pane::TerminalPane;
