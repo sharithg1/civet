@@ -3,6 +3,7 @@
 pub mod branch_name;
 pub mod change_selection;
 pub mod diff;
+pub mod file_drop;
 pub mod folder_complete;
 pub mod fuzzy;
 pub mod highlight;
@@ -11,4 +12,5 @@ pub mod prompts;
 pub mod reorder;
 pub mod stats;
 pub mod switcher;
+pub mod terminal_paths;
 pub mod usage;

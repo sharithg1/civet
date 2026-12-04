@@ -1150,6 +1150,7 @@ dependencies = [
  "kit",
  "mac-notification-sys",
  "markdown",
+ "regex",
  "rust-embed",
  "tempfile",
  "tokio",
