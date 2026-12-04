@@ -1134,6 +1134,7 @@ name = "civet-app"
 version = "0.8.2"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "civet-client",
  "civet-proto",
  "civet-term",
@@ -1145,6 +1146,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "kit",
+ "mac-notification-sys",
  "rust-embed",
  "tempfile",
  "tokio",
@@ -4615,18 +4617,28 @@ version = "0.1.0"
 source = "git+https://github.com/sharithg1/kit?rev=185ba5d8936c7ed2fd15b71f738fa7c5457c8088#185ba5d8936c7ed2fd15b71f738fa7c5457c8088"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "block2 0.6.2",
  "core-foundation 0.9.4",
+ "flate2",
  "futures",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",
  "image",
+ "minisign-verify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "reqwest",
  "rust-embed",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
  "system-configuration 0.6.1",
+ "tar",
+ "tempfile",
  "tracing",
 ]
 
@@ -7058,6 +7070,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",

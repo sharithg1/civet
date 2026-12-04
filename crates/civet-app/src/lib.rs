@@ -9,17 +9,24 @@
 //! - [`actions`] / [`keymap`]: every action and key binding.
 //! - [`theme`] / [`assets`]: colours, type scale, fonts, icons.
 //! - [`spike`]: the Phase 0 window (one live pane), replaced in Phase 1.
+//! - [`updater`] / [`models::updates`]: in-app updates on `kit::updater`;
+//!   [`notifications`]: native notifications; [`bundle`]: the `.app`
+//!   bundle's identity and Resources (the bundled daemons).
 
 pub mod actions;
 pub mod app;
 pub mod assets;
 #[cfg(feature = "screenshot")]
 pub mod bench;
+pub mod bundle;
 pub mod client;
 pub mod keymap;
+pub mod models;
+pub mod notifications;
 pub mod spike;
 pub mod terminal;
 pub mod theme;
+pub mod updater;
 
 #[cfg(test)]
 mod tests;
