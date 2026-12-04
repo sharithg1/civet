@@ -60,7 +60,8 @@ The workflow then:
    signing policy (see [Signing and notarization](#signing-and-notarization)).
 2. **CI**: the whole CI workflow (`ci.yml`, called as a reusable workflow)
    on the release commit (tags do not trigger CI by themselves); nothing is
-   published unless it passes.
+   published unless it passes. The push of the same commit to `main` skips
+   CI's macOS job, so the commit takes one macOS runner for CI, not two.
 3. **daemons**: one job per `civetd` target, in parallel (Linux musl on
    Ubuntu via `cargo-zigbuild`, macOS on a macOS runner), each running
    `scripts/build-remote.sh` (`dist` profile, `--locked`) and checking the
