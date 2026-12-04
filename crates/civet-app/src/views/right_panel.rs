@@ -5,14 +5,13 @@
 //! hidden and Files shows instead. The column itself (width, resize handle,
 //! border) is [`super::root`]'s.
 //!
-//! Files ([`FilesTab`]) and Ports ([`PortsTab`]) are Phase 5a's. Changes
-//! and Branch are Phase 5b's: they plug in at [`RightPanel::changes_body`],
-//! [`RightPanel::changes_count`] and [`RightPanel::branch_body`] (see the
-//! `TODO(merge): changes_tab` markers).
+//! Files ([`FilesTab`]) and Ports ([`PortsTab`]) are Phase 5a's; Changes
+//! and Branch ([`GitPanels`]) Phase 5b's.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, Subscription, Window, div, px};
 
+use super::changes_tab::GitPanels;
 use super::chrome::{IconName, icon, right_panel_toggle, tooltip};
 use super::files_tab::FilesTab;
 use super::ports_tab::PortsTab;
@@ -50,9 +49,9 @@ pub fn shown_right_tab(picked: RightTab, folder: bool) -> RightTab {
 pub struct RightPanel {
     files: Entity<FilesTab>,
     ports: Entity<PortsTab>,
-    // TODO(merge): changes_tab — Phase 5b keeps its views here, e.g.
-    // `changes: Option<Entity<ChangesTab>>` (one per worktree: the TS keys
-    // ChangesTab by worktree) and the branch view's.
+    /// The Changes / Branch tabs and the Changes count of the active
+    /// worktree, while the panel is open (they poll it).
+    git: GitPanels,
     _subs: Vec<Subscription>,
 }
 
@@ -65,15 +64,39 @@ impl std::fmt::Debug for RightPanel {
 impl RightPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = AppState::global(cx).clone();
+        // Why sync from the observers too: a hidden window draws no frames,
+        // and the git panels must follow the active worktree regardless.
         let subs = vec![
-            cx.observe(&state.layout, |_, _, cx| cx.notify()),
-            cx.observe(&state.store, |_, _, cx| cx.notify()),
+            cx.observe_in(&state.layout, window, |this, _, window, cx| {
+                this.sync_git(window, cx);
+                cx.notify();
+            }),
+            cx.observe_in(&state.store, window, |this, _, window, cx| {
+                this.sync_git(window, cx);
+                cx.notify();
+            }),
             cx.observe(&state.prefs, |_, _, cx| cx.notify()),
         ];
         Self {
             files: cx.new(|cx| FilesTab::new(window, cx)),
             ports: cx.new(|cx| PortsTab::new("", "", false, cx)),
+            git: GitPanels::default(),
             _subs: subs,
+        }
+    }
+
+    /// The git panels (Changes, Branch, the count).
+    pub fn git(&self) -> &GitPanels {
+        &self.git
+    }
+
+    /// Follows the active worktree while the panel is open; drops the git
+    /// views (and their polling) while it is closed.
+    pub fn sync_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if AppState::global(cx).layout.read(cx).right_panel_open {
+            self.git.sync(window, cx);
+        } else {
+            self.git = GitPanels::default();
         }
     }
 
@@ -97,10 +120,8 @@ impl RightPanel {
         showing: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        // TODO(merge): changes_tab — Phase 5b: `ChangesCount` for
-        // (host, worktree), e.g. `Some(changes_count(host, worktree, showing, cx))`.
-        let _ = (host, worktree, showing, cx);
-        None
+        let _ = showing;
+        Some(self.git.count_for(host, worktree, cx).into_any_element())
     }
 
     /// The Changes tab's body (`<ChangesTab key={worktree} …/>`).
@@ -112,11 +133,10 @@ impl RightPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // TODO(merge): changes_tab — Phase 5b: build (or reuse, keyed by
-        // worktree) its `ChangesTab` view here and return it, e.g.
-        // `self.changes.get_or_insert_with(..).clone().into_any_element()`.
-        let _ = (host, worktree, connected, window, cx);
-        div().flex_1().min_h_0().into_any_element()
+        let _ = connected;
+        self.git
+            .changes_for(host, worktree, window, cx)
+            .into_any_element()
     }
 
     /// The Branch tab's body (RightPanel.tsx's `PanelBody` branch view).
@@ -128,10 +148,8 @@ impl RightPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // TODO(merge): changes_tab — Phase 5b: the branch view (state badge,
-        // branch → base, title, Remote path) goes here.
-        let _ = (host, worktree, connected, window, cx);
-        div().flex_1().min_h_0().into_any_element()
+        let _ = (connected, window);
+        self.git.branch_for(host, worktree, cx).into_any_element()
     }
 
     /// The header row: the tabs (with counts), the toggle.

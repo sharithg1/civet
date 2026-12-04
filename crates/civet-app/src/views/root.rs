@@ -16,6 +16,7 @@ use gpui::{
 };
 use kit::panel_resize::{self, Edge, ResizeDrag};
 
+use super::cleanup_worktrees_dialog::CleanupWorktreesDialog;
 use super::confirm::ConfirmView;
 use super::connect_screen::ConnectScreen;
 use super::dialogs::DialogLayer;
@@ -52,6 +53,7 @@ pub struct RootView {
     confirm: Entity<ConfirmView>,
     right_panel: Entity<RightPanel>,
     dialogs: Entity<DialogLayer>,
+    cleanup: Entity<CleanupWorktreesDialog>,
     /// While the connect screen shows (dropped when it closes: the form
     /// starts empty each time, as the React component remounts).
     connect: Option<Entity<ConnectScreen>>,
@@ -95,6 +97,7 @@ impl RootView {
             confirm: cx.new(ConfirmView::new),
             right_panel: cx.new(|cx| RightPanel::new(window, cx)),
             dialogs: cx.new(DialogLayer::new),
+            cleanup: cx.new(|cx| CleanupWorktreesDialog::new(window, cx)),
             connect: None,
             resize: None,
             focus: cx.focus_handle(),
@@ -133,6 +136,7 @@ impl RootView {
             || l.add_project.is_some()
             || l.remove_worktree.is_some()
             || self.state.floating.read(cx).request.is_some()
+            || self.cleanup.read(cx).is_open()
     }
 
     fn has_hosts(&self, cx: &App) -> bool {
@@ -616,6 +620,7 @@ impl Render for RootView {
             .when(settings, |d| d.child(placeholders::settings(cx)))
             .child(self.dialogs.clone())
             .children(self.connect.clone())
+            .child(self.cleanup.clone())
             .child(self.confirm.clone())
             .child(self.toasts.clone())
             .into_any_element()
