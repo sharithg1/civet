@@ -220,7 +220,12 @@ impl NewWorktreeDialog {
                     _ => {}
                 },
             ),
-            cx.observe(&state.store, |_, _, cx| cx.notify()),
+            // The store hears a project's template land (it loads on first
+            // ask): pick it up as the TS effect on `template` does.
+            cx.observe_in(&state.store, window, |this, _, window, cx| {
+                this.sync_template(window, cx);
+                cx.notify();
+            }),
         ];
         let mut this = Self {
             state,
@@ -346,6 +351,36 @@ impl NewWorktreeDialog {
         let base = self.default_base(cx);
         self.base.update(cx, |b, cx| b.set_value(base, window, cx));
         cx.notify();
+    }
+
+    /// Template defaults arrive after the dialog opens: they replace the
+    /// steps and the task unless edited (NewWorktreeDialog.tsx's effect on
+    /// `template`).
+    fn sync_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.repo.is_empty() {
+            return;
+        }
+        let template = stubs::worktree_template(&self.host_id, &self.repo, cx);
+        if template == self.template {
+            return;
+        }
+        self.template = template;
+        let Some(t) = self.template.clone() else {
+            return;
+        };
+        if !self.touched_steps {
+            let prefs = self.state.prefs.read(cx).get().clone();
+            let steps = default_steps(&prefs, &self.host_id, &self.repo, Some(&t));
+            self.set_steps(steps, window, cx);
+        }
+        if !self.touched_prompt {
+            let prompt = t.prompt.unwrap_or_default();
+            self.prompt
+                .update(cx, |p, cx| p.set_value(prompt, window, cx));
+            // Setting it is not the user typing.
+            self.touched_prompt = false;
+            self.sync_branch(window, cx);
+        }
     }
 
     fn default_base(&self, cx: &App) -> String {
