@@ -93,6 +93,9 @@ fn group(title: &str, count: usize, p: &Palette) -> gpui::Div {
         )
 }
 
+/// A forward's pin, filled while pinned (Lucide's pin with its body filled).
+pub const PIN_FILLED: &str = "icons/pin-filled.svg";
+
 /// `SmallButton`.
 fn small_button(
     id: impl Into<gpui::ElementId>,
@@ -579,7 +582,26 @@ impl PortsTab {
             },
             cx,
         )
-        .when(pinned, |d| d.text_color(p.body))
+        .debug_selector(move || format!("fwd-{n}-pin"))
+        // `<Pin className={pinned ? 'fill-current' : undefined} />`: the
+        // outline icon is drawn over by the filled one.
+        .when(pinned, |d| {
+            d.text_color(p.body).relative().child(
+                div()
+                    .debug_selector(move || format!("fwd-{n}-pinned"))
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        gpui::svg()
+                            .path(PIN_FILLED)
+                            .size(px(12.))
+                            .text_color(p.body),
+                    ),
+            )
+        })
         .on_click(move |_, _, cx| {
             if let Some(s) = AppState::try_global(cx).cloned() {
                 s.ports

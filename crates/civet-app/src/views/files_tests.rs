@@ -567,6 +567,10 @@ fn ports_forward_and_stop(cx: &mut TestAppContext) {
     };
     report(vcx);
     assert!(vcx.debug_bounds("port-3000-forward").is_none());
+    // Pinned, its pin is filled (`fill-current`).
+    assert!(vcx.debug_bounds("fwd-3000-pinned").is_none());
+    click(vcx, "fwd-3000-pin");
+    assert!(vcx.debug_bounds("fwd-3000-pinned").is_some());
     click(vcx, "fwd-3000-stop");
     assert!(fake.0.borrow().forwards.is_empty());
     report(vcx);
