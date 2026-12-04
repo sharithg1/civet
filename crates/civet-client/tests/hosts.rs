@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use civet_desktop::batch::RecordSink;
-use civet_desktop::connect::{dial, session_config};
-use civet_desktop::error::CmdError;
-use civet_desktop::events::{
+use civet_client::batch::RecordSink;
+use civet_client::connect::{dial, session_config};
+use civet_client::error::CmdError;
+use civet_client::events::{
     AgentAttentionEvent, BootstrapProgressEvent, ClipboardWrite, DaemonEventPayload, HostState,
     HostStateEvent, HostTarget, TransportChoice, UiEvents,
 };
-use civet_desktop::hosts::{Connector, Established, HostManager, ManagerConfig, Progress};
-use civet_desktop::records::{RecordHeader, RecordKind, decode_all, flags};
+use civet_client::hosts::{Connector, Established, HostManager, ManagerConfig, Progress};
+use civet_client::records::{RecordHeader, RecordKind, decode_all, flags};
 use civet_proto::{
     AgentStatus, BootstrapInfo, ClientId, CommandSpec, KillSignal, PaneId, ScrollbackQuery,
     SpawnPaneRequest, TermSize,
@@ -123,7 +123,7 @@ impl Connector for DirConnector {
         progress: Progress,
     ) -> BoxFuture<'a, Result<Established, CmdError>> {
         Box::pin(async move {
-            progress(civet_desktop::events::ProgressStep::Start, None);
+            progress(civet_client::events::ProgressStep::Start, None);
             let info = self.wait_info().await?;
             let mut cfg = session_config(info.session_key.clone(), self.client_id);
             cfg.heartbeat = Duration::from_millis(200);
@@ -565,7 +565,7 @@ async fn stream_link_repos_worktrees_and_agents() {
         .add_repo(h, repo_dir.path().display().to_string())
         .await
         .unwrap();
-    assert_eq!(repo.kind, civet_desktop::events::RepoKind::Git);
+    assert_eq!(repo.kind, civet_client::events::RepoKind::Git);
     let repo = repo.repo;
     assert_eq!(m.list_repos(h).await.unwrap().len(), 1);
     // Folder completion: subdirectories, nested repositories flagged.
@@ -656,7 +656,7 @@ async fn folder_projects_through_the_commands() {
         .add_repo(h, dir.path().display().to_string())
         .await
         .unwrap();
-    assert_eq!(folder.kind, civet_desktop::events::RepoKind::Folder);
+    assert_eq!(folder.kind, civet_client::events::RepoKind::Folder);
     let json = serde_json::to_value(&folder).unwrap();
     assert_eq!(json["kind"], "folder");
     assert_eq!(json["defaultBranch"], serde_json::Value::Null);
@@ -697,7 +697,7 @@ async fn workspaces_through_the_commands() {
         .create_workspace(h, "adhoc".into(), vec![path("notes")])
         .await
         .unwrap();
-    assert_eq!(ws.kind, civet_desktop::events::RepoKind::Workspace);
+    assert_eq!(ws.kind, civet_client::events::RepoKind::Workspace);
     let json = serde_json::to_value(&ws).unwrap();
     assert_eq!(json["kind"], "workspace");
     assert_eq!(json["name"], "adhoc");
@@ -1231,8 +1231,8 @@ async fn reattach_racing_the_linger_expiry_keeps_streaming() {
 #[derive(Default)]
 struct PortsUi {
     base: RecordingUi,
-    ports: Mutex<Vec<civet_desktop::events::PortsEvent>>,
-    forwards: Mutex<Vec<civet_desktop::events::ForwardsEvent>>,
+    ports: Mutex<Vec<civet_client::events::PortsEvent>>,
+    forwards: Mutex<Vec<civet_client::events::ForwardsEvent>>,
 }
 
 impl UiEvents for PortsUi {
@@ -1252,10 +1252,10 @@ impl UiEvents for PortsUi {
         false
     }
     fn notify(&self, _title: &str, _body: &str) {}
-    fn ports(&self, e: civet_desktop::events::PortsEvent) {
+    fn ports(&self, e: civet_client::events::PortsEvent) {
         self.ports.lock().unwrap().push(e);
     }
-    fn forwards(&self, e: civet_desktop::events::ForwardsEvent) {
+    fn forwards(&self, e: civet_client::events::ForwardsEvent) {
         self.forwards.lock().unwrap().push(e);
     }
 }
@@ -1315,7 +1315,7 @@ async fn echo_through(local: u16, data: &[u8]) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ports_are_watched_and_forwards_survive_a_daemon_restart() {
-    use civet_desktop::events::PortsStatus;
+    use civet_client::events::PortsStatus;
     let (dir, daemon, ui, m) = ports_rig().await;
     let h = "local";
     m.connect_host(HostTarget::Local, TransportChoice::Auto)
@@ -1427,7 +1427,7 @@ async fn ports_are_watched_and_forwards_survive_a_daemon_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ports_are_unsupported_on_the_stream_link() {
-    use civet_desktop::events::PortsStatus;
+    use civet_client::events::PortsStatus;
     let (_dir, daemon, _ui, m) = ports_rig().await;
     m.connect_host(HostTarget::Local, TransportChoice::Ssh)
         .await

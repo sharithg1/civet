@@ -23,6 +23,7 @@ path = "src/main.rs"
 tauri-build.workspace = true
 
 [dependencies]
+civet-client.workspace = true
 civet-proto.workspace = true
 civet-transport.workspace = true
 civet-term.workspace = true
@@ -49,9 +50,6 @@ block2.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tauri = { workspace = true, features = ["test"] }
-# The in-process daemon for the integration tests.
-civetd = { workspace = true, features = ["server"] }
-anyhow.workspace = true
 tempfile.workspace = true
 
 [lints]

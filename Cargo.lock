@@ -677,11 +677,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "civet-desktop"
+name = "civet-client"
 version = "0.8.2"
 dependencies = [
  "anyhow",
+ "civet-proto",
+ "civet-term",
+ "civet-transport",
+ "civetd",
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "civet-desktop"
+version = "0.8.2"
+dependencies = [
  "block2",
+ "civet-client",
  "civet-proto",
  "civet-term",
  "civet-transport",

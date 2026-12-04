@@ -1,33 +1,24 @@
 //! Civet desktop app, Tauri Rust side (docs/INTERFACES.md §6).
 //!
-//! * [`hosts`]: `HostManager`, one `ClientSession` per host, the per-host
-//!   event task, and the logic behind every command.
-//! * [`commands`]: the `#[tauri::command]` wrappers.
-//! * [`pane`] / [`batch`] / [`records`]: per-pane mirror, binary channel
-//!   records and 4 ms / 256 KiB batching.
-//! * [`predict`]: local-echo prediction.
-//! * [`linkstate`]: `LinkState` → host state ("reconnecting" after 1 s).
-//! * [`logfile`]: the app's size-capped log file under the state dir.
-//! * [`wake`]: sleep/wake and network-change detection.
-//! * [`connect`]: ssh bootstrap, QUIC with stdio-tunnel fallback, local mode.
-//! * [`forwards`]: listening-port watch and TCP port forwarding per host.
+//! The client core (hosts, panes, prediction, connect, forwards, …) is the
+//! `civet-client` crate, shared with the GPUI app and re-exported here
+//! under its old module paths.
+//!
+//! * [`commands`]: the `#[tauri::command]` wrappers around `hosts`.
+//! * [`clipboard`]: the system clipboard (AppKit).
+//! * [`wake`]: the polling detector plus macOS's wake notification.
 //! * [`updater`]: in-app updates, the app menu and the About window.
 //!
 //! The React frontend lives in `ui/`.
 
-pub mod batch;
+// The Tauri-free core lives in civet-client (shared with the GPUI app);
+// re-exported under the old paths.
+pub use civet_client::{
+    batch, connect, error, events, forwards, hosts, linkstate, logfile, pane, predict, records,
+};
+
 pub mod clipboard;
 pub mod commands;
-pub mod connect;
-pub mod error;
-pub mod events;
-pub mod forwards;
-pub mod hosts;
-pub mod linkstate;
-pub mod logfile;
-pub mod pane;
-pub mod predict;
-pub mod records;
 pub mod updater;
 pub mod wake;
 

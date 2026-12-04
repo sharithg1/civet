@@ -30,9 +30,15 @@ impl CappedLog {
     /// Open (or create) `<state_dir>/logs/civet-desktop.log` for appending.
     /// The `logs` directory is created private (0700), like the daemon's.
     pub fn open(state_dir: &Path, max: u64) -> io::Result<Self> {
+        Self::open_named(state_dir, LOG_FILE, max)
+    }
+
+    /// Like [`Self::open`], for another file name under `logs/` (each app
+    /// writes its own log).
+    pub fn open_named(state_dir: &Path, name: &str, max: u64) -> io::Result<Self> {
         let dir = civetd::paths::StatePaths::new(state_dir).logs_dir();
         civetd::paths::create_private_dir(&dir)?;
-        let path = dir.join(LOG_FILE);
+        let path = dir.join(name);
         let file = open_append(&path)?;
         let written = file.metadata()?.len();
         Ok(Self {

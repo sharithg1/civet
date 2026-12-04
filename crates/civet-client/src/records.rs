@@ -199,7 +199,7 @@ mod tests {
 
     /// Shared with `ui/src/terminal/records.fixture.test.ts`: both sides must
     /// produce/parse exactly these bytes.
-    const FIXTURE: &str = include_str!("../ui/src/terminal/records.fixture.json");
+    const FIXTURE: &str = include_str!("../../civet-desktop/ui/src/terminal/records.fixture.json");
 
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]

@@ -1,5 +1,5 @@
 // Cross-checks the binary record layout against the fixture that the Rust
-// encoder (crates/civet-desktop/src/records.rs) is also tested against.
+// encoder (crates/civet-client/src/records.rs) is also tested against.
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { encodeRecords, parseRecords } from './records'

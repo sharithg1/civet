@@ -6,6 +6,7 @@ members = [
     "crates/civet-term",
     "crates/civet-session",
     "crates/civetd",
+    "crates/civet-client",
     "crates/civet-desktop",
     # Hardening / end-to-end harness (impairment proxy, resume, throughput,
     # memory). Not a default member: `cargo test -p civet-e2e`.
@@ -21,6 +22,7 @@ default-members = [
     "crates/civet-term",
     "crates/civet-session",
     "crates/civetd",
+    "crates/civet-client",
 ]
 
 [workspace.package]
@@ -36,6 +38,7 @@ civet-proto = { path = "crates/civet-proto" }
 civet-transport = { path = "crates/civet-transport" }
 civet-term = { path = "crates/civet-term" }
 civet-session = { path = "crates/civet-session" }
+civet-client = { path = "crates/civet-client" }
 # civet-desktop uses only the client-side `bootstrap` module.
 civetd = { path = "crates/civetd", default-features = false }
 

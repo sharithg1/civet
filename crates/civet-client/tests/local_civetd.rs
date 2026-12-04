@@ -3,20 +3,20 @@
 //! QUIC, then the `civetd stdio-tunnel` link when forced.
 //!
 //! Needs a built daemon binary, so it is ignored by default:
-//! `cargo build -p civetd && cargo test -p civet-desktop --test local_civetd -- --ignored`
+//! `cargo build -p civetd && cargo test -p civet-client --test local_civetd -- --ignored`
 //! (or point `CIVET_TEST_CIVETD` at a civetd binary).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use civet_desktop::connect::SshConnector;
-use civet_desktop::events::{
+use civet_client::connect::SshConnector;
+use civet_client::events::{
     AgentAttentionEvent, BootstrapProgressEvent, DaemonEventPayload, HostStateEvent, HostTarget,
     TransportChoice, UiEvents,
 };
-use civet_desktop::hosts::{HostManager, ManagerConfig};
-use civet_desktop::records::decode_all;
+use civet_client::hosts::{HostManager, ManagerConfig};
+use civet_client::records::decode_all;
 use civet_proto::{BootstrapInfo, ClientId, CommandSpec, SpawnPaneRequest, TermSize};
 use civet_transport::TransportKind;
 use tokio::sync::mpsc;
@@ -166,7 +166,7 @@ async fn local_mode_uses_the_bundled_civetd() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     let dist = resources.join("civet-dist");
-    let bundled = civet_desktop::connect::bundled_local_civetd(&dist).unwrap_or_else(|| {
+    let bundled = civet_client::connect::bundled_local_civetd(&dist).unwrap_or_else(|| {
         panic!(
             "no matching civetd-{} in {}",
             civetd::TARGET,
@@ -178,7 +178,7 @@ async fn local_mode_uses_the_bundled_civetd() {
         "unset CIVET_CIVETD"
     );
     assert_eq!(
-        civet_desktop::connect::find_local_civetd(Some(&dist)),
+        civet_client::connect::find_local_civetd(Some(&dist)),
         Some(bundled)
     );
     let dir = tempfile::Builder::new()
