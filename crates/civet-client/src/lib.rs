@@ -12,6 +12,8 @@
 //! * [`wake`]: sleep/wake and network-change detection (polling).
 //! * [`connect`]: ssh bootstrap, QUIC with stdio-tunnel fallback, local mode.
 //! * [`forwards`]: listening-port watch and TCP port forwarding per host.
+//! * [`open`]: opening host files, local URLs, PRs and web links on this
+//!   Mac, with the URL checks.
 
 pub mod batch;
 pub mod connect;
@@ -21,6 +23,7 @@ pub mod forwards;
 pub mod hosts;
 pub mod linkstate;
 pub mod logfile;
+pub mod open;
 pub mod pane;
 pub mod predict;
 pub mod records;

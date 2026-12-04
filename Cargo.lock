@@ -1161,6 +1161,7 @@ dependencies = [
  "civet-term",
  "civet-transport",
  "civetd",
+ "dirs 7.0.0",
  "futures",
  "serde",
  "serde_json",
