@@ -19,6 +19,7 @@ use gpui_component::spinner::Spinner;
 
 use super::chrome::kbd;
 use super::connection_banner::connection_banner;
+use super::diff_tab::DiffTab;
 use super::split_layout::{
     DividerDrag, OnDividerDown, OnPaneDown, SplitBounds, SplitCtx, split_layout,
 };
@@ -29,7 +30,7 @@ use kit::toasts::NewToast;
 use crate::app_state::AppState;
 use crate::logic::pane_tree::SplitDirection;
 use crate::models::prefs::RightTab;
-use crate::models::store::{Store, Tab, TabId, ws_key};
+use crate::models::store::{DiffTarget, FileTab, Store, Tab, TabId, ws_key};
 use crate::terminal::TerminalPane;
 use crate::terminal::events::{
     OpenFileIn, TerminalEvent, ToastKind as TerminalToastKind, paste_as_file_tip,
@@ -49,6 +50,8 @@ pub struct WorkspaceView {
     drag: Option<(String, TabId, DividerDrag)>,
     /// The pane last given focus (focus moves when the store's changes).
     focused: Option<(String, PaneId)>,
+    /// The active diff tab's view (kept while it shows the same file).
+    diff_tab: Option<Entity<DiffTab>>,
     _subs: Vec<Subscription>,
 }
 
@@ -83,6 +86,7 @@ impl WorkspaceView {
             bounds: SplitBounds::default(),
             drag: None,
             focused: None,
+            diff_tab: None,
             _subs: subs,
         }
     }
@@ -302,11 +306,41 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// The diff tab's view for `path` (made again for another file).
+    fn diff_tab_view(
+        &mut self,
+        host: &str,
+        worktree: &str,
+        path: &str,
+        target: DiffTarget,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let same = self
+            .diff_tab
+            .as_ref()
+            .is_some_and(|t| t.read(cx).shows(host, worktree, path, &target));
+        if !same {
+            self.diff_tab = Some(cx.new(|cx| DiffTab::new(host, worktree, path, target, cx)));
+        }
+        self.diff_tab
+            .clone()
+            .map_or_else(|| div().into_any_element(), |t| t.into_any_element())
+    }
+
+    /// The diff tab showing, if any (tests).
+    pub fn diff_tab(&self) -> Option<&Entity<DiffTab>> {
+        self.diff_tab.as_ref()
+    }
+
     fn render_tab(&mut self, store_key: &str, host: &str, cx: &mut Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
         let p = cx.palette().clone();
         let ws = store.workspaces.get(store_key);
         let tab = ws.and_then(|w| w.active()).cloned();
+        if !matches!(&tab, Some(Tab::File(f)) if f.diff.is_some()) {
+            // Not a diff tab: stop polling for the last one.
+            self.diff_tab = None;
+        }
         let folder = store
             .active
             .as_ref()
@@ -348,8 +382,22 @@ impl WorkspaceView {
                 };
                 split_layout(&t.root, Vec::new(), &ctx, cx)
             }
+            Some(Tab::File(FileTab {
+                path,
+                diff: Some(target),
+                ..
+            })) => {
+                let worktree = self
+                    .store
+                    .read(cx)
+                    .active
+                    .as_ref()
+                    .map(|a| a.worktree.clone())
+                    .unwrap_or_default();
+                self.diff_tab_view(host, &worktree, &path, target, cx)
+            }
             Some(Tab::File(f)) => {
-                // TODO(merge): views::file_view / views::diff_view (Phase 5).
+                // TODO(merge): views::file_view (Phase 5a).
                 div()
                     .size_full()
                     .flex()

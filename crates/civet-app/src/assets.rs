@@ -19,14 +19,22 @@ use rust_embed::RustEmbed;
 pub struct CivetAssets;
 
 gpui_component_assets::icon_assets!(pub LucideIcons, [
+    Archive,
+    ArchiveRestore,
     ArrowDownToLine,
+    ArrowLeftToLine,
     ArrowRightLeft,
+    ArrowRightToLine,
+    Brush,
+    CloudUpload,
     CornerDownLeft,
     Diff,
     FileBraces,
     FileCode,
     FileImage,
     GitBranch,
+    GitBranchPlus,
+    GitMerge,
     Laptop,
     Layers,
     Server,

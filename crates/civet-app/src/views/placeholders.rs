@@ -93,8 +93,10 @@ pub fn sidebar_body(cx: &App) -> AnyElement {
     div().flex_1().min_h_0().into_any_element()
 }
 
-/// The right panel's header row: the tabs, the toggle.
-pub fn right_panel_top(folder: bool, cx: &App) -> AnyElement {
+/// The right panel's header row: the tabs (Changes with its count:
+/// `changes_tab::ChangesCount`), the toggle.
+pub fn right_panel_top(folder: bool, changes_count: Option<AnyElement>, cx: &App) -> AnyElement {
+    let mut changes_count = changes_count;
     let state = AppState::global(cx);
     let tab = shown_right_tab(state.layout.read(cx).right_tab, folder);
     let p = cx.palette().clone();
@@ -122,6 +124,9 @@ pub fn right_panel_top(folder: bool, cx: &App) -> AnyElement {
                 })
                 .child(icon(name, 14., if selected { p.body } else { p.quiet }))
                 .child(div().min_w_0().truncate().child(label))
+                .when(id == RightTab::Changes, |d| {
+                    d.children(changes_count.take())
+                })
                 .on_click(move |_, _, cx| {
                     if let Some(s) = AppState::try_global(cx).cloned() {
                         s.layout.update(cx, |l, cx| l.set_right_tab(id, cx));

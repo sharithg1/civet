@@ -16,6 +16,8 @@ use gpui::{
 };
 use kit::panel_resize::{self, Edge, ResizeDrag};
 
+use super::changes_tab::GitPanels;
+use super::cleanup_worktrees_dialog::CleanupWorktreesDialog;
 use super::confirm::ConfirmView;
 use super::connect_screen::ConnectScreen;
 use super::placeholders;
@@ -46,6 +48,9 @@ pub struct RootView {
     status_bar: Entity<StatusBar>,
     toasts: Entity<ToastsView>,
     confirm: Entity<ConfirmView>,
+    /// The Changes / Branch tabs of the right panel (Phase 5b).
+    git: GitPanels,
+    cleanup: Entity<CleanupWorktreesDialog>,
     /// While the connect screen shows (dropped when it closes: the form
     /// starts empty each time, as the React component remounts).
     connect: Option<Entity<ConnectScreen>>,
@@ -85,6 +90,8 @@ impl RootView {
             status_bar: cx.new(StatusBar::new),
             toasts: cx.new(|cx| ToastsView::new(toaster, cx)),
             confirm: cx.new(ConfirmView::new),
+            git: GitPanels::default(),
+            cleanup: cx.new(|cx| CleanupWorktreesDialog::new(window, cx)),
             connect: None,
             resize: None,
             focus: cx.focus_handle(),
@@ -110,6 +117,7 @@ impl RootView {
             || l.new_worktree.is_some()
             || l.add_project.is_some()
             || l.remove_worktree.is_some()
+            || self.cleanup.read(cx).is_open()
     }
 
     fn has_hosts(&self, cx: &App) -> bool {
@@ -379,7 +387,7 @@ impl RootView {
             .into_any_element()
     }
 
-    fn right_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.palette().clone();
         let width = self.panel_width(Edge::Left, cx);
         let folder = {
@@ -388,6 +396,13 @@ impl RootView {
                 .as_ref()
                 .is_some_and(|a| s.is_folder_worktree(&a.host_id, &a.worktree))
         };
+        // TODO(merge): views::right_panel (Phase 5a) takes `GitPanels` over.
+        self.git.sync(window, cx);
+        let tab = placeholders::shown_right_tab(self.state.layout.read(cx).right_tab, folder);
+        let body = self
+            .git
+            .body(tab)
+            .unwrap_or_else(|| placeholders::right_panel_body(cx));
         div()
             .id("right-panel")
             .relative()
@@ -400,8 +415,12 @@ impl RootView {
             .border_color(p.border)
             .bg(p.background)
             .child(self.resize_handle(Edge::Left, cx))
-            .child(placeholders::right_panel_top(folder, cx))
-            .child(placeholders::right_panel_body(cx))
+            .child(placeholders::right_panel_top(
+                folder,
+                self.git.count().map(|c| c.clone().into_any_element()),
+                cx,
+            ))
+            .child(body)
             .into_any_element()
     }
 }
@@ -585,6 +604,10 @@ impl Render for RootView {
                 .into_any_element();
         }
 
+        if !right_open {
+            self.git = GitPanels::default();
+        }
+        let right = right_open.then(|| self.right_panel(window, cx));
         root.flex()
             .when(sidebar_open, |d| d.child(self.sidebar(window, cx)))
             .child(
@@ -597,9 +620,10 @@ impl Render for RootView {
                     .child(self.workspace.clone())
                     .child(self.status_bar.clone()),
             )
-            .when(right_open, |d| d.child(self.right_panel(cx)))
+            .children(right)
             .when(settings, |d| d.child(placeholders::settings(cx)))
             .children(self.connect.clone())
+            .child(self.cleanup.clone())
             .child(self.confirm.clone())
             .child(self.toasts.clone())
             .into_any_element()

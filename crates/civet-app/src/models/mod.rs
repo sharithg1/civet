@@ -10,10 +10,17 @@
 //! - [`floating`]: floating workspaces (`floating.ts`).
 //! - [`updates`]: in-app updates (`kit::updater`; see `crate::updater`).
 //!
+//! - [`changes`], [`git_actions`], [`lifecycle`]: git status, the git
+//!   actions and the worktree lifecycle (`changes.ts`, `git-actions.ts`,
+//!   `lifecycle.ts`); a lazily created global, `changes::git_models(cx)`.
+//!
 //! [`AppState`](crate::app_state::AppState) holds one of each.
 
+pub mod changes;
 pub mod floating;
+pub mod git_actions;
 pub mod layout;
+pub mod lifecycle;
 pub mod local_storage;
 pub mod prefs;
 pub mod saved_hosts;
