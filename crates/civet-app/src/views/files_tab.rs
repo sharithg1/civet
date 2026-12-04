@@ -221,6 +221,10 @@ pub struct FilesTab {
     menu: MenuTarget,
     /// A row took this right-click (else the root did).
     menu_from_row: bool,
+    /// No row tooltips until the pointer enters a row again: the menu
+    /// opens at the pointer, so the right-clicked row stays hovered and
+    /// its tooltip would cover the menu's first item.
+    tips_off: bool,
     focus: FocusHandle,
     /// The folder a drag would drop into ("" the root).
     drop_target: Option<String>,
@@ -314,6 +318,7 @@ impl FilesTab {
             name: None,
             menu: MenuTarget::default(),
             menu_from_row: false,
+            tips_off: false,
             focus: cx.focus_handle(),
             drop_target: None,
             in_tree: false,
@@ -622,6 +627,8 @@ impl FilesTab {
             paths,
         };
         self.menu_from_row = true;
+        self.tips_off = true;
+        cx.notify();
     }
 
     // ── File ops ─────────────────────────────────────────────────────────
@@ -1442,7 +1449,13 @@ impl FilesTab {
             .when(selected, |d| d.bg(p.card))
             .hover(move |s| s.bg(hover))
             .when(cut, |d| d.opacity(0.5))
-            .tooltip(tooltip(title))
+            .when(!self.tips_off, |d| d.tooltip(tooltip(title)))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered && this.tips_off {
+                    this.tips_off = false;
+                    cx.notify();
+                }
+            }))
             .child(Self::chevron(dir, open, p))
             .child(icon(entry_icon(entry, open), 14., p.quiet))
             .child(div().min_w_0().truncate().child(entry.name.clone()))
@@ -1841,16 +1854,21 @@ enum MenuEntry {
     },
 }
 
-/// kit's `menu_row` with a label made at run time ("Delete 3 Items").
+/// context-menu.tsx's `h-[26px]` items, less the 1.5 px PopupMenu puts
+/// around an element item.
+const MENU_ROW_H: f32 = 24.5;
+
+/// kit's `menu_row` with a label made at run time ("Delete 3 Items"), at
+/// context-menu.tsx's size: 26 px rows, `gap-2`, a dim shortcut.
 fn menu_item(name: IconName, label: SharedString, shortcut: &'static str) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
         let p = cx.palette();
         div()
             .flex_1()
-            .h(px(28.))
+            .h(px(MENU_ROW_H))
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(8.))
             .text_size(text::SM)
             .line_height(text::SM_LINE)
             .child(icon(name, 16., p.quiet))
@@ -1858,8 +1876,9 @@ fn menu_item(name: IconName, label: SharedString, shortcut: &'static str) -> Pop
             .child(
                 div()
                     .flex_none()
+                    .pl(px(16.))
                     .text_size(text::XS)
-                    .text_color(p.quiet)
+                    .text_color(p.dim)
                     .child(shortcut),
             )
     })
