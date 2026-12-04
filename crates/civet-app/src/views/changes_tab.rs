@@ -588,7 +588,7 @@ pub(crate) fn tool_button(
             .opacity(0.5)
             .child(icon(name, size, p.quiet));
     }
-    kit::chrome::icon_button(id, name, size, label, cx).on_click(move |_, window, cx| {
+    super::chrome::icon_button(id, name, size, label, cx).on_click(move |_, window, cx| {
         cx.stop_propagation();
         on_click(window, cx);
     })

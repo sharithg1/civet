@@ -372,11 +372,6 @@ impl RootView {
         } else {
             "right-panel-resize"
         };
-        let label = if edge == Edge::Right {
-            "Resize sidebar"
-        } else {
-            "Resize right panel"
-        };
         let h = panel_resize::handle(
             id,
             edge,
@@ -388,7 +383,11 @@ impl RootView {
         )
         .top_0()
         .bottom_0()
-        .tooltip(super::chrome::tooltip(label));
+        // PanelResizeHandle.tsx: `aria-label={label}`, `title="Drag to
+        // resize, double-click to reset"`.
+        .tooltip(super::chrome::tooltip(
+            "Drag to resize, double-click to reset",
+        ));
         let half = panel_resize::HANDLE / 2.;
         if edge == Edge::Right {
             h.right(-half).into_any_element()

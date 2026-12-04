@@ -287,15 +287,21 @@ impl ConnectScreen {
                             .on_click(cx.listener(|this, _, window, cx| this.connect_ssh(window, cx))),
                     )
                     .child(
-                        Button::new("connect-local")
-                            .outline()
-                            .icon(IconName::Laptop)
-                            .label("This Mac")
-                            .tooltip("Run civetd on this machine")
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.connect(HostTarget::Local, window, cx)
-                            })),
+                        // `title=`: the native tooltip, at the pointer.
+                        div()
+                            .id("connect-local-tip")
+                            .flex_none()
+                            .tooltip(crate::views::chrome::tooltip("Run civetd on this machine"))
+                            .child(
+                                Button::new("connect-local")
+                                    .outline()
+                                    .icon(IconName::Laptop)
+                                    .label("This Mac")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.connect(HostTarget::Local, window, cx)
+                                    })),
+                            ),
                     )
                     .when(dialog, |d| {
                         d.child(div().flex_1()).child(

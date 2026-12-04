@@ -3,13 +3,13 @@
 //! ⌘G / ⇧⌘G, closes with Esc and hands focus back to the terminal. The
 //! query and options outlive the bar, so reopening resumes the last search.
 
+use crate::views::chrome::{IconName, TipSide, TooltipExt as _, icon};
 use gpui::prelude::*;
 use gpui::{
     App, BoxShadow, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
     SharedString, Subscription, Window, div, point, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use kit::chrome::{IconName, icon, tooltip};
 use kit::theme::hexa;
 
 use super::search::{FindAction, FindOptions, find_query_error};
@@ -206,7 +206,7 @@ impl FindBar {
             .text_color(if on { hover_fg } else { fg })
             .when(on, |d| d.bg(hover_bg))
             .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-            .tooltip(tooltip(label))
+            .tip_side(label, TipSide::Bottom)
             .child(icon(name, 14., if on { hover_fg } else { fg }))
             .on_click(cx.listener(move |this, _, window, cx| this.set_option(f, window, cx)))
     }
@@ -231,7 +231,7 @@ impl FindBar {
             .items_center()
             .justify_center()
             .text_color(fg)
-            .tooltip(tooltip(label))
+            .tip_side(label, TipSide::Bottom)
             .when(enabled, |d| {
                 d.cursor_pointer()
                     .hover(move |s| s.bg(hover_bg).text_color(hover_fg))

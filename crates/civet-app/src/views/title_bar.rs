@@ -279,7 +279,6 @@ impl TitleBar {
                 .when(!is_active, |d| {
                     d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
                 })
-                .tooltip(chrome::tooltip(format!("Close tab {}", t.label)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -316,7 +315,6 @@ impl TitleBar {
             .ghost()
             .with_size(px(24.))
             .icon(IconName::Plus)
-            .tooltip("New tab")
             .ml(px(2.))
             .disabled(!connected || removing)
             .dropdown_menu(move |menu, _, _| {
@@ -365,7 +363,14 @@ impl TitleBar {
                     .when(removing, |d| d.opacity(0.5))
                     .children(strip),
             )
-            .child(new_tab)
+            // `title="New tab"`: the native tooltip, at the pointer.
+            .child(
+                div()
+                    .id("title-new-tab-tip")
+                    .flex_none()
+                    .tooltip(chrome::tooltip("New tab"))
+                    .child(new_tab),
+            )
             .into_any_element()
     }
 
@@ -384,7 +389,6 @@ impl TitleBar {
                 .ghost()
                 .with_size(px(24.))
                 .icon(IconName::Ellipsis)
-                .tooltip("Worktree actions")
                 // `align="end"`: the menu's right edge under the button.
                 .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                     let (path, remote) = (path.clone(), remote.clone());
