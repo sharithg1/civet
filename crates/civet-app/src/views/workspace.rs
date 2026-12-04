@@ -140,6 +140,8 @@ impl WorkspaceView {
             .filter(|_| !stats);
         let Some(Tab::Panes(t)) = tab else {
             self.sync_panes(&[], None, &host, connected, window, cx);
+            // The panes are dropped; coming back mounts new views to focus.
+            self.focused = None;
             return;
         };
         let (leaves, focused) = (t.root.leaves(), t.focused);

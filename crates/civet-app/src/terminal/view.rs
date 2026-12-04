@@ -135,26 +135,34 @@ pub struct FrameStats {
     record_at: StdCell<Option<Instant>>,
 }
 
+/// Samples each series keeps: the oldest half goes when it fills, so a
+/// pane nobody reads the stats of stays bounded.
+const MAX_SAMPLES: usize = 4096;
+
+fn push_sample(v: &std::cell::RefCell<Vec<u32>>, sample: u32) {
+    let mut v = v.borrow_mut();
+    if v.len() >= MAX_SAMPLES {
+        v.drain(..MAX_SAMPLES / 2);
+    }
+    v.push(sample);
+}
+
 fn micros(d: Duration) -> u32 {
     u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
 }
 
 impl FrameStats {
     pub fn record_prepaint(&self, d: Duration) {
-        self.prepaint_us.borrow_mut().push(micros(d));
+        push_sample(&self.prepaint_us, micros(d));
         let now = Instant::now();
         if let Some(at) = self.record_at.take() {
-            self.record_to_frame_us
-                .borrow_mut()
-                .push(micros(now.duration_since(at)));
+            push_sample(&self.record_to_frame_us, micros(now.duration_since(at)));
         }
         if self.changed_after_input.get()
             && let Some(at) = self.pending_input.take()
         {
             self.changed_after_input.set(false);
-            self.input_latency_us
-                .borrow_mut()
-                .push(micros(now.duration_since(at)));
+            push_sample(&self.input_latency_us, micros(now.duration_since(at)));
         }
     }
 
@@ -177,9 +185,10 @@ impl FrameStats {
                 self.changed_after_input.set(true);
             }
             if let Some(at) = self.pending_echo.take() {
-                self.input_to_applied_us
-                    .borrow_mut()
-                    .push(micros(received.duration_since(at)));
+                push_sample(
+                    &self.input_to_applied_us,
+                    micros(received.duration_since(at)),
+                );
             }
         }
     }
@@ -280,6 +289,9 @@ pub struct TerminalView {
     /// Last size asked of the daemon.
     requested: Option<TermSize>,
     resize_task: Option<Task<()>>,
+    /// The fit the pending debounced resize was scheduled for: a frame
+    /// with the same fit leaves the timer running instead of restarting it.
+    pending_fit: Option<TermSize>,
     /// A left-button drag is selecting.
     selecting: bool,
     press: Option<Press>,
@@ -349,6 +361,7 @@ impl TerminalView {
             read_only,
             requested: None,
             resize_task: None,
+            pending_fit: None,
             selecting: false,
             press: None,
             scroll_rest: 0.,
@@ -1311,11 +1324,15 @@ impl TerminalView {
 
     /// Debounced `resize_pane` to the fitted size (`scheduleResize`).
     pub fn schedule_resize(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.pending_fit = self.fit();
         self.resize_task = Some(cx.spawn(async move |this, cx| {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
-            let _ = this.update(cx, |view, cx| view.request_resize(cx));
+            let _ = this.update(cx, |view, cx| {
+                view.pending_fit = None;
+                view.request_resize(cx);
+            });
         }));
     }
 
@@ -1370,7 +1387,9 @@ impl TerminalView {
             }
             return;
         }
-        if self.requested != Some(fit) && self.io.is_some() {
+        // Output renders more often than the debounce, so only a changed
+        // fit restarts the timer; otherwise a busy pane never resizes.
+        if self.requested != Some(fit) && self.pending_fit != Some(fit) && self.io.is_some() {
             self.schedule_resize(RESIZE_DEBOUNCE, cx);
         }
     }
@@ -1432,6 +1451,18 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::select_all))
+            // The Edit menu's items dispatch the input actions.
+            .on_action(cx.listener(|v, _: &gpui_component::input::Copy, w, cx| {
+                v.copy(&Copy, w, cx);
+            }))
+            .on_action(cx.listener(|v, _: &gpui_component::input::Paste, w, cx| {
+                v.paste(&Paste, w, cx);
+            }))
+            .on_action(
+                cx.listener(|v, _: &gpui_component::input::SelectAll, w, cx| {
+                    v.select_all(&SelectAll, w, cx);
+                }),
+            )
             .on_action(cx.listener(Self::on_paste_as_file))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
