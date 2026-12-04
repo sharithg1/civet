@@ -32,6 +32,21 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     Server,
     Trash,
     X,
+    // Phase 5a: the Files tab, file view and Ports tab.
+    ChevronsDownUp,
+    ClipboardPaste,
+    Code,
+    CopyPlus,
+    FileArchive,
+    FileCog,
+    FileLock,
+    FilePlus,
+    FileSymlink,
+    FileTerminal,
+    FolderPlus,
+    Pencil,
+    Pin,
+    Scissors,
 ]);
 
 /// The app's asset source: [`CivetAssets`], [`LucideIcons`], then kit's.

@@ -19,6 +19,7 @@ use kit::panel_resize::{self, Edge, ResizeDrag};
 use super::confirm::ConfirmView;
 use super::connect_screen::ConnectScreen;
 use super::placeholders;
+use super::right_panel::RightPanel;
 use super::status_bar::StatusBar;
 use super::title_bar::TitleBar;
 use super::toasts::ToastsView;
@@ -46,6 +47,7 @@ pub struct RootView {
     status_bar: Entity<StatusBar>,
     toasts: Entity<ToastsView>,
     confirm: Entity<ConfirmView>,
+    right_panel: Entity<RightPanel>,
     /// While the connect screen shows (dropped when it closes: the form
     /// starts empty each time, as the React component remounts).
     connect: Option<Entity<ConnectScreen>>,
@@ -85,6 +87,7 @@ impl RootView {
             status_bar: cx.new(StatusBar::new),
             toasts: cx.new(|cx| ToastsView::new(toaster, cx)),
             confirm: cx.new(ConfirmView::new),
+            right_panel: cx.new(|cx| RightPanel::new(window, cx)),
             connect: None,
             resize: None,
             focus: cx.focus_handle(),
@@ -95,6 +98,10 @@ impl RootView {
 
     pub fn workspace(&self) -> &Entity<WorkspaceView> {
         &self.workspace
+    }
+
+    pub fn right_panel(&self) -> &Entity<RightPanel> {
+        &self.right_panel
     }
 
     pub fn connect_screen(&self) -> Option<&Entity<ConnectScreen>> {
@@ -379,15 +386,9 @@ impl RootView {
             .into_any_element()
     }
 
-    fn right_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn right_panel_column(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.palette().clone();
         let width = self.panel_width(Edge::Left, cx);
-        let folder = {
-            let s = self.state.store.read(cx);
-            s.active
-                .as_ref()
-                .is_some_and(|a| s.is_folder_worktree(&a.host_id, &a.worktree))
-        };
         div()
             .id("right-panel")
             .relative()
@@ -400,8 +401,7 @@ impl RootView {
             .border_color(p.border)
             .bg(p.background)
             .child(self.resize_handle(Edge::Left, cx))
-            .child(placeholders::right_panel_top(folder, cx))
-            .child(placeholders::right_panel_body(cx))
+            .child(self.right_panel.clone())
             .into_any_element()
     }
 }
@@ -597,7 +597,7 @@ impl Render for RootView {
                     .child(self.workspace.clone())
                     .child(self.status_bar.clone()),
             )
-            .when(right_open, |d| d.child(self.right_panel(cx)))
+            .when(right_open, |d| d.child(self.right_panel_column(cx)))
             .when(settings, |d| d.child(placeholders::settings(cx)))
             .children(self.connect.clone())
             .child(self.confirm.clone())

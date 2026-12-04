@@ -23,9 +23,11 @@ use std::sync::atomic::Ordering;
 use gpui::{App, AppContext as _, Entity, Global};
 
 use crate::client::{Client, UiEvent};
+use crate::models::files::Files;
 use crate::models::floating::Floating;
 use crate::models::layout::Layout;
 use crate::models::local_storage;
+use crate::models::ports::Ports;
 use crate::models::prefs::Prefs;
 use crate::models::saved_hosts::SavedHosts;
 use crate::models::store::Store;
@@ -47,6 +49,10 @@ pub struct AppState {
     pub toaster: Toaster,
     pub store: Entity<Store>,
     pub floating: Entity<Floating>,
+    /// Phase 5a: the Files tab's data and file ops (`models::files`).
+    pub files: Entity<Files>,
+    /// Phase 5a: ports and forwards (`models::ports`).
+    pub ports: Entity<Ports>,
 }
 
 impl Global for AppState {}
@@ -87,6 +93,20 @@ impl AppState {
                 toaster.clone(),
             )
         });
+        let files = Files::new_entity(
+            std::rc::Rc::new(client.clone()),
+            prefs.clone(),
+            store.clone(),
+            toaster.clone(),
+            cx,
+        );
+        let ports = Ports::new_entity(
+            std::rc::Rc::new(client.clone()),
+            store.clone(),
+            prefs.clone(),
+            toaster.clone(),
+            cx,
+        );
         let state = Self {
             client,
             state_dir: state_dir.to_owned(),
@@ -97,6 +117,8 @@ impl AppState {
             toaster,
             store,
             floating: cx.new(|_| Floating::default()),
+            files,
+            ports,
         };
         cx.set_global(state.clone());
         state
