@@ -61,11 +61,19 @@ impl std::fmt::Debug for WorkspaceView {
 }
 
 impl WorkspaceView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = AppState::global(cx).clone();
+        // Panes mount (and attach) when the store changes, not when a frame
+        // is drawn: a hidden or minimised window draws none.
         let subs = vec![
-            cx.observe(&state.store, |_, _, cx| cx.notify()),
-            cx.observe(&state.layout, |_, _, cx| cx.notify()),
+            cx.observe_in(&state.store, window, |this, _, window, cx| {
+                this.sync(window, cx);
+                cx.notify();
+            }),
+            cx.observe_in(&state.layout, window, |this, _, window, cx| {
+                this.sync(window, cx);
+                cx.notify();
+            }),
         ];
         Self {
             store: state.store,
@@ -93,6 +101,42 @@ impl WorkspaceView {
     pub fn focused_pane_handle(&self, cx: &App) -> Option<FocusHandle> {
         let (h, p) = self.store.read(cx).focused_pane()?;
         Some(self.panes.get(&(h, p))?.read(cx).focus_handle(cx))
+    }
+
+    /// Brings the mounted panes in line with the store: the active tab's
+    /// panes when it is a pane tab (and the stats page is closed), none
+    /// otherwise; focus follows the store's focused pane.
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let Some(active) = store.active.clone() else {
+            self.panes.clear();
+            self.pane_subs.clear();
+            self.pane_connected.clear();
+            self.focused = None;
+            return;
+        };
+        let host = active.host_id;
+        let connected = store.is_connected(&host);
+        let stats = AppState::global(cx).layout.read(cx).stats_open;
+        let tab = store
+            .workspaces
+            .get(&ws_key(&host, &active.worktree))
+            .and_then(|w| w.active())
+            .filter(|_| !stats);
+        let Some(Tab::Panes(t)) = tab else {
+            self.sync_panes(&[], None, &host, connected, window, cx);
+            return;
+        };
+        let (leaves, focused) = (t.root.leaves(), t.focused);
+        self.sync_panes(&leaves, Some(focused), &host, connected, window, cx);
+        let want = (host, focused);
+        if self.focused.as_ref() != Some(&want)
+            && let Some(view) = self.panes.get(&want)
+        {
+            let handle = view.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            self.focused = Some(want);
+        }
     }
 
     /// Mounts the active tab's panes (attaching needs the host connected;
@@ -258,18 +302,11 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    fn render_tab(
-        &mut self,
-        store_key: &str,
-        host: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_tab(&mut self, store_key: &str, host: &str, cx: &mut Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
         let p = cx.palette().clone();
         let ws = store.workspaces.get(store_key);
         let tab = ws.and_then(|w| w.active()).cloned();
-        let connected = store.is_connected(host);
         let folder = store
             .active
             .as_ref()
@@ -277,22 +314,10 @@ impl WorkspaceView {
         let stats = AppState::global(cx).layout.read(cx).stats_open;
         if stats {
             // TODO(merge): views::stats (Phase 6) — StatsView.
-            self.sync_panes(&[], None, host, connected, window, cx);
             return div().size_full().into_any_element();
         }
         match tab {
             Some(Tab::Panes(t)) => {
-                let leaves = t.root.leaves();
-                self.sync_panes(&leaves, Some(t.focused), host, connected, window, cx);
-                // Focus follows the store's focused pane.
-                let want = (host.to_owned(), t.focused);
-                if self.focused.as_ref() != Some(&want)
-                    && let Some(view) = self.panes.get(&want)
-                {
-                    let handle = view.read(cx).focus_handle(cx);
-                    window.focus(&handle, cx);
-                    self.focused = Some(want);
-                }
                 let this = cx.entity().downgrade();
                 let (k, tab_id) = (store_key.to_owned(), t.id);
                 let on_divider_down: OnDividerDown = Rc::new(move |d, _, app| {
@@ -324,7 +349,6 @@ impl WorkspaceView {
                 split_layout(&t.root, Vec::new(), &ctx, cx)
             }
             Some(Tab::File(f)) => {
-                self.sync_panes(&[], None, host, connected, window, cx);
                 // TODO(merge): views::file_view / views::diff_view (Phase 5).
                 div()
                     .size_full()
@@ -338,7 +362,6 @@ impl WorkspaceView {
                     .into_any_element()
             }
             None => {
-                self.sync_panes(&[], None, host, connected, window, cx);
                 let hint = div()
                     .flex()
                     .items_center()
@@ -408,11 +431,9 @@ fn open_host_file(state: &AppState, host: &str, path: &str, cx: &mut App) {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
+        // Normally a no-op: the store observer already synced.
+        self.sync(window, cx);
         let Some(active) = self.store.read(cx).active.clone() else {
-            self.panes.clear();
-            self.pane_subs.clear();
-            self.pane_connected.clear();
-            self.focused = None;
             let hint = div()
                 .flex()
                 .items_center()
@@ -432,7 +453,7 @@ impl Render for WorkspaceView {
         let key = ws_key(&active.host_id, &active.worktree);
         let removing = self.store.read(cx).removing.contains(&key);
         let banner = connection_banner(self.store.read(cx), &active.host_id, cx);
-        let content = self.render_tab(&key, &active.host_id, window, cx);
+        let content = self.render_tab(&key, &active.host_id, cx);
         let dragging = self.drag.is_some();
         div()
             .id("workspace")

@@ -6,8 +6,8 @@
 use civet_client::events::{HostTarget, ProgressStep, TransportChoice};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    Subscription, Window, div, px,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, StyledText,
+    Subscription, TextRun, Window, div, font, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -152,22 +152,29 @@ impl ConnectScreen {
 
     fn intro(&self, cx: &App) -> AnyElement {
         let p = cx.palette();
+        // One paragraph that wraps as text: `civetd` is a mono run inside it.
+        let (before, code, after) = (
+            "Civet bootstraps ",
+            "civetd",
+            " over SSH, then switches to QUIC so sessions survive sleep and network changes.",
+        );
+        let run = |len, family| TextRun {
+            len,
+            font: font(family),
+            color: p.quiet,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let text = StyledText::new(format!("{before}{code}{after}")).with_runs(vec![
+            run(before.len(), kit::theme::UI_FONT),
+            run(code.len(), kit::theme::MONO_FONT),
+            run(after.len(), kit::theme::UI_FONT),
+        ]);
         div()
             .text_size(kit::theme::text::SM)
             .line_height(kit::theme::text::SM_LINE)
-            .text_color(p.quiet)
-            .child("Civet bootstraps ")
-            .child(
-                div()
-                    .font_family(kit::theme::MONO_FONT)
-                    .text_size(kit::theme::text::XS)
-                    .child("civetd"),
-            )
-            .child(
-                " over SSH, then switches to QUIC so sessions survive sleep and network changes.",
-            )
-            .flex()
-            .flex_wrap()
+            .child(text)
             .into_any_element()
     }
 

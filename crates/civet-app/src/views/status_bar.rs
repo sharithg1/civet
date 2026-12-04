@@ -9,6 +9,7 @@ use gpui::Anchor;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, DismissEvent, Entity, SharedString, Subscription, Window, div, px,
+    relative,
 };
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -109,6 +110,12 @@ impl StatusBar {
             div()
                 .id("branch-chip")
                 .h(px(24.))
+                // The browser shrinks flex items by their width, so a long
+                // command line gives way before a short branch name; GPUI's
+                // text measuring doesn't, so the chip keeps its width (a
+                // very long branch still truncates past 40%).
+                .flex_shrink_0()
+                .max_w(relative(0.4))
                 .min_w_0()
                 .flex()
                 .items_center()
@@ -118,6 +125,7 @@ impl StatusBar {
                 .child(icon(glyph, 14., p.quiet))
                 .child(
                     div()
+                        .min_w_0()
                         .truncate()
                         .font_family(kit::theme::MONO_FONT)
                         .text_size(kit::theme::text::XS)
@@ -399,6 +407,7 @@ impl Render for StatusBar {
             .child(div().flex_1())
             .child(
                 div()
+                    .min_w_0()
                     .truncate()
                     .px(px(6.))
                     .text_color(p.dim)

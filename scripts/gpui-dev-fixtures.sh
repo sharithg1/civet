@@ -77,6 +77,12 @@ git -C "$repo" commit -q -m "Add lib"
 printf '\nUncommitted line.\n' >>"$repo/README.md"
 printf 'scratch\n' >"$repo/notes.txt"
 
+# New panes (⌘T, splits) run /bin/sh with a neutral prompt, not the login
+# shell's (which names the machine and user). The daemon, started by the
+# first civet-cli call below, passes these to its shells.
+printf "PS1='\$ '\n" >"$scratch/shrc"
+export SHELL=/bin/sh ENV="$scratch/shrc"
+
 json() { python3 -I -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 
 repo_id=$("${cli[@]}" add-repo "$repo" | json 'd["id"]')

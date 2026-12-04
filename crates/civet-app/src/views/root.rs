@@ -81,7 +81,7 @@ impl RootView {
         );
         Self {
             title_bar: cx.new(TitleBar::new),
-            workspace: cx.new(WorkspaceView::new),
+            workspace: cx.new(|cx| WorkspaceView::new(window, cx)),
             status_bar: cx.new(StatusBar::new),
             toasts: cx.new(|cx| ToastsView::new(toaster, cx)),
             confirm: cx.new(ConfirmView::new),

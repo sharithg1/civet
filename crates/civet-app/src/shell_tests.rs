@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use civet_client::events::{HostState, HostTarget, TransportChoice};
 use civet_client::hosts::ManagerConfig;
 use civet_proto::ClientId;
-use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui::{AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
 
 use crate::app_state::AppState;
 use crate::client::Client;
@@ -389,6 +389,31 @@ fn live_connect_list_worktrees_and_open_a_pane(cx: &mut TestAppContext) {
                 .pane_view("local", pane)
                 .is_some_and(|v| v.read(cx).info().is_some())
         })
+    });
+    // It is focused and live: the shell's prompt shows, typing reaches the
+    // shell and its echo the screen.
+    let screen = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let ws = root.read(cx).workspace().read(cx);
+            let view = ws
+                .pane_view("local", pane)
+                .unwrap()
+                .read(cx)
+                .terminal()
+                .clone();
+            view.read(cx).screen.snapshot().screen_text().join("\n")
+        })
+    };
+    wait_for(vcx, "the prompt", |cx| !screen(cx).trim().is_empty());
+    vcx.update(|window, cx| {
+        let ws = root.read(cx).workspace().read(cx);
+        let v = ws.pane_view("local", pane).unwrap().read(cx);
+        assert!(v.focus_handle(cx).contains_focused(window, cx));
+    });
+    vcx.simulate_input("echo shell-$((40+2))");
+    vcx.simulate_keystrokes("enter");
+    wait_for(vcx, "the echo", |cx| {
+        screen(cx).lines().any(|l| l.trim() == "shell-42")
     });
 
     vcx.update(|window, _| window.remove_window());
