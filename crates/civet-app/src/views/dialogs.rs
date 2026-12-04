@@ -69,7 +69,7 @@ pub fn surface(id: &'static str, width: f32, cx: &App) -> Stateful<gpui::Div> {
         .max_w(px(width))
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(px(12.))
         .rounded(kit::theme::radius::XL)
         .border_1()
         .border_color(p.border)
@@ -161,7 +161,7 @@ pub fn busy_line(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
     div()
         .flex()
         .items_center()
-        .gap_2()
+        .gap(px(8.))
         .text_size(kit::theme::text::XS)
         .text_color(p.quiet)
         .child(Spinner::new().xsmall().color(p.quiet))
@@ -207,6 +207,14 @@ pub fn default_location(store: &Store) -> String {
         .unwrap_or_else(|| "local".into())
 }
 
+/// Button.tsx's `md` size (the dialogs' buttons): 30 px tall, 14 px
+/// across, 13 px text, 5 px corners. gpui-component's own sizes are rem
+/// based (the rem is 13 px), so its medium button is 26 px with 11.4 px text.
+pub fn md_button(b: Button) -> Button {
+    // A pixel size makes the label `text_base` (13 px) and sets no height.
+    b.with_size(px(30.)).h(px(30.)).px(px(14.)).rounded(px(5.))
+}
+
 /// What a Location select item does.
 pub type OnPick = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
 
@@ -225,10 +233,14 @@ pub fn location_select(
         .find(|(h, _)| h == current)
         .map_or_else(|| current.to_owned(), |(_, l)| l.clone());
     let current = current.to_owned();
+    // SelectTrigger: `h-8`, but its `data-[size=default]:h-9` wins (36 px).
     Button::new(id)
         .outline()
+        .with_size(px(36.))
         .w_full()
-        .h(px(32.))
+        .h(px(36.))
+        .px(px(12.))
+        .rounded(px(5.))
         .justify_between()
         .label(shown)
         .dropdown_caret(true)
@@ -451,7 +463,7 @@ impl Render for AddProjectDialog {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_4()
+                        .gap(px(16.))
                         .child(
                             div()
                                 .flex()
@@ -473,11 +485,12 @@ impl Render for AddProjectDialog {
                                 .flex_col()
                                 .gap(px(6.))
                                 .child(label("Folder", cx))
-                                .child(div().flex().gap_2().child(self.path.clone()).when(
+                                .child(div().flex().gap(px(8.)).child(self.path.clone()).when(
                                     is_local,
                                     |d| {
                                         d.child(
                                             Button::new("add-project-choose")
+                                                .map(md_button)
                                                 .outline()
                                                 .label("Choose…")
                                                 .disabled(busy)
@@ -512,15 +525,18 @@ impl Render for AddProjectDialog {
                             div()
                                 .flex()
                                 .justify_end()
-                                .gap_2()
+                                .gap(px(8.))
                                 .child(
                                     Button::new("add-project-cancel")
+                                        .map(md_button)
                                         .outline()
                                         .label("Cancel")
                                         .on_click(close),
                                 )
                                 .child(
                                     Button::new("add-project-submit")
+                                        .map(md_button)
+                                        .debug_selector(|| "add-project-submit".into())
                                         .primary()
                                         .label("Add project")
                                         .disabled(busy || empty)

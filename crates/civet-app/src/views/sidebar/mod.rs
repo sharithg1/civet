@@ -19,7 +19,7 @@ pub mod stubs;
 #[cfg(test)]
 mod tests;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -27,12 +27,12 @@ use civet_client::events::HostState;
 use civet_transport::TransportKind;
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnyElement, App, Context, DragMoveEvent, MouseButton, ScrollHandle, SharedString,
-    Stateful, Subscription, Window, div, px,
+    Anchor, AnyElement, App, Context, DismissEvent, DragMoveEvent, MouseButton, ScrollHandle,
+    SharedString, Stateful, Subscription, Window, div, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::menu::DropdownMenu as _;
+use gpui_component::menu::{DropdownMenu as _, PopupMenu};
 
 use super::chrome::{
     IconName, host_meta, host_state_dot, icon, icon_button, kbd, sidebar_toggle, tooltip,
@@ -87,6 +87,9 @@ pub struct Sidebar {
     scrolled_at: Rc<Cell<Option<u64>>>,
     /// The host whose "…" menu is open (its buttons stay visible).
     host_menu_open: Option<String>,
+    /// The row whose right-click menu is open: its tooltips are off, as
+    /// Radix's modal menu keeps the TS row's `title` from showing over it.
+    row_menu_open: Rc<RefCell<Option<SharedString>>>,
     _subs: Vec<Subscription>,
 }
 
@@ -197,6 +200,7 @@ impl Sidebar {
             archived_opened_at: HashMap::new(),
             scrolled_at: Rc::new(Cell::new(None)),
             host_menu_open: None,
+            row_menu_open: Rc::default(),
             _subs: subs,
         }
     }
@@ -238,6 +242,35 @@ impl Sidebar {
             self.show_archived.insert(wt_key.to_owned());
         }
         cx.notify();
+    }
+
+    /// Whether the right-click menu of row `key` is open.
+    pub(crate) fn row_menu_is_open(&self, key: &str) -> bool {
+        self.row_menu_open.borrow().as_deref() == Some(key)
+    }
+
+    /// A right-click menu builder for row `key` that marks the row's menu
+    /// open until the menu is dismissed (see `row_menu_open`).
+    fn row_menu(
+        &self,
+        key: SharedString,
+        entries: Vec<menus::MenuEntry>,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let (open, this) = (self.row_menu_open.clone(), cx.entity().downgrade());
+        move |m, w, cx| {
+            *open.borrow_mut() = Some(key.clone());
+            let _ = this.update(cx, |_, cx| cx.notify());
+            let (open, this, key) = (open.clone(), this.clone(), key.clone());
+            cx.subscribe_self(move |_, _: &DismissEvent, cx| {
+                if open.borrow().as_ref() == Some(&key) {
+                    *open.borrow_mut() = None;
+                }
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+            menus::build(&entries, 224., m, w, cx)
+        }
     }
 
     // ── Drag to reorder ─────────────────────────────────────────────────
@@ -355,7 +388,7 @@ impl Sidebar {
             .flex()
             .items_center()
             .gap(px(2.))
-            .pr_2()
+            .pr(px(8.))
             .pl(inset.max(px(8.)))
             .child(sidebar_toggle(true, cx))
             .child(div().flex_1().h_full())
@@ -389,8 +422,8 @@ impl Sidebar {
             .flex()
             .flex_col()
             .gap(px(1.))
-            .px_2()
-            .pt_1()
+            .px(px(8.))
+            .pt(px(4.))
             .child(nav_item(
                 "nav-new-worktree",
                 IconName::SquarePen,
@@ -459,17 +492,17 @@ impl Sidebar {
         Some(
             div()
                 .id("selection-bar")
-                .mx_2()
-                .mb_1()
+                .mx(px(8.))
+                .mb(px(4.))
                 .h(px(30.))
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap(px(4.))
                 .rounded(kit::theme::radius::MD)
                 .bg(p.muted)
-                .pr_1()
-                .pl_2()
+                .pr(px(4.))
+                .pl(px(8.))
                 .text_size(kit::theme::text::SM)
                 .tooltip(tooltip(format!(
                     "{count} worktree{s} selected (⌘-click to add or remove)"
@@ -521,8 +554,8 @@ impl Sidebar {
             .flex_none()
             .flex()
             .items_center()
-            .gap_2()
-            .px_2()
+            .gap(px(8.))
+            .px(px(8.))
             .child(
                 div()
                     .id("sidebar-settings")
@@ -533,7 +566,7 @@ impl Sidebar {
                     .items_center()
                     .gap(px(10.))
                     .rounded(kit::theme::radius::MD)
-                    .px_2()
+                    .px(px(8.))
                     .text_size(kit::theme::text::BASE)
                     .text_color(p.soft)
                     .cursor_pointer()
@@ -611,12 +644,12 @@ impl Sidebar {
                 .id(SharedString::from(format!("host-head:{host_id}")))
                 .debug_selector(|| format!("host-head:{host_id}"))
                 .group(group.clone())
-                .mx_2()
+                .mx(px(8.))
                 .h(px(28.))
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_2()
+                .gap(px(8.))
+                .px(px(8.))
                 // Not over its open "…" menu.
                 .when(!menu_open, |d| {
                     d.tooltip(tooltip("Click to collapse, drag to reorder"))
@@ -687,9 +720,6 @@ impl Sidebar {
                                 .right(px(-6.))
                                 .flex()
                                 .items_center()
-                                .when(!menu_open, |d| {
-                                    d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
-                                })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(|_, _, cx| cx.stop_propagation())
                                 .child(
@@ -703,6 +733,10 @@ impl Sidebar {
                                         let s = format!("host-add:{host_id}");
                                         move || s
                                     })
+                                    // Only on hover: not kept by the open
+                                    // menu, as the TS's `hidden group-hover:grid`.
+                                    .opacity(0.)
+                                    .group_hover(group.clone(), |s| s.opacity(1.))
                                     .on_click(
                                         move |_, _, cx| {
                                             cx.stop_propagation();
@@ -724,6 +758,9 @@ impl Sidebar {
                                     .with_size(px(24.))
                                     .icon(IconName::Ellipsis)
                                     .tooltip(format!("{} actions", host.label))
+                                    .when(!menu_open, |b| {
+                                        b.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
+                                    })
                                     .dropdown_menu_with_anchor(Anchor::TopRight, move |m, w, cx| {
                                         menus::build(&entries, 208., m, w, cx)
                                     })
@@ -744,7 +781,7 @@ impl Sidebar {
         let mut section = div()
             .id(SharedString::from(format!("host:{host_id}")))
             .relative()
-            .mb_3()
+            .mb(px(12.))
             .when(dragging, |d| d.opacity(0.5))
             .on_drag_move(
                 cx.listener(move |this, e: &DragMoveEvent<HostDrag>, _, cx| {
@@ -759,9 +796,9 @@ impl Sidebar {
         if host.transport == Some(TransportKind::Stream) {
             section = section.child(
                 div()
-                    .mx_2()
-                    .px_2()
-                    .pb_1()
+                    .mx(px(8.))
+                    .px(px(8.))
+                    .pb(px(4.))
                     .text_size(kit::theme::text::XXS)
                     .line_height(kit::theme::text::XXS_LINE)
                     .text_color(p.dim)
@@ -823,13 +860,13 @@ impl Sidebar {
                         let s = format!("host-add-row:{host_id}");
                         move || s
                     })
-                    .mx_2()
+                    .mx(px(8.))
                     .h(px(30.))
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .rounded(kit::theme::radius::MD)
-                    .px_2()
+                    .px(px(8.))
                     .text_size(kit::theme::text::BASE)
                     .text_color(p.quiet)
                     .cursor_pointer()
@@ -870,7 +907,7 @@ fn nav_item(
         .items_center()
         .gap(px(10.))
         .rounded(kit::theme::radius::MD)
-        .px_2()
+        .px(px(8.))
         .text_size(kit::theme::text::BASE)
         .text_color(p.soft)
         .when(disabled, |d| d.opacity(0.5))
@@ -919,8 +956,8 @@ impl Render for Sidebar {
                     .flex_1()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .pt_3()
-                    .pb_3()
+                    .pt(px(12.))
+                    .pb(px(12.))
                     .on_drop(cx.listener(|this, d: &HostDrag, _, cx| this.drop_host(d, cx)))
                     .children(sections),
             )

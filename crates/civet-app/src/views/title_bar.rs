@@ -14,6 +14,8 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+
+use crate::views::sidebar::menus::menu_row;
 use gpui_component::{Disableable as _, Icon, Sizable as _};
 
 use super::chrome::{
@@ -389,9 +391,8 @@ impl TitleBar {
                 .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                     let (path, remote) = (path.clone(), remote.clone());
                     let mut menu = menu.min_w(px(224.)).item(
-                        PopupMenuItem::new("Copy remote path")
-                            .icon(IconName::Copy)
-                            .on_click(move |_, _, cx| {
+                        menu_row("Copy remote path", Some(IconName::Copy), false, false).on_click(
+                            move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
                                 if let Some(s) = AppState::try_global(cx).cloned() {
                                     s.toaster.info(
@@ -400,12 +401,12 @@ impl TitleBar {
                                         Duration::from_millis(3200),
                                     );
                                 }
-                            }),
+                            },
+                        ),
                     );
                     if !folder {
                         menu = menu.item(
-                            PopupMenuItem::new("Branch details")
-                                .icon(IconName::GitBranch)
+                            menu_row("Branch details", Some(IconName::GitBranch), false, false)
                                 .on_click(|_, _, cx| {
                                     if let Some(s) = AppState::try_global(cx).cloned() {
                                         s.layout.update(cx, |l, cx| {
@@ -417,19 +418,22 @@ impl TitleBar {
                     }
                     if let Some(pr) = pr.clone() {
                         menu = menu.item(
-                            PopupMenuItem::new(format!("Open PR #{} on GitHub", pr.number))
-                                .icon(IconName::ExternalLink)
-                                .on_click(move |_, _, cx| {
-                                    let pr = pr.clone();
-                                    store_update(cx, |s, cx| s.open_pull_request(&pr, cx));
-                                }),
+                            menu_row(
+                                format!("Open PR #{} on GitHub", pr.number),
+                                Some(IconName::ExternalLink),
+                                false,
+                                false,
+                            )
+                            .on_click(move |_, _, cx| {
+                                let pr = pr.clone();
+                                store_update(cx, |s, cx| s.open_pull_request(&pr, cx));
+                            }),
                         );
                     }
                     if !is_main {
                         let t = target.clone();
                         menu = menu.separator().item(
-                            PopupMenuItem::new("Remove worktree…")
-                                .icon(IconName::Trash)
+                            menu_row("Remove worktree…", Some(IconName::Trash), true, !connected)
                                 .disabled(!connected)
                                 .on_click(move |_, _, cx| {
                                     if let Some(s) = AppState::try_global(cx).cloned() {

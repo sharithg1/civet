@@ -252,9 +252,9 @@ impl Render for WorktreeSwitcher {
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .px_2()
-                        .pt_2()
-                        .pb_1()
+                        .px(px(8.))
+                        .pt(px(8.))
+                        .pb(px(4.))
                         .text_size(kit::theme::text::XS)
                         .line_height(kit::theme::text::XS_LINE)
                         .font_weight(FontWeight::MEDIUM)
@@ -296,7 +296,7 @@ impl Render for WorktreeSwitcher {
                     .flex()
                     .min_w_0()
                     .items_center()
-                    .gap_1()
+                    .gap(px(4.))
                     .overflow_hidden()
                     .text_size(kit::theme::text::XS)
                     .line_height(px(16.))
@@ -344,10 +344,10 @@ impl Render for WorktreeSwitcher {
                     .items_center()
                     .gap(px(10.))
                     .rounded(kit::theme::radius::MD)
-                    .px_2()
+                    .px(px(8.))
                     .py(px(6.))
                     .when(i == sel, |d| d.bg(p.muted))
-                    .when(ri + 1 == g.rows.len(), |d| d.mb_1())
+                    .when(ri + 1 == g.rows.len(), |d| d.mb(px(4.)))
                     .on_click(cx.listener(move |this, _, _, cx| this.open(&key, cx)))
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if this.idx != i {
@@ -482,8 +482,10 @@ impl Render for WorktreeSwitcher {
                     .child(ring_glyph(11., cx))
                     .child(
                         div().min_w_0().flex_1().child(
+                            // Borderless and unpadded, as the TS's bare `<input>`.
                             Input::new(&self.input)
                                 .appearance(false)
+                                .px_0()
                                 .text_size(kit::theme::text::BASE),
                         ),
                     )
@@ -502,7 +504,7 @@ impl Render for WorktreeSwitcher {
                     .max_h((vh * 0.58).min(px(440.)))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .p_1()
+                    .p(px(4.))
                     .flex()
                     .flex_col()
                     .children(children),
@@ -510,11 +512,11 @@ impl Render for WorktreeSwitcher {
             .child(
                 div()
                     .flex()
-                    .gap_4()
+                    .gap(px(16.))
                     .border_t_1()
                     .border_color(p.border)
                     .px(px(14.))
-                    .py_2()
+                    .py(px(8.))
                     .font_family(kit::theme::MONO_FONT)
                     .text_size(kit::theme::text::XXS)
                     .text_color(p.faint)
@@ -544,7 +546,7 @@ impl Render for WorktreeSwitcher {
             .flex_col()
             .items_center()
             .pt(vh * 0.13)
-            .px_4()
+            .px(px(16.))
             .bg(p.scrim)
             .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
                 layout.update(cx, |l, cx| l.set_switcher_open(false, cx))

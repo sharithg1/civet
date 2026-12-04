@@ -564,6 +564,29 @@ fn add_project_preselects_the_host_and_offers_a_new_one(cx: &mut TestAppContext)
     });
 }
 
+#[gpui::test]
+fn add_project_fields_and_buttons_have_the_ts_heights(cx: &mut TestAppContext) {
+    let state = seeded(cx);
+    let (_root, vcx) = open_root(cx);
+    // The app's rem (gpui-component's `Root` sets it to kit's 13 px body
+    // size); the test window has GPUI's 16 px default.
+    vcx.update(|window, cx| {
+        window.set_rem_size(kit::theme::text::SM);
+        state.layout.update(cx, |l, cx| {
+            l.set_add_project(Some(AddProjectRequest { host_id: None }), cx)
+        })
+    });
+    draw(vcx);
+    // The folder field is `h-8`; a single-line `Input` ignores `Input::h`
+    // and would be gpui-component's 26 px.
+    let field = vcx.debug_bounds("folder-path-input").expect("folder field");
+    assert_eq!(field.size.height, px(32.));
+    // Dialog buttons are Button.tsx's `md` (30 px), not gpui-component's
+    // rem-sized 26 px.
+    let submit = vcx.debug_bounds("add-project-submit").expect("submit");
+    assert_eq!(submit.size.height, px(30.));
+}
+
 // ── Remove worktree ─────────────────────────────────────────────────────
 
 #[gpui::test]

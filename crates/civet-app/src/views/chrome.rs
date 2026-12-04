@@ -8,15 +8,24 @@ use civet_client::events::HostState;
 use civet_transport::TransportKind;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Hsla, SharedString, Stateful, div, px, svg};
-pub use kit::chrome::{
-    DotKind, IconName, WindowDrag, icon, icon_button, kbd, status_dot, tooltip, vsep,
-};
+pub use kit::chrome::{DotKind, IconName, WindowDrag, icon, icon_button, kbd, tooltip, vsep};
 
 use crate::app_state::AppState;
 use crate::logic::worktree_view::{Pane, PaneWhat, pane_what, tab_labels};
 use crate::models::store::{DiffSide, DiffTarget, HostView, Store, Tab, TabId, ws_key};
 use crate::theme::ActivePalette as _;
 use kit::theme::hex;
+
+/// `StatusDot`: kit's dot, with the dashed ring StatusDot.tsx draws while
+/// the host is unreachable (`disc`: `border-dashed`); kit draws it solid.
+pub fn status_dot(kind: DotKind, size: f32, cx: &App) -> Div {
+    let d = kit::chrome::status_dot(kind, size, cx);
+    if kind == DotKind::Disc {
+        d.border_dashed()
+    } else {
+        d
+    }
+}
 
 /// Claude's brand colour (ClaudeLogo.tsx `#D97757`).
 pub const CLAUDE_ORANGE: u32 = 0xd97757;

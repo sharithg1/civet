@@ -20,6 +20,7 @@ use crate::logic::worktree_view::{split_branch, worktree_branch};
 use crate::models::layout::WorktreeRef;
 use crate::models::store::{Store, ws_key};
 use crate::theme::ActivePalette as _;
+use crate::views::dialogs::md_button;
 
 /// One consequence line; `bad` ones are marked "!".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,15 +229,17 @@ impl Render for RemoveWorktreeDialog {
                             .mt(px(6.))
                             .flex()
                             .justify_end()
-                            .gap_2()
+                            .gap(px(8.))
                             .child(
                                 Button::new("remove-worktree-cancel")
+                                    .map(md_button)
                                     .outline()
                                     .label("Cancel")
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             )
                             .child(
                                 Button::new("remove-worktree-confirm")
+                                    .map(md_button)
                                     .danger()
                                     .label(if plan.anyway {
                                         "Remove anyway"

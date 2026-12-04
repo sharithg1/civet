@@ -29,6 +29,7 @@ use crate::models::prefs::{AgentKind, CreateStep, PrefValues, StepKind, step_age
 use crate::models::store::{CreateWorktree, is_folder_repo, wt_key};
 use crate::theme::ActivePalette as _;
 use crate::views::chrome::{IconName, icon, project_tile};
+use crate::views::dialogs::md_button;
 
 /// `STEP_KINDS`.
 pub const STEP_KINDS: [(StepKind, &str); 3] = [
@@ -611,19 +612,30 @@ fn small_check(checked: bool, cx: &App) -> gpui::Div {
         })
 }
 
-/// A borderless mono field of the preview line, `chars` wide.
-fn inline_field(state: &Entity<InputState>, chars: usize) -> impl IntoElement {
+/// A borderless mono field of the preview line, `chars` wide, over the
+/// TS's dotted `decoration-dim` underline (the input draws no text
+/// decoration, so a dashed bottom border stands in for it).
+fn inline_field(state: &Entity<InputState>, chars: usize, cx: &App) -> impl IntoElement {
     // 11px mono advances ~6.7px; a little room for the caret.
-    div().flex_none().w(px(chars as f32 * 6.7 + 3.)).child(
-        Input::new(state)
-            .appearance(false)
-            .px_0()
-            .py_0()
-            .h(px(16.))
-            .font_family(kit::theme::MONO_FONT)
-            .text_size(kit::theme::text::XXS)
-            .underline(),
-    )
+    div()
+        .flex_none()
+        .w(px(chars as f32 * 6.7 + 3.))
+        .border_b_1()
+        .border_dashed()
+        .border_color(cx.palette().dim)
+        .child(
+            Input::new(state)
+                .appearance(false)
+                .px_0()
+                .py_0()
+                // `Input::h` sizes only multi-line inputs: pin the field's height.
+                .min_h(px(16.))
+                .max_h(px(16.))
+                // `text-muted-foreground`: the input paints its own foreground.
+                .text_color(cx.palette().quiet)
+                .font_family(kit::theme::MONO_FONT)
+                .text_size(kit::theme::text::XXS),
+        )
 }
 
 impl Render for NewWorktreeDialog {
@@ -718,6 +730,7 @@ impl Render for NewWorktreeDialog {
                     .child(inline_field(
                         &self.branch,
                         (name.chars().count() + 1).max(6),
+                        cx,
                     )),
             )
             .when(!auto && !stem.is_empty(), |d| {
@@ -726,7 +739,7 @@ impl Render for NewWorktreeDialog {
                     div()
                         .id("nw-branch-reset")
                         .debug_selector(|| "nw-branch-reset".into())
-                        .ml_1()
+                        .ml(px(4.))
                         .flex_none()
                         .px(px(2.))
                         .rounded(px(3.))
@@ -750,6 +763,7 @@ impl Render for NewWorktreeDialog {
                             .child(inline_field(
                                 &self.base,
                                 (base_value.chars().count() + 1).max(4),
+                                cx,
                             )),
                     )
             });
@@ -766,10 +780,10 @@ impl Render for NewWorktreeDialog {
                     .id("nw-setup")
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .border_b_1()
                     .border_color(hairline)
-                    .px_2()
+                    .px(px(8.))
                     .py(px(6.))
                     .cursor_pointer()
                     .tooltip(crate::views::chrome::tooltip(
@@ -810,7 +824,7 @@ impl Render for NewWorktreeDialog {
                     .flex()
                     .items_center()
                     .rounded(px(4.))
-                    .px_2()
+                    .px(px(8.))
                     .text_size(kit::theme::text::XS)
                     .cursor_pointer()
                     .when(on, |d| d.bg(p.field).text_color(p.body))
@@ -823,10 +837,10 @@ impl Render for NewWorktreeDialog {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .border_b_1()
                     .border_color(hairline)
-                    .px_2()
+                    .px(px(8.))
                     .py(px(6.))
                     .child(
                         div()
@@ -851,7 +865,13 @@ impl Render for NewWorktreeDialog {
                     .child(
                         div().min_w_0().flex_1().child(
                             Input::new(&row.input)
-                                .h(px(26.))
+                                // `Input::h` sizes only multi-line inputs.
+                                .min_h(px(26.))
+                                .max_h(px(26.))
+                                .px(px(8.))
+                                // FIELD with `border-white/[0.08]`.
+                                .bg(p.field)
+                                .border_color(rgba(0xffffff14))
                                 .font_family(kit::theme::MONO_FONT)
                                 .text_size(kit::theme::text::XS),
                         ),
@@ -883,7 +903,7 @@ impl Render for NewWorktreeDialog {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .px_2()
+                .px(px(8.))
                 .py(px(6.))
                 .child(
                     div()
@@ -894,6 +914,7 @@ impl Render for NewWorktreeDialog {
                         .items_center()
                         .rounded(px(5.))
                         .border_1()
+                        .border_dashed()
                         .border_color(rgba(0xffffff29))
                         .px(px(9.))
                         .text_size(kit::theme::text::XS)
@@ -951,22 +972,28 @@ impl Render for NewWorktreeDialog {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_3()
-                        .child(div().flex().flex_wrap().gap_1().children(chips))
+                        .gap(px(12.))
+                        .child(div().flex().flex_wrap().gap(px(4.)).children(chips))
                         .child(
                             div()
                                 .rounded(px(5.))
                                 .border_1()
                                 .border_color(p.border)
                                 .bg(p.field)
-                                .text_size(kit::theme::text::SM)
-                                .child(Textarea::new(&self.prompt).appearance(false)),
+                                .child(
+                                    // `text-sm leading-normal`: the input's own
+                                    // medium text and 1.25 rem lines are smaller.
+                                    Textarea::new(&self.prompt)
+                                        .appearance(false)
+                                        .text_size(kit::theme::text::SM)
+                                        .line_height(px(19.5)),
+                                ),
                         )
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap_1()
+                                .gap(px(4.))
                                 .child(preview)
                                 .when_some(name_error, |d, e| {
                                     d.child(
@@ -1038,9 +1065,10 @@ impl Render for NewWorktreeDialog {
                             div()
                                 .flex()
                                 .justify_end()
-                                .gap_2()
+                                .gap(px(8.))
                                 .child(
                                     Button::new("nw-cancel")
+                                        .map(md_button)
                                         .outline()
                                         .label("Cancel")
                                         .disabled(busy)
@@ -1048,6 +1076,7 @@ impl Render for NewWorktreeDialog {
                                 )
                                 .child(
                                     Button::new("nw-create")
+                                        .map(md_button)
                                         .primary()
                                         .loading(busy)
                                         .label(if use_main {

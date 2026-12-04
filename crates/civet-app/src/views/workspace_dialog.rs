@@ -28,6 +28,7 @@ use crate::models::floating::{
 use crate::models::store::is_workspace_repo;
 use crate::theme::ActivePalette as _;
 use crate::views::chrome::{IconName, icon};
+use crate::views::dialogs::md_button;
 
 /// `addRoot`: a suggestion fills the first empty row before adding one.
 pub fn add_root(roots: &[String], value: &str) -> (Vec<String>, Option<usize>) {
@@ -327,7 +328,7 @@ impl Render for WorkspaceDialog {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_4()
+                        .gap(px(16.))
                         .when(self.editing.is_none(), |d| {
                             d.child(
                                 div()
@@ -352,7 +353,9 @@ impl Render for WorkspaceDialog {
                                     .child(label("Name", cx))
                                     .child(
                                         Input::new(&self.name)
-                                            .h(px(32.))
+                                            // `Input::h` sizes only multi-line inputs: pin the field's height.
+                                            .min_h(px(32.))
+                                            .max_h(px(32.))
                                             .text_size(kit::theme::text::SM)
                                             .disabled(busy),
                                     ),
@@ -426,15 +429,17 @@ impl Render for WorkspaceDialog {
                             div()
                                 .flex()
                                 .justify_end()
-                                .gap_2()
+                                .gap(px(8.))
                                 .child(
                                     Button::new("workspace-cancel")
+                                        .map(md_button)
                                         .outline()
                                         .label("Cancel")
                                         .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                                 )
                                 .child(
                                     Button::new("workspace-submit")
+                                        .map(md_button)
                                         .primary()
                                         .label(if self.editing.is_some() {
                                             "Save roots"

@@ -346,6 +346,48 @@ fn right_click_opens_the_worktree_menu(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn rows_keep_the_ts_insets_at_the_apps_rem(cx: &mut TestAppContext) {
+    let _state = seeded(cx);
+    let (_view, vcx) = open(cx);
+    // The app's rem is kit's 13 px (gpui-component's `Root`), not 16: a
+    // rem-based `mx_2()` would be 6.5 px.
+    vcx.update(|window, _| window.set_rem_size(kit::theme::text::SM));
+    draw(vcx);
+    let row = bounds(vcx, "wt:a").unwrap();
+    assert_eq!(row.left(), px(8.), "mx-2");
+    assert_eq!(row.size.width, px(260. - 16.));
+    // pt-3 above the first host section.
+    let nav = bounds(vcx, "nav-send-prompt").unwrap();
+    let host = bounds(vcx, "host-head:h").unwrap();
+    assert_eq!(host.top() - nav.bottom(), px(12.));
+    // Menu rows 26 px apart, as the shadcn items.
+    let b = bounds(vcx, "wt:a").unwrap();
+    vcx.simulate_mouse_down(b.center(), MouseButton::Right, Modifiers::none());
+    vcx.simulate_mouse_up(b.center(), MouseButton::Right, Modifiers::none());
+    draw(vcx);
+    let clear = bounds(vcx, "menu:Clear label").unwrap();
+    let archive = bounds(vcx, "menu:Archive").unwrap();
+    assert_eq!(archive.top() - clear.top(), px(26.));
+}
+
+#[gpui::test]
+fn an_open_row_menu_turns_the_rows_tooltip_off(cx: &mut TestAppContext) {
+    let _state = seeded(cx);
+    let (view, vcx) = open(cx);
+    let key = format!("wt:{}", ws_key("h", "a"));
+    let b = bounds(vcx, "wt:a").unwrap();
+    vcx.simulate_mouse_down(b.center(), MouseButton::Right, Modifiers::none());
+    vcx.simulate_mouse_up(b.center(), MouseButton::Right, Modifiers::none());
+    draw(vcx);
+    vcx.update(|_, cx| assert!(view.read(cx).row_menu_is_open(&key)));
+    // Dismissed: the tooltip is back.
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(bounds(vcx, "menu:Archive").is_none(), "the menu closed");
+    vcx.update(|_, cx| assert!(!view.read(cx).row_menu_is_open(&key)));
+}
+
+#[gpui::test]
 fn right_click_on_a_project_offers_stop_tracking(cx: &mut TestAppContext) {
     let _state = seeded(cx);
     let (_view, vcx) = open(cx);
@@ -754,4 +796,21 @@ fn new_worktree_targets_the_selection_else_a_connected_host(cx: &mut TestAppCont
         s.on_host_state(host_event(HostState::Disconnected), cx)
     });
     cx.update(|cx| assert_eq!(new_worktree_target(state.store.read(cx)), None));
+}
+
+#[test]
+fn disabled_menu_rows_are_drawn_at_half_opacity() {
+    let a = wt("a", "r", false);
+    let m = menus::worktree_menu("h", &a, &WorktreeMenuCtx::default());
+    let item = |label: &str| {
+        m.iter()
+            .find_map(|e| match e {
+                menus::MenuEntry::Item(i) if i.label == label => Some(i.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    // Nothing to clear: shadcn's `data-[disabled]:opacity-50`.
+    assert_eq!(menus::disabled_opacity(item("Clear label").disabled), 0.5);
+    assert_eq!(menus::disabled_opacity(item("Archive").disabled), 1.);
 }
