@@ -17,6 +17,7 @@ pub mod assets;
 pub mod bench;
 pub mod client;
 pub mod keymap;
+pub mod logic;
 pub mod spike;
 pub mod terminal;
 pub mod theme;

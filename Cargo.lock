@@ -1134,6 +1134,7 @@ name = "civet-app"
 version = "0.8.2"
 dependencies = [
  "anyhow",
+ "chrono",
  "civet-client",
  "civet-proto",
  "civet-term",

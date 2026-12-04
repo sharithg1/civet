@@ -14,6 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+# Local days for the usage roll-ups (logic/usage.rs).
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 civet-client.workspace = true
 civet-proto.workspace = true
 civet-term.workspace = true
