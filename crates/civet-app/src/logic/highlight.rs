@@ -12,8 +12,8 @@
 
 use std::ops::Range;
 
-use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, UnderlineStyle, px};
-use gpui_component::highlighter::SyntaxHighlighter;
+use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, StrikethroughStyle, UnderlineStyle, px};
+use gpui_component::highlighter::{LanguageRegistry, SyntaxHighlighter};
 use gpui_component::input::{HighlightStyleResolver, Rope};
 use kit::theme::hex;
 
@@ -217,6 +217,60 @@ pub fn grammar_for(lang: &str) -> Option<&'static str> {
     })
 }
 
+/// Query patterns added to gpui-component's grammars where Shiki's
+/// TextMate scopes colour what the tree-sitter queries leave plain, by
+/// grammar: (grammar, prepended, appended). The highlighter keeps the
+/// *first* name of two captures of one node, so patterns that rename a
+/// node captured upstream go first; for nested nodes the later capture
+/// wins, so patterns that colour a child over its parent go last.
+const QUERY_PATCHES: [(&str, &str, &str); 4] = [
+    (
+        "bash",
+        // `entity.name.command` and `string.unquoted.argument` (flags
+        // stay the upstream `@constant`).
+        "(command_name) @function.command\n\
+         ((command argument: (word) @string.argument) (#not-match? @string.argument \"^-\"))\n",
+        "",
+    ),
+    (
+        "rust",
+        // `keyword.operator.*`: access, namespace, arrows, `?`, `=` and
+        // the binary / unary operators.
+        "[\".\" \"::\" \"->\" \"=>\" \"?\" \"=\"] @operator\n\
+         (binary_expression operator: _ @operator)\n\
+         (compound_assignment_expr operator: _ @operator)\n\
+         (unary_expression [\"-\" \"!\"] @operator)\n",
+        "",
+    ),
+    (
+        "markdown",
+        // `markup.quote` (marker and text); a fence's info string is plain.
+        "[(block_quote_marker) (block_continuation)] @markup.quote\n",
+        "\n(block_quote) @markup.quote\n(info_string) @none\n",
+    ),
+    (
+        "markdown_inline",
+        // `markup.strikethrough`.
+        "",
+        "\n((strikethrough) @strikethrough (#set! highlight.allow-overlap))\n",
+    ),
+];
+
+/// Adds [`QUERY_PATCHES`] to the grammar registry, once.
+fn patch_grammars() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let registry = LanguageRegistry::singleton();
+        for (name, before, after) in QUERY_PATCHES {
+            let Some(mut config) = registry.language(name) else {
+                continue;
+            };
+            config.highlights = format!("{before}{}{after}", config.highlights).into();
+            registry.register(name, &config);
+        }
+    });
+}
+
 /// `github-dark-default`'s colours (Shiki's theme, from primer's
 /// github-vscode-theme, MIT).
 pub mod colors {
@@ -303,24 +357,39 @@ impl GithubDark {
                 _ => {}
             }
         }
-        if matches!(lang, "shellscript" | "fish" | "make") && name.starts_with("function") {
-            // Shiki scopes a command name `entity.name.command`.
+        if (matches!(lang, "shellscript" | "fish" | "make") && name.starts_with("function"))
+            || name == "function.command"
+        {
+            // Shiki scopes a command name `entity.name.command` (in a
+            // Markdown fence too).
             return Some(Self::color(entity()));
         }
         let js = matches!(lang, "javascript" | "jsx" | "typescript" | "tsx");
         Some(match name {
             "comment" => Self::color(comment()),
+            // Shiki's TOML / INI leave `=` plain.
+            "operator" if matches!(lang, "toml" | "ini") => Self::color(foreground()),
             "keyword" | "operator" | "preproc" | "conditional" | "repeat" | "include" => {
                 Self::color(keyword())
             }
             "string" | "string.regex" | "string.special" | "text.reference" | "link_text"
             | "text.uri" => Self::color(string()),
+            // `markup.underline.link`: underlined, in the foreground.
             "link_uri" => HighlightStyle {
                 underline: Some(UnderlineStyle {
                     thickness: px(1.),
                     ..UnderlineStyle::default()
                 }),
-                ..Self::color(string())
+                ..Self::color(foreground())
+            },
+            "markup.quote" => Self::color(tag()),
+            // Keeps the colour of what it strikes.
+            "strikethrough" => HighlightStyle {
+                strikethrough: Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    ..StrikethroughStyle::default()
+                }),
+                ..HighlightStyle::default()
             },
             "string.escape"
             | "string.special.symbol"
@@ -386,6 +455,7 @@ pub fn highlight_runs(text: &str, lang: &str) -> Option<Vec<(Range<usize>, Highl
     if text.is_empty() {
         return Some(Vec::new());
     }
+    patch_grammars();
     let mut highlighter = SyntaxHighlighter::new(grammar);
     highlighter.update(None, &Rope::from_str(text), None);
     let fg = colors::foreground();
@@ -528,8 +598,13 @@ mod tests {
                 "{lang}"
             );
         }
-        // Every grammar builds (not the plain-text fallback).
-        for lang in LANGUAGES.iter().filter_map(|l| grammar_for(l)) {
+        // Every grammar builds (not the plain-text fallback), patched too.
+        patch_grammars();
+        for lang in LANGUAGES
+            .iter()
+            .filter_map(|l| grammar_for(l))
+            .chain(["markdown_inline"])
+        {
             let h = SyntaxHighlighter::new(lang);
             assert_eq!(h.language().as_ref(), lang);
         }
@@ -595,6 +670,69 @@ mod tests {
         let lines = highlight(json, "jsonc").unwrap();
         assert_eq!(color_of(&lines, 0, json, "\"a\""), Some(colors::tag()));
         assert_eq!(color_of(&lines, 0, json, "true"), Some(colors::constant()));
+    }
+
+    fn style_of(lines: &HighlightLines, line: usize, text: &str, word: &str) -> HighlightStyle {
+        let at = text.split('\n').nth(line).unwrap().find(word).unwrap();
+        lines[line]
+            .iter()
+            .find(|(r, _)| r.start <= at && at < r.end)
+            .map(|(_, s)| *s)
+            .unwrap()
+    }
+
+    #[test]
+    fn rust_operators_are_keywords_as_in_shiki() {
+        let text = "let t = self.token.clone().ok_or(Error::NoToken)?;\nfn f() -> u8 { a + b }";
+        let lines = highlight(text, "rust").unwrap();
+        for op in ["=", ".", "::", "?"] {
+            assert_eq!(
+                color_of(&lines, 0, text, op),
+                Some(colors::keyword()),
+                "{op}"
+            );
+        }
+        assert_eq!(color_of(&lines, 1, text, "->"), Some(colors::keyword()));
+        assert_eq!(color_of(&lines, 1, text, "+"), Some(colors::keyword()));
+        assert_eq!(color_of(&lines, 0, text, ";"), Some(colors::foreground()));
+    }
+
+    #[test]
+    fn shell_commands_and_arguments_as_in_shiki() {
+        let text = "cargo build --release";
+        let lines = highlight(text, "shellscript").unwrap();
+        assert_eq!(color_of(&lines, 0, text, "cargo"), Some(colors::entity()));
+        assert_eq!(color_of(&lines, 0, text, "build"), Some(colors::string()));
+        assert_eq!(
+            color_of(&lines, 0, text, "--release"),
+            Some(colors::constant())
+        );
+        let md = "```sh\ncargo build --release\n```";
+        let lines = highlight(md, "markdown").unwrap();
+        assert_eq!(color_of(&lines, 1, md, "cargo"), Some(colors::entity()));
+        assert_eq!(color_of(&lines, 1, md, "build"), Some(colors::string()));
+        // The info string is plain.
+        assert_eq!(color_of(&lines, 0, md, "sh"), Some(colors::foreground()));
+    }
+
+    #[test]
+    fn markdown_quotes_strikes_and_links_as_in_shiki() {
+        let md = "> quoted *text*\n\n~~gone~~ and [a](https://x.dev/a)";
+        let lines = highlight(md, "markdown").unwrap();
+        assert_eq!(color_of(&lines, 0, md, ">"), Some(colors::tag()));
+        assert_eq!(color_of(&lines, 0, md, "quoted"), Some(colors::tag()));
+        assert!(style_of(&lines, 2, md, "gone").strikethrough.is_some());
+        assert!(style_of(&lines, 2, md, "and").strikethrough.is_none());
+        let link = style_of(&lines, 2, md, "https");
+        assert_eq!(link.color, Some(colors::foreground()));
+        assert!(link.underline.is_some());
+    }
+
+    #[test]
+    fn toml_equals_is_plain() {
+        let toml = "name = \"civet\"";
+        let lines = highlight(toml, "toml").unwrap();
+        assert_eq!(color_of(&lines, 0, toml, "="), Some(colors::foreground()));
     }
 
     #[test]
