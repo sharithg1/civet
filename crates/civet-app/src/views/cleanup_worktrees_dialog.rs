@@ -493,33 +493,6 @@ fn destructive_button(
         .child(label)
 }
 
-/// `CIVET_DEV_CLEANUP=1` (feature `dev-hooks`): opens the dialog for the
-/// active worktree's repo once there is one, for review shots (the
-/// sidebar's "Clean up worktrees…" item comes with Phase 3).
-#[cfg(feature = "dev-hooks")]
-pub fn dev_open_on_start(cx: &mut gpui::App) {
-    let store = AppState::global(cx).store.clone();
-    let done = std::rc::Rc::new(std::cell::Cell::new(false));
-    cx.observe(&store, move |store, cx| {
-        if done.get() {
-            return;
-        }
-        let target = {
-            let s = store.read(cx);
-            s.active.as_ref().and_then(|a| {
-                s.worktree_info(&a.host_id, &a.worktree)
-                    .map(|(r, _)| (a.host_id.clone(), r.repo.id.0.clone()))
-            })
-        };
-        let Some((host, repo)) = target else { return };
-        done.set(true);
-        git_models(cx)
-            .lifecycle
-            .update(cx, |l, cx| l.open_cleanup(&host, &repo, cx));
-    })
-    .detach();
-}
-
 impl Focusable for CleanupWorktreesDialog {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
