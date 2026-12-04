@@ -9,6 +9,8 @@
 //! - [`store`]: the daemon mirror and the workspaces (`store.ts`).
 //! - [`floating`]: floating workspaces (`floating.ts`).
 //! - [`updates`]: in-app updates (`kit::updater`; see `crate::updater`).
+//! - [`prompts`], [`usage`], [`stats`], [`templates`]: broadcast / queued
+//!   prompts, agent usage, host stats, worktree templates (Phase 6).
 //!
 //! [`AppState`](crate::app_state::AppState) holds one of each.
 
@@ -20,3 +22,8 @@ pub mod saved_hosts;
 pub mod store;
 pub mod toasts;
 pub mod updates;
+// Phase 6.
+pub mod prompts;
+pub mod stats;
+pub mod templates;
+pub mod usage;
