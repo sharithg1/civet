@@ -6,7 +6,8 @@ install it, see the [README](../README.md).
 Civet is a remote-first workspace for coding agents. A Rust daemon,
 `civetd`, runs on your Linux dev box. It owns repos, git worktrees, the
 PTYs of every shell and agent pane, and each pane's terminal screen and
-scrollback. A Tauri desktop app on your Mac shows those panes in xterm.js.
+scrollback. A desktop app on your Mac (`civet-app`, pure Rust on GPUI)
+shows those panes in its own terminal view.
 The client talks to the daemon over a mosh-style transport on QUIC: SSH is
 used once to start the daemon and exchange a session key, then the server
 sends screen diffs, the client numbers its keystrokes, and the session
@@ -32,7 +33,7 @@ packet, not a new TCP + SSH + WebSocket handshake.
   agent status hooks.
 
 ```
- Mac: civet-desktop (Tauri + React + xterm.js)        Linux host: civetd
+ Mac: civet-app (GPUI) over civet-client             Linux host: civetd
       ClientSession (resume, input seq, stall)  ══QUIC/UDP══►  SessionManager
       wake detector, prediction                                PTYs ─► PaneTerminal (alacritty_terminal)
             └── ssh (bootstrap; stdio-tunnel fallback) ──────►  diff → VT, scrollback store
@@ -47,20 +48,21 @@ packet, not a new TCP + SSH + WebSocket handshake.
 | `civet-term` | `crates/civet-term` | Server-side terminal per pane (alacritty_terminal), snapshots, snapshot → VT diff encoder, absolute-numbered scrollback. |
 | `civet-session` | `crates/civet-session` | PTYs, repos/worktrees via the git CLI, input dedup, per-client subscriptions with mosh-style flow control, agent status. |
 | `civetd` | `crates/civetd` | The daemon (`serve`, `bootstrap`, `stdio-tunnel`, `version`), the client bootstrap library (ssh, install, stdio tunnel) and `civet-cli`, a test client. |
-| `civet-client` | `crates/civet-client` | The desktop's client core, shared by both apps: `HostManager` (connect, reconnect, every daemon command), pane attach and record batching, link state, local-echo prediction, port forwards, wake poller. |
-| `civet-desktop` | `crates/civet-desktop` | Tauri 2 app: commands, binary channels, AppKit wake observer, notifications, updater; React UI in `ui/`. |
-| `civet-app` | `crates/civet-app` | The GPUI port of the desktop app, in progress (Phase 0 spike). Plan, status and dev env vars: [docs/GPUI-PORT.md](GPUI-PORT.md). |
+| `civet-client` | `crates/civet-client` | The desktop app's client core, no UI toolkit: `HostManager` (connect, reconnect, every daemon command), events, pane attach and record batching, link state, local-echo prediction, port forwards, wake poller, open helpers, log file. |
+| `civet-app` | `crates/civet-app` | The desktop app: pure Rust on [GPUI](https://www.gpui.rs), built on [kit](https://github.com/sharithg1/kit) and gpui-component. Models, views, the terminal element (`src/terminal/`), the updater (`kit::updater`). It replaced the Tauri 2 app (`crates/civet-desktop`, React + xterm.js) after 0.8.2; the port's plan and record: [docs/GPUI-PORT.md](GPUI-PORT.md). |
 | `civet-e2e` | `tests/e2e` | Hardening harness: UDP impairment proxy, network-change / loss / sleep / restart / fallback / throughput / memory scenarios. |
 
-`civet-desktop`, `civet-app` and `civet-e2e` are not default members: `cargo build` /
-`cargo test` at the root cover the daemon-side crates only.
+`civet-app` and `civet-e2e` are not default members: `cargo build` /
+`cargo test` at the root cover the daemon-side crates and `civet-client`
+only.
 
 ## Build and run
 
 Requirements: Rust (the version pinned by `rust-toolchain.toml`; rustup
 installs it on first use),
-`git`; for the desktop app Node + pnpm; for remote binaries zig +
-`cargo-zigbuild`.
+`git`; the desktop app builds and runs on macOS only; for remote binaries
+zig + `cargo-zigbuild`; Node (`npx`) only to sign update bundles (see
+[RELEASING.md](RELEASING.md)).
 
 ### First run
 
@@ -80,18 +82,21 @@ installs it on first use),
    scripts/build-remote.sh --install            # x86_64 + aarch64 musl -> ~/.civet/dist
    ```
 
-3. Run the app:
+3. Run the app, hidden and on scratch state (see [Desktop app](#desktop-app)):
 
    ```sh
-   cd crates/civet-desktop/ui && pnpm install
-   pnpm tauri dev                               # builds the Rust side too
+   S=$(mktemp -d)
+   scripts/gpui-dev-fixtures.sh $S --empty      # builds civetd + the app, writes $S/env
+   env $(cat $S/env) target/debug/civet-app
    ```
 
-   Connect "This Mac" (uses the workspace `target/debug/civetd`; build it
-   with `cargo build -p civetd` first) or an ssh destination (key or agent
-   auth; `~/.ssh/config` aliases work).
+   To see the window, leave `CIVET_DEV_BACKGROUND=1` out of `$S/env` (it
+   then takes focus). Connect "This Mac" (uses the workspace `target/debug/civetd`) or an ssh
+   destination (key or agent auth; `~/.ssh/config` aliases work). With
+   `CIVET_STATE_DIR` set, daemons are uploaded from `$CIVET_STATE_DIR/dist`
+   instead of `~/.civet/dist`: point `CIVET_DIST_DIR` at step 2's.
 
-A packaged app (`pnpm tauri build`) needs none of steps 1–2 at runtime: it
+A packaged app (`scripts/bundle.sh`) needs none of steps 1–2 at runtime: it
 bundles the daemons (see [Desktop app](#desktop-app)).
 
 ### Daemon
@@ -106,9 +111,10 @@ target/release/civetd bootstrap --state-dir /tmp/civet  # start detached or reat
 State lives in `~/.civet` (override with `--state-dir` or
 `CIVET_STATE_DIR`). UDP ports 60001–60999 (`CIVET_PORT_RANGE`), logs in
 `<state>/logs/civetd.log` when detached (`CIVET_LOG` filter). The desktop
-app logs to stderr and to `<state>/logs/civet-desktop.log` (`~/.civet-dev`
-for debug builds; same filter): link stalls with the threshold in use,
-failovers, probes (debug) and reconnects are there.
+app logs to stderr and to `<state>/logs/civet-desktop.log` (the Tauri app's
+file name, kept; `~/.civet-dev` for debug builds; same filter): link stalls
+with the threshold in use, failovers, probes (debug) and reconnects are
+there.
 
 Static Linux binaries for remote hosts (`civetd-<triple>` files, the layout
 the bootstrap uploads from):
@@ -148,24 +154,56 @@ Data commands print JSON; see `civet-cli --help` and
 
 ### Desktop app
 
+`crates/civet-app` (GPUI, macOS only). Every dev run is hidden and uses
+scratch state, so it never takes focus from whoever is using the Mac and
+never touches real Civet state:
+
 ```sh
-cd crates/civet-desktop/ui
-pnpm install
-pnpm tauri dev          # the Tauri app (builds the Rust side too)
-pnpm dev                # UI only in a browser, against the in-memory mock backend
-pnpm tauri build --bundles app   # release Civet.app with the daemons bundled
+S=$(mktemp -d)
+CIVET_STATE_DIR=$S/state CIVET_WEBKIT_DIR=$S/webkit CIVET_DEV_BACKGROUND=1 \
+  cargo run -p civet-app --features screenshot
 ```
 
-`tauri build` first runs `scripts/build-remote.sh --bundle`
-(`beforeBuildCommand`): `civetd` for x86_64 and aarch64 Linux (musl, via
-zig) and for this Mac, into `crates/civet-desktop/civet-dist/`, which is
-bundled as `Civet.app/Contents/Resources/civet-dist/`. The app uploads from
-there first (then `$CIVET_DIST_DIR`, `~/.civet/dist`) and runs the bundled
-Mac `civetd` for "This Mac". `tauri dev` stays fast: it bundles nothing and
-uses `~/.civet/dist` plus the workspace `target/debug/civetd`.
-`CIVET_SKIP_DAEMONS=1 pnpm tauri build` skips the daemon builds.
-`pnpm tauri build --target x86_64-apple-darwin` bundles the x86_64 Mac
-`civetd` (the script follows Tauri's `TAURI_ENV_TARGET_TRIPLE`).
+| Variable | Feature | Effect |
+|---|---|---|
+| `CIVET_DEV_BACKGROUND=1` | `dev-hooks` | Accessory app (no Dock icon, no menu bar), never activates, windows open hidden. Use it on every run. |
+| `CIVET_STATE_DIR` | | State dir (client id, logs, saved hosts and prefs, local daemon). Always a scratch dir in dev. |
+| `CIVET_WEBKIT_DIR` | | Where the one-time import looks for the Tauri app's WebKit localStorage (default `~/Library/WebKit`). Point it at scratch. |
+| `CIVET_DEV_INPUT=<file>` | `dev-hooks` | `kit::dev::input`: drive the app from a command file (keys, text, clicks, `shot <png>`). |
+| `CIVET_SCREENSHOT=<png>` | `screenshot` | Offscreen capture of the main window after `CIVET_SCREENSHOT_DELAY_MS` (1500), then quit. |
+| `CIVET_DEV_BENCH=<md>` | `screenshot` | The renderer benchmark (`src/bench.rs`); writes a markdown table, quits. |
+| `CIVET_DEV_STATS=1` | | Logs frame / input latency percentiles every 5 s. |
+| `CIVET_NO_UPDATE_CHECK=1` | | No update checks (debug builds check only with `CIVET_UPDATE_ENDPOINT` set). |
+| `CIVET_LOG` | | `tracing` filter (default `info`), to stderr and `<state>/logs/civet-desktop.log`. |
+
+`scripts/gpui-dev-fixtures.sh SCRATCH` sets up a scratch state dir with a
+local `civetd`, a git repo with worktrees and uncommitted changes, a shell
+pane and a fake agent pane, and the host saved so the app reconnects at
+start; `--empty` gives a first-run connect screen, `--stop` stops its
+daemon. It builds `civetd` and the app and writes the environment to
+`SCRATCH/env`:
+
+```sh
+scripts/gpui-dev-fixtures.sh $S
+env $(cat $S/env) CIVET_DEV_INPUT=$S/input target/debug/civet-app
+```
+
+The local daemon is started detached (`civetd serve --detach
+--state-dir <state>`) and outlives the app: stop it by pid
+(`pgrep -f "<state>"`) when done. Native chrome (traffic lights, menus,
+dialogs, notifications) can only be checked in a visible run (no
+`CIVET_DEV_BACKGROUND`), which takes focus.
+
+Outside a bundle (`cargo run`) the app uploads daemons from
+`$CIVET_DIST_DIR`, then `~/.civet/dist`, and runs the workspace
+`target/debug/civetd` for "This Mac". `scripts/bundle.sh` builds the
+packaged `Civet.app`: it builds `civetd` for x86_64 and aarch64 Linux
+(musl, via zig) and this Mac with `scripts/build-remote.sh` (or takes them
+from `--daemons DIR`) and copies them into
+`Civet.app/Contents/Resources/civet-dist/`. The packaged
+app uploads from there first (then `$CIVET_DIST_DIR`, `~/.civet/dist`) and
+runs the bundled Mac `civetd` for "This Mac". `scripts/bundle.sh --help`
+lists its options (`--arch`, `--dmg`, `--no-daemons`, …).
 
 Releases (tag, GitHub Release with the app and the daemons, signing):
 see [docs/RELEASING.md](RELEASING.md).
@@ -219,10 +257,11 @@ other preferences.
 ## Tests
 
 ```sh
-cargo test                                  # daemon-side crates (fast)
-cargo test-core                             # everything except the desktop crate
-cargo test -p civet-desktop                 # desktop Rust side; UI: cd crates/civet-desktop/ui && pnpm test
-cargo clippy-core                           # lint gate (-D warnings)
+cargo test                                  # daemon-side crates and civet-client (fast)
+cargo test-core                             # everything except the desktop app (civet-app)
+cargo test -p civet-app                     # the desktop app (macOS): logic, models, #[gpui::test] views, a live pane
+cargo clippy-core                           # lint gate (-D warnings), without civet-app
+cargo clippy -p civet-app --all-targets --all-features -- -D warnings
 
 cargo test -p civet-e2e                     # hardening scenarios, ~2 min (debug)
 scripts/e2e-report.sh                       # all of them incl. long ones, release, metrics table
@@ -239,7 +278,7 @@ CIVETD_BIN="$PWD/target/debug/civetd" cargo nextest run --profile ci --workspace
 cargo test --doc --workspace --all-features --locked
 ```
 
-On Linux, add `--exclude civet-desktop --exclude civet-app` to both commands. Cargo builds the
+On Linux, add `--exclude civet-app` to both commands. Cargo builds the
 daemon for its integration tests; `CIVETD_BIN` lets the e2e harness reuse it.
 Doctests run separately because nextest does not run them.
 
@@ -283,10 +322,10 @@ on the client's mirror of the screen (server echo, no local prediction).
 | Plan success metric | Target | Measured | Status |
 |---|---|---|---|
 | Network back → live, typeable terminal | < 200 ms | Client rebind (wake / Wi-Fi switch, `notify_network_change`), 20 runs: p50 7.3 / p95 9.9 ms at 0 ms RTT; p50 109.7 / p95 112.2 ms at 100 ms RTT (= 1 RTT). After a blackout with output running, at 50 ms RTT: 10 s → 118 ms to echo, 60 s → 116 ms, 300 s → 168 ms. Silent NAT rebinding, 20 runs: p95 9.9 ms at 0 ms RTT, **p95 214.9 ms at 100 ms RTT** (2 RTT, see note 1) | Met for wake / network change; NAT rebinding misses at 100 ms RTT by design of QUIC |
-| Keystroke → screen (local echo) | < 10 ms | What is measured: `ClientSession::send_input` → the echoed bytes in the client's mirror of the screen (in-process client, loopback, release), i.e. the server echo with no prediction: p50 9.0 ms at 0 ms RTT. Not measured: xterm.js rendering in the webview, and local-echo prediction (the predicted cells are queued to the pane's channel in the same `write_input` call and flushed by the ≤ 4 ms batcher; on by default above 30 ms RTT, Settings → Local echo prediction) | Server echo met on a LAN-like link; end-to-end on screen not measured |
+| Keystroke → screen (local echo) | < 10 ms | What is measured: `ClientSession::send_input` → the echoed bytes in the client's mirror of the screen (in-process client, loopback, release), i.e. the server echo with no prediction: p50 9.0 ms at 0 ms RTT. Not measured: rendering on screen (then xterm.js in the Tauri app's webview; the GPUI renderer's cost is in [GPUI-PORT.md](GPUI-PORT.md#measurements)), and local-echo prediction (the predicted cells are queued to the pane's channel in the same `write_input` call and flushed by the ≤ 4 ms batcher; on by default above 30 ms RTT, Settings → Local echo prediction) | Server echo met on a LAN-like link; end-to-end on screen not measured |
 | Survives Wi-Fi change, lid close/open, client restart: 100% of runs, no lost output | 100% | 40/40 rebinds at each RTT migrated without reconnect; 10 / 60 / 300 s blackouts with output running: resumed in place, every line present once and in order (300 s: 5084 lines printed while away, 3078-line replay gap fetched); client restart (token or fresh): every line present; 60 s soak at 10% loss with 21 network changes (incl. 7 s blackouts, 2 resumed re-dials): typed text exact. 5% / 20% loss at 100 ms RTT: input exactly once and in order, screen converged, history exact. Real macOS sleep (`scripts/sleep-wake-loop.sh`): not run here | Met (simulated) |
 | Idle daemon memory per session | < 20 MB | +0.27 MiB per idle shell pane (daemon RSS 6.8 → 9.5 MiB for 10 panes); +5.1 MiB per pane after filling the 10 000-line scrollback (was 18.4 MiB with a 64-snapshot ring; note 2) | Met |
-| Installed client size | < 25 MB | `Civet.app` 0.1.2 (`pnpm tauri build --bundles app`, aarch64 release, 2026-10-15): **20.2 MiB**, of which the app binary is 8.6 MB and the bundled daemons 12.5 MB (`civetd` x86_64 Linux 4.4 MB, aarch64 Linux 4.0 MB, aarch64 macOS 4.1 MB) | Met |
+| Installed client size | < 25 MB | `Civet.app` 0.1.2 (the Tauri app, `pnpm tauri build --bundles app`, aarch64 release, 2026-10-15; the GPUI app is not measured yet): **20.2 MiB**, of which the app binary is 8.6 MB and the bundled daemons 12.5 MB (`civetd` x86_64 Linux 4.4 MB, aarch64 Linux 4.0 MB, aarch64 macOS 4.1 MB) | Met |
 
 Other numbers (same runs):
 
