@@ -63,6 +63,8 @@ describe('TauriBackend commands', () => {
     await backend.daemonInfo('h')
     await backend.reconnectHost('dev@box')
     await backend.restartDaemon('local')
+    await backend.keepAwake()
+    await backend.setKeepAwake(true)
     expect(invoke.mock.calls).toEqual([
       ['connect_host', { target: { kind: 'ssh', destination: 'dev@box' }, transport: 'ssh' }],
       ['disconnect_host', { hostId: 'dev@box' }],
@@ -110,7 +112,9 @@ describe('TauriBackend commands', () => {
       ['ping', { hostId: 'h' }],
       ['daemon_info', { hostId: 'h' }],
       ['reconnect_host', { hostId: 'dev@box' }],
-      ['restart_daemon', { hostId: 'local' }]
+      ['restart_daemon', { hostId: 'local' }],
+      ['keep_awake', {}],
+      ['set_keep_awake', { on: true }]
     ])
   })
 

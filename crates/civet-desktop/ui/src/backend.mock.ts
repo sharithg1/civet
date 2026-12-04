@@ -2527,6 +2527,14 @@ export class MockBackend implements CivetBackend {
     const text = await navigator.clipboard?.readText().catch(() => '')
     return text || this.clipboard
   }
+  private awake = false
+  async keepAwake() {
+    return this.awake
+  }
+  async setKeepAwake(on: boolean) {
+    this.awake = on
+    return on
+  }
 
   async onHostState(cb: (e: HostStateEvent) => void) {
     return this.emitter.on('civet://host-state', cb)

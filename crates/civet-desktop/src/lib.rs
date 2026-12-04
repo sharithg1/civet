@@ -9,12 +9,14 @@
 //! * [`linkstate`]: `LinkState` → host state ("reconnecting" after 1 s).
 //! * [`logfile`]: the app's size-capped log file under the state dir.
 //! * [`wake`]: sleep/wake and network-change detection.
+//! * [`awake`]: Keep Mac Awake (no idle sleep while on, like `caffeinate`).
 //! * [`connect`]: ssh bootstrap, QUIC with stdio-tunnel fallback, local mode.
 //! * [`forwards`]: listening-port watch and TCP port forwarding per host.
 //! * [`updater`]: in-app updates, the app menu and the About window.
 //!
 //! The React frontend lives in `ui/`.
 
+pub mod awake;
 pub mod batch;
 pub mod clipboard;
 pub mod commands;

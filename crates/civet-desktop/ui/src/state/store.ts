@@ -164,6 +164,8 @@ type State = {
   seen: Record<string, number>
   /** hostId → "running>available" upgrade the user postponed ("Later") */
   dismissedUpgrades: Record<string, string>
+  /** Keep Mac Awake is on (the status bar's cup; Rust holds the assertion). */
+  keepAwake: boolean
 }
 
 export const useStore = create<State>(() => ({
@@ -197,7 +199,8 @@ export const useStore = create<State>(() => ({
   removeRefused: {},
   mru: [],
   seen: {},
-  dismissedUpgrades: {}
+  dismissedUpgrades: {},
+  keepAwake: false
 }))
 
 // Remember the panel toggles (title bar buttons, ⌥B / ⌥E) and the right tab.
@@ -254,6 +257,15 @@ export function reportError(title: string, err: unknown): void {
   pushToast({ kind: 'error', title, body: e.message }, 9000)
 }
 
+/** Turn Keep Mac Awake on or off (the status bar's cup). */
+export async function toggleKeepAwake(): Promise<void> {
+  try {
+    set({ keepAwake: await backend().setKeepAwake(!get().keepAwake) })
+  } catch (err) {
+    reportError('Could not change Keep Mac Awake', err)
+  }
+}
+
 // ── Initialisation ────────────────────────────────────────────────────────
 
 export async function initApp(b: CivetBackend): Promise<() => void> {
@@ -281,6 +293,11 @@ export async function initApp(b: CivetBackend): Promise<() => void> {
       .setPrediction(usePrefs.getState().prediction !== 'off')
       .catch((err: unknown) => reportError('Could not change local echo prediction', err))
   pushPrediction()
+  // Keep Mac Awake as Rust has it (off at launch; kept over a webview reload).
+  void b
+    .keepAwake()
+    .then((on) => set({ keepAwake: on }))
+    .catch(() => {})
   const unPrefs = onPrefsChange((next, prev) => {
     if (next.prediction !== prev.prediction) pushPrediction()
   })

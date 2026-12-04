@@ -76,6 +76,7 @@ function fakeBackend(over: Partial<CivetBackend> = {}): CivetBackend {
       diff: ''
     }),
     setPrediction: vi.fn(noop),
+    keepAwake: async () => false,
     notifyNetworkChange: noop,
     onHostState: un,
     onBootstrapProgress: un,
@@ -91,6 +92,25 @@ afterEach(() => {
 })
 
 describe('store', () => {
+  it('toggles Keep Mac Awake through the backend and reports a failure', async () => {
+    const setKeepAwake = vi.fn(async (on: boolean) => on)
+    useStore.setState({ backend: fakeBackend({ setKeepAwake }), keepAwake: false })
+    await store.toggleKeepAwake()
+    expect(setKeepAwake).toHaveBeenLastCalledWith(true)
+    expect(useStore.getState().keepAwake).toBe(true)
+    await store.toggleKeepAwake()
+    expect(setKeepAwake).toHaveBeenLastCalledWith(false)
+    expect(useStore.getState().keepAwake).toBe(false)
+
+    const failing = vi.fn(async () => {
+      throw new CivetError('unknown', 'nope')
+    })
+    useStore.setState({ backend: fakeBackend({ setKeepAwake: failing }) })
+    await store.toggleKeepAwake()
+    expect(useStore.getState().keepAwake).toBe(false)
+    expect(useStore.getState().toasts.at(-1)?.title).toBe('Could not change Keep Mac Awake')
+  })
+
   it('a reply snapshot never overwrites a newer status from events (L11)', () => {
     store.onDaemonEvent('h', { paneCreated: pane(5) })
     store.onDaemonEvent('h', {

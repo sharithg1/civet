@@ -289,6 +289,10 @@ export interface CivetBackend {
   writeClipboard(text: string): Promise<void>
   /** The system clipboard's plain text ("" if none), for Paste as File. */
   readClipboard(): Promise<string>
+  /** Whether Keep Mac Awake is on (no idle sleep, like `caffeinate`). */
+  keepAwake(): Promise<boolean>
+  /** Turn Keep Mac Awake on or off; resolves whether it is on now. */
+  setKeepAwake(on: boolean): Promise<boolean>
 
   /** The host's listening ports as last reported (also pushed as `onPorts`). */
   listPorts(hostId: string): Promise<PortsEvent>
@@ -630,6 +634,12 @@ export class TauriBackend implements CivetBackend {
   }
   readClipboard() {
     return this.call<string>('read_clipboard')
+  }
+  keepAwake() {
+    return this.call<boolean>('keep_awake')
+  }
+  setKeepAwake(on: boolean) {
+    return this.call<boolean>('set_keep_awake', { on })
   }
   listPorts(hostId: string) {
     return this.call<PortsEvent>('list_ports', { hostId })

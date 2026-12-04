@@ -1,24 +1,27 @@
 // Footer of the main column, like the line under Cursor's composer: the
 // worktree's branch, the active host + latency (click for the host popover)
-// and, on the right, the focused session.
+// and, on the right, the focused session and the Keep Mac Awake cup.
 import { useState } from 'react'
-import { ArrowDownToLine, ChevronDown, Folder, GitBranch, Server } from 'lucide-react'
+import { ArrowDownToLine, ChevronDown, Coffee, Folder, GitBranch, Server } from 'lucide-react'
 import {
   isFolderRepo,
   isPaneTab,
   reconnectHost,
   reportError,
   requestRestartDaemon,
+  toggleKeepAwake,
   upgradeSummary,
   useStore,
   wsKey
 } from '@/state/store'
-import { restoreTerminalFocus } from '@/lib/terminal-focus'
+import { focusActiveTerminal, restoreTerminalFocus } from '@/lib/terminal-focus'
 import { DOT_LABEL, agentName, duration, paneDot, worktreeBranch } from '@/lib/worktree-view'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { useWorktreeInfo } from './chrome'
 import { HostStateDot, hostMeta } from './Sidebar'
 import { installUpdate, useUpdateStatus } from '@/updates'
+import { IconButton } from './IconButton'
+import { cn } from '@/lib/utils'
 
 export function StatusBar() {
   const active = useStore((s) => s.active)
@@ -49,7 +52,28 @@ export function StatusBar() {
       <span className="flex-1" />
       <span className="truncate px-1.5 text-dim">{right}</span>
       <UpdatePill />
+      <KeepAwakeToggle />
     </footer>
+  )
+}
+
+/** Keep Mac Awake (like `caffeinate`): a cup, lit while on (src/awake.rs). */
+function KeepAwakeToggle() {
+  const on = useStore((s) => s.keepAwake)
+  return (
+    <IconButton
+      label={on ? 'Keeping the Mac awake (click to allow sleep)' : 'Keep Mac awake'}
+      side="top"
+      aria-pressed={on}
+      data-keep-awake={on ? 'on' : 'off'}
+      className={cn('shrink-0', on && 'bg-hover text-status-run hover:text-status-run')}
+      onClick={() => {
+        void toggleKeepAwake()
+        focusActiveTerminal()
+      }}
+    >
+      <Coffee className="size-3.5" />
+    </IconButton>
   )
 }
 

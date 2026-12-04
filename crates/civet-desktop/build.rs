@@ -66,6 +66,8 @@ const COMMANDS: &[&str] = &[
     "set_prediction",
     "write_clipboard",
     "read_clipboard",
+    "keep_awake",
+    "set_keep_awake",
     "list_ports",
     "forward_port",
     "stop_forward",

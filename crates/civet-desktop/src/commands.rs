@@ -1,6 +1,7 @@
 //! Tauri commands (docs/INTERFACES.md §6.1). Thin wrappers over
 //! [`HostManager`]; every one is `async` so none runs on the main thread,
-//! except `write_clipboard`, which must (AppKit).
+//! except `write_clipboard`, `read_clipboard`, `keep_awake` and
+//! `set_keep_awake`, which must (AppKit, Foundation activities).
 //! Keep the list in sync with `build.rs` (ACL) and the capability file.
 
 use civet_proto::{
@@ -863,6 +864,20 @@ pub fn write_clipboard(text: String) -> Res<()> {
     }
 }
 
+/// Whether Keep Mac Awake is on (the status bar's cup; [`crate::awake`]).
+/// Sync: the activity lives on the main thread.
+#[tauri::command]
+pub fn keep_awake() -> bool {
+    crate::awake::is_on()
+}
+
+/// Turn Keep Mac Awake on or off; returns whether it is on now. Sync, on
+/// the main thread, like `keep_awake`.
+#[tauri::command]
+pub fn set_keep_awake(on: bool) -> bool {
+    crate::awake::set(on)
+}
+
 /// The clipboard's plain text ("" if none), for Paste as File. Sync for
 /// the main thread, like `write_clipboard`.
 #[tauri::command]
@@ -933,6 +948,8 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         list_queued_prompts,
         set_prediction,
         write_clipboard,
+        keep_awake,
+        set_keep_awake,
         read_clipboard,
         list_ports,
         forward_port,

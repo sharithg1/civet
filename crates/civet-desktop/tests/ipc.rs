@@ -107,6 +107,20 @@ fn every_command_through_ipc() {
         invoke(&w, "set_prediction", json!({ "enabled": false })),
         Ok(Value::Null)
     );
+    // Keep Mac Awake (the status bar's cup): off at launch, on, off again.
+    assert_eq!(invoke(&w, "keep_awake", json!({})), Ok(json!(false)));
+    assert_eq!(
+        invoke(&w, "set_keep_awake", json!({ "on": true })),
+        Ok(json!(cfg!(target_os = "macos")))
+    );
+    assert_eq!(
+        invoke(&w, "keep_awake", json!({})),
+        Ok(json!(cfg!(target_os = "macos")))
+    );
+    assert_eq!(
+        invoke(&w, "set_keep_awake", json!({ "on": false })),
+        Ok(json!(false))
+    );
 
     // connect_host: bootstrap failure → { code: "bootstrap" }, host listed as failed.
     let err = invoke(

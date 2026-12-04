@@ -93,11 +93,12 @@ tauri-plugin-dialog = "=2.7.3"
 # zip 4.x is yanked: Cargo.lock pins the yanked 4.6.1, which a locked build
 # accepts. A full `cargo update` fails to resolve until the plugin moves on.
 tauri-plugin-updater = "2.14.0"
-# macOS wake notification (NSWorkspaceDidWakeNotification) and the
-# clipboard (NSPasteboard, OSC 52 / Cmd+C); already in the
-# graph via tao/wry, only features are added.
+# macOS wake notification (NSWorkspaceDidWakeNotification), the
+# clipboard (NSPasteboard, OSC 52 / Cmd+C) and Keep Mac Awake
+# (NSProcessInfo activities); already in the graph via tao/wry, only
+# features are added.
 objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSProcessInfo", "NSString"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSPasteboard"] }
 block2 = "0.6.2"
 

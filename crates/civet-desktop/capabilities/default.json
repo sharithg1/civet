@@ -71,6 +71,8 @@
     "allow-set-prediction",
     "allow-write-clipboard",
     "allow-read-clipboard",
+    "allow-keep-awake",
+    "allow-set-keep-awake",
     "allow-list-ports",
     "allow-forward-port",
     "allow-stop-forward",

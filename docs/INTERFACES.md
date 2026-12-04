@@ -1841,6 +1841,8 @@ JSON forms unless shown. Errors reject the promise with
 | `set_prediction` | `{ enabled: boolean }` | `null` (Settings → "Local echo prediction": Auto = true, Off = false; persisted by the UI and sent at startup) |
 | `write_clipboard` | `{ text: string }` | `null` (Cmd+C on an xterm selection; sync command, runs on the main thread for NSPasteboard) |
 | `read_clipboard` | `{}` | `string`: the clipboard's plain text, `""` if none (Edit → Paste as File; sync, main thread, like `write_clipboard`; a webview read would prompt) |
+| `keep_awake` | `{}` | `boolean`: whether Keep Mac Awake is on (the status bar's cup; off at launch; sync, main thread) |
+| `set_keep_awake` | `{ on: boolean }` | `boolean`, whether it is on now. On: an `NSProcessInfo` user-initiated activity, i.e. a `PreventUserIdleSystemSleep` assertion (`pmset -g assertions`) that also keeps App Nap off; the display may still sleep. Sync, main thread (`awake.rs`) |
 | `list_ports` | `{ hostId }` | `PortsEvent` (last report; also pushed as `civet://ports`) |
 | `forward_port` | `{ hostId, remotePort, localPort?: number \| null }` | `ForwardView`. Listens on `127.0.0.1:localPort` (null: `remotePort` if free, else any free port; on This Mac never `remotePort`) and tunnels each connection over a `Forward` stream of the host's current session, so forwards survive reconnects and re-bootstraps; `disconnect_host` drops them. Idempotent per remote port (`alreadyExists` if a different `localPort` is asked for, or if `localPort` is taken) |
 | `stop_forward` | `{ hostId, remotePort }` | `null` (`notFound` if not forwarded); closes the listener and its connections |
