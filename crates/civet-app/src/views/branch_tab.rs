@@ -159,15 +159,15 @@ impl Render for BranchTab {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .px_3()
+                    .px(px(12.))
                     .pt(px(6.))
-                    .pb_3()
+                    .pb(px(12.))
                     .child(
                         div()
                             .flex()
                             .min_w_0()
                             .items_center()
-                            .gap_2()
+                            .gap(px(8.))
                             .text_size(text::SM)
                             .child(
                                 div()
@@ -248,7 +248,7 @@ impl Render for BranchTab {
                 div()
                     .flex()
                     .flex_col()
-                    .pb_1()
+                    .pb(px(4.))
                     .child(
                         div()
                             .h(px(36.))
@@ -257,13 +257,13 @@ impl Render for BranchTab {
                             .border_t_1()
                             .border_b_1()
                             .border_color(p.border)
-                            .px_3()
+                            .px(px(12.))
                             .text_size(text::SM)
                             .text_color(p.quiet)
                             .child("Remote path"),
                     )
                     .child(
-                        div().flex().flex_col().py_1().child(
+                        div().flex().flex_col().py(px(4.)).child(
                             div()
                                 .id("remote-path")
                                 .mx(px(6.))

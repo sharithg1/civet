@@ -57,12 +57,12 @@ impl std::fmt::Debug for PortsTab {
     }
 }
 
-/// `Note`: a dashed (solid here: GPUI has no dashed borders) box of faint
-/// text.
+/// `Note`: a dashed box of faint text.
 fn note(text_: impl Into<SharedString>, p: &Palette) -> AnyElement {
     div()
         .rounded(px(5.))
         .border_1()
+        .border_dashed()
         .border_color(p.border)
         .px(px(8.))
         .py(px(6.))
@@ -92,6 +92,9 @@ fn group(title: &str, count: usize, p: &Palette) -> gpui::Div {
                 .child(div().text_color(p.dim).child(format!("· {count}"))),
         )
 }
+
+/// A forward's pin, filled while pinned (Lucide's pin with its body filled).
+pub const PIN_FILLED: &str = "icons/pin-filled.svg";
 
 /// `SmallButton`.
 fn small_button(
@@ -304,7 +307,9 @@ impl PortsTab {
             .size(px(7.))
             .rounded_full()
             .when(r.live, |d| d.bg(p.status_ok))
-            .when(!r.live, |d| d.border(px(1.5)).border_color(p.dim));
+            .when(!r.live, |d| {
+                d.border(px(1.5)).border_dashed().border_color(p.dim)
+            });
         let command = r.info.as_ref().and_then(|i| i.command.clone());
         let process = r
             .info
@@ -577,7 +582,26 @@ impl PortsTab {
             },
             cx,
         )
-        .when(pinned, |d| d.text_color(p.body))
+        .debug_selector(move || format!("fwd-{n}-pin"))
+        // `<Pin className={pinned ? 'fill-current' : undefined} />`: the
+        // outline icon is drawn over by the filled one.
+        .when(pinned, |d| {
+            d.text_color(p.body).relative().child(
+                div()
+                    .debug_selector(move || format!("fwd-{n}-pinned"))
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        gpui::svg()
+                            .path(PIN_FILLED)
+                            .size(px(12.))
+                            .text_color(p.body),
+                    ),
+            )
+        })
         .on_click(move |_, _, cx| {
             if let Some(s) = AppState::try_global(cx).cloned() {
                 s.ports

@@ -181,10 +181,6 @@ pub fn run() {
             if let Some(out) = std::env::var_os("CIVET_DEV_BENCH") {
                 dev::bench(window, out.into(), cx);
             }
-            #[cfg(feature = "dev-hooks")]
-            if std::env::var_os("CIVET_DEV_CLEANUP").is_some() {
-                crate::views::cleanup_worktrees_dialog::dev_open_on_start(cx);
-            }
             if std::env::var_os("CIVET_DEV_STATS").is_some() {
                 dev::log_stats(window, cx);
             }

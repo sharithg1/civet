@@ -225,7 +225,7 @@ impl CleanupWorktreesDialog {
             div()
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap(px(4.))
                 .rounded(px(4.))
                 .bg(p.hover_strong)
                 .px(px(6.))
@@ -244,7 +244,7 @@ impl CleanupWorktreesDialog {
             .flex()
             .gap(px(10.))
             .rounded(radius::MD)
-            .px_2()
+            .px(px(8.))
             .py(px(6.))
             .when(blocked, |d| d.opacity(0.7))
             .when(!blocked, |d| d.hover(move |s| s.bg(hover)))
@@ -256,13 +256,13 @@ impl CleanupWorktreesDialog {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(4.))
                     .child(
                         div()
                             .flex()
                             .min_w_0()
                             .items_center()
-                            .gap_2()
+                            .gap(px(8.))
                             .child(
                                 div()
                                     .min_w_0()
@@ -283,7 +283,7 @@ impl CleanupWorktreesDialog {
                                 )
                             }),
                     )
-                    .child(div().flex().flex_wrap().gap_1().children(chips))
+                    .child(div().flex().flex_wrap().gap(px(4.)).children(chips))
                     .when(blocked || !c.warnings.is_empty(), |d| {
                         d.child(
                             div()
@@ -296,7 +296,7 @@ impl CleanupWorktreesDialog {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_1()
+                                            .gap(px(4.))
                                             .text_color(p.status_err_text)
                                             .child(icon(
                                                 IconName::TriangleAlert,
@@ -336,7 +336,7 @@ impl CleanupWorktreesDialog {
             Review::Loading => div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(8.))
                 .py(px(24.))
                 .text_size(text::SM)
                 .text_color(p.quiet)
@@ -414,7 +414,7 @@ impl CleanupWorktreesDialog {
             .max_w_full()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(12.))
             .rounded(radius::XL)
             .border_1()
             .border_color(p.border)
@@ -427,7 +427,7 @@ impl CleanupWorktreesDialog {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .text_size(text::BASE)
                     .line_height(text::BASE_LINE)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -453,10 +453,10 @@ impl CleanupWorktreesDialog {
             )
             .child(
                 div()
-                    .mt_1()
+                    .mt(px(4.))
                     .flex()
                     .justify_end()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(cancel)
                     .children(remove),
             )
@@ -491,33 +491,6 @@ fn destructive_button(
             d.cursor_pointer().hover(move |s| s.bg(hover))
         })
         .child(label)
-}
-
-/// `CIVET_DEV_CLEANUP=1` (feature `dev-hooks`): opens the dialog for the
-/// active worktree's repo once there is one, for review shots (the
-/// sidebar's "Clean up worktrees…" item comes with Phase 3).
-#[cfg(feature = "dev-hooks")]
-pub fn dev_open_on_start(cx: &mut gpui::App) {
-    let store = AppState::global(cx).store.clone();
-    let done = std::rc::Rc::new(std::cell::Cell::new(false));
-    cx.observe(&store, move |store, cx| {
-        if done.get() {
-            return;
-        }
-        let target = {
-            let s = store.read(cx);
-            s.active.as_ref().and_then(|a| {
-                s.worktree_info(&a.host_id, &a.worktree)
-                    .map(|(r, _)| (a.host_id.clone(), r.repo.id.0.clone()))
-            })
-        };
-        let Some((host, repo)) = target else { return };
-        done.set(true);
-        git_models(cx)
-            .lifecycle
-            .update(cx, |l, cx| l.open_cleanup(&host, &repo, cx));
-    })
-    .detach();
 }
 
 impl Focusable for CleanupWorktreesDialog {

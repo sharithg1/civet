@@ -567,11 +567,37 @@ fn ports_forward_and_stop(cx: &mut TestAppContext) {
     };
     report(vcx);
     assert!(vcx.debug_bounds("port-3000-forward").is_none());
+    // Pinned, its pin is filled (`fill-current`).
+    assert!(vcx.debug_bounds("fwd-3000-pinned").is_none());
+    click(vcx, "fwd-3000-pin");
+    assert!(vcx.debug_bounds("fwd-3000-pinned").is_some());
     click(vcx, "fwd-3000-stop");
     assert!(fake.0.borrow().forwards.is_empty());
     report(vcx);
     assert!(vcx.debug_bounds("fwd-3000-stop").is_none());
     assert!(vcx.debug_bounds("port-3000-forward").is_some());
+}
+
+/// A hidden window draws no frames, so a listing that only started from
+/// `render` waited for one: switching worktrees starts it by itself.
+#[gpui::test]
+fn switching_worktrees_lists_files_without_a_frame(cx: &mut TestAppContext) {
+    let (state, _fs, _) = env(cx, Vec::new());
+    let (_panel, vcx) = open_panel(cx);
+    let listed = |vcx: &mut VisualTestContext, w: &str| {
+        vcx.update(|_, cx| state.files.read(cx).dir(H, w, "").is_some())
+    };
+    assert!(listed(vcx, W));
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.worktrees
+                .insert(wt_key(H, "r"), vec![wt(W, "r", true), wt("w2", "r", false)]);
+            s.select_worktree(H, "w2", cx);
+        })
+    });
+    // No draw.
+    vcx.run_until_parked();
+    assert!(listed(vcx, "w2"));
 }
 
 // ── Live ─────────────────────────────────────────────────────────────────
