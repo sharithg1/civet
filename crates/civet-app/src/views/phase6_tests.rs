@@ -1038,3 +1038,58 @@ fn the_effective_template_loads_on_first_ask_and_notifies_the_store(cx: &mut Tes
     let old = vcx.update(|_, cx| crate::models::templates::effective("h", "r", cx));
     assert_eq!(old, None);
 }
+
+#[gpui::test]
+fn new_worktree_takes_the_template_when_it_lands_after_opening(cx: &mut TestAppContext) {
+    let (state, root, vcx) = open(cx);
+    let fake = Rc::new(TemplatesFake {
+        info: RefCell::new(WorktreeTemplateInfo {
+            repo: RepoId("r".into()),
+            host: crate::models::templates::EMPTY_TEMPLATE,
+            file_path: "/r/.civet/worktree.toml".into(),
+            file: None,
+            file_error: None,
+            effective: WorktreeTemplate {
+                setup: Some("pnpm install".into()),
+                copy: None,
+                agent: Some("claude --model opus".into()),
+                prompt: Some("Read CONTRIBUTING.md".into()),
+            },
+        }),
+        fail: Cell::new(false),
+        sets: Cell::new(0),
+    });
+    vcx.update(|_, cx| state.templates.update(cx, |t, _| t.set_api(fake.clone())));
+    seed(&state, "9.9.9", Vec::new(), vcx);
+    // The first open only starts loading the template.
+    vcx.update(|_, cx| {
+        state.layout.update(cx, |l, cx| {
+            l.set_new_worktree(
+                Some(crate::models::layout::NewWorktreeRequest {
+                    host_id: "h".into(),
+                    repo: Some("r".into()),
+                }),
+                cx,
+            )
+        })
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    let d = vcx.update(|_, cx| {
+        root.read(cx)
+            .dialogs()
+            .read(cx)
+            .new_worktree()
+            .cloned()
+            .expect("the dialog is open")
+    });
+    let (steps, prompt) = vcx.update(|_, cx| {
+        let d = d.read(cx);
+        (d.steps(), d.prompt_input().read(cx).value().to_string())
+    });
+    assert_eq!(
+        steps.first().map(|s| s.cmd.as_str()),
+        Some("claude --model opus")
+    );
+    assert_eq!(prompt, "Read CONTRIBUTING.md");
+}
