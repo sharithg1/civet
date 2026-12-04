@@ -5,7 +5,7 @@ A release is a `vX.Y.Z` tag on `main`. Pushing the tag runs
 
 | Asset | What |
 |---|---|
-| `Civet_X.Y.Z_macos-aarch64.dmg`, `…_macos-aarch64.app.zip` | Desktop app for Apple Silicon |
+| `Civet_X.Y.Z_macos-aarch64.dmg`, `…_macos-aarch64.app.zip` | Desktop app (the GPUI app, `crates/civet-app`) for Apple Silicon |
 | `Civet_X.Y.Z_macos-x86_64.dmg`, `…_macos-x86_64.app.zip` | Desktop app for Intel Macs |
 | `civetd-x86_64-unknown-linux-musl`, `civetd-aarch64-unknown-linux-musl` | Static daemons for Linux hosts |
 | `civetd-aarch64-apple-darwin`, `civetd-x86_64-apple-darwin` | Daemons for macOS hosts |
@@ -43,8 +43,10 @@ git push --atomic origin main v0.1.5 # the script prints this; it never pushes
 ```
 
 `scripts/release.sh` sets the version in the root `Cargo.toml`
-(`[workspace.package]`, inherited by every crate including `civetd`) and in
-`crates/civet-desktop/tauri.conf.json`, refreshes `Cargo.lock`, commits and
+(`[workspace.package]`, inherited by every crate including `civetd` and the
+app; `scripts/bundle.sh` writes it into `Civet.app`'s `Info.plist`) and, while
+the Tauri app still exists, in `crates/civet-desktop/tauri.conf.json`;
+refreshes `Cargo.lock`, commits and
 creates an annotated tag. It refuses a version that is not newer than the
 current one (features are gated on each side's version, so going backwards
 turns them off), a dirty tree, a branch other than
@@ -56,7 +58,8 @@ part of the release version.)
 The workflow then:
 
 1. **version**: `scripts/check-version.sh vX.Y.Z` fails the run unless the
-   tag, `Cargo.toml` and `tauri.conf.json` all say `X.Y.Z`, and decides the
+   tag and `Cargo.toml` (and `tauri.conf.json`, while it exists) all say
+   `X.Y.Z`, and decides the
    signing policy (see [Signing and notarization](#signing-and-notarization)).
 2. **CI**: the whole CI workflow (`ci.yml`, called as a reusable workflow)
    on the release commit (tags do not trigger CI by themselves); nothing is
@@ -67,13 +70,20 @@ The workflow then:
    `scripts/build-remote.sh` (`dist` profile, `--locked`) and checking the
    binary's embedded version marker.
 4. **app** (aarch64 and x86_64, both cross-built on an Apple Silicon runner):
-   copies the two Linux daemons and the matching Mac daemon from step 3 into
-   `crates/civet-desktop/civet-dist`, then `CIVET_SKIP_DAEMONS=1 pnpm tauri
-   build --target <triple> --bundles app,dmg`. Because the bundled daemons are
-   the files from step 3, they are the release version: the app refuses a
-   `civetd` from another version ("is civetd 0.1.3, expected 0.1.4"). The job
-   checks the bundled daemons' versions, `Info.plist` and the signature. With
-   the updater key it also signs `Civet.app.tar.gz` for in-app updates.
+   `scripts/bundle.sh --arch <arch> --dmg --daemons <step 3's files>
+   [--notarize]` builds `crates/civet-app` (`--release --locked`), assembles
+   `Civet.app` (`Info.plist` from `crates/civet-app/bundle/`, the icon, the
+   two Linux daemons and the matching Mac daemon in
+   `Contents/Resources/civet-dist`), signs it (Developer ID from a throwaway
+   keychain, or ad-hoc), notarizes and staples when the Apple secrets allow,
+   and writes the `.app.tar.gz` (+ `.sig` with the updater key), `.app.zip`
+   and `.dmg`. Because the bundled daemons are the files from step 3, they are
+   the release version: the app refuses a `civetd` from another version ("is
+   civetd 0.1.3, expected 0.1.4"). The job checks the bundled daemons'
+   versions, the `Info.plist` version, bundle id (`dev.civet.desktop`) and
+   executable (`civet-desktop`), and the signature; it refuses a build with
+   `CIVET_UPDATER_PUBKEY` set, and `bundle.sh` refuses one without the
+   production updater key or without the updater linked in.
 5. **publish**: writes `latest.json` and `SHA256SUMS`, uploads everything into a **draft**
    release (`--generate-notes`), downloads the draft's assets back and
    compares their checksums, then publishes the draft. Tags with a suffix
@@ -84,11 +94,11 @@ The workflow then:
 
 Builds are reproducible from the tag: Rust is pinned by `rust-toolchain.toml`,
 `cargo-zigbuild` and zig by version in `release.yml`, and every build uses
-the committed `Cargo.lock` (`--locked`, or `cargo fetch --locked` before
-`tauri build`). Bump the toolchain in its own PR so CI checks it.
+the committed `Cargo.lock` (`--locked`). Bump the toolchain in its own PR so CI checks it.
 
 Pull requests that change `release.yml`, `scripts/build-remote.sh`,
-`scripts/check-version.sh` or `tauri.conf.json`, and manual runs on a branch
+`scripts/check-version.sh`, `scripts/bundle.sh`, `scripts/latest-json.sh` or
+`crates/civet-app/bundle/`, and manual runs on a branch
 (Actions → Release → Run workflow), do steps 1, 3 and 4 without publishing
 (no step 2: pull requests get CI from `ci.yml` itself). A manual run on a tag
 runs CI and publishes, which is how Cut release starts it. The app and daemon
@@ -135,8 +145,8 @@ Repository secrets (Settings → Secrets and variables → Actions):
 | `APPLE_TEAM_ID` | the 10-character team ID |
 
 With the first three the app (and the Mac daemons, with the hardened runtime
-and a timestamp) are signed; with all six Tauri also notarizes and staples
-the app. The run summary says which mode was used. The signed path has not
+and a timestamp) are signed; with all six `scripts/bundle.sh` also notarizes
+(`xcrun notarytool submit --wait`) and staples the app. The run summary says which mode was used. The signed path has not
 been exercised yet: check the first signed release with
 `spctl -a -vv /Applications/Civet.app` and
 `codesign -dv --verbose=4 /Applications/Civet.app`.
@@ -145,11 +155,15 @@ been exercised yet: check the first signed release with
 
 The app checks
 `https://github.com/sharithg1/civet/releases/latest/download/latest.json`
-(`plugins.updater` in `tauri.conf.json`) 20 s after launch and every 6 hours,
-and from **Civet → Check for Updates…** / the About window. A newer version is
-downloaded in the background and verified against the updater public key
-(also in `tauri.conf.json`), then the status bar shows **Restart to update**:
-that swaps the `.app` in place and relaunches. Daemons and their panes keep
+(`updater::UPDATE_ENDPOINT` in `crates/civet-app`, `kit::updater`) 20 s after
+launch and every 6 hours, and from **Civet → Check for Updates…** / the About
+window. A newer version is downloaded in the background and verified against
+the updater public key (`updater::PRODUCTION_PUBKEY`, the same key the Tauri
+builds carry in `tauri.conf.json`), then the status bar shows **Restart to
+update**: that swaps the `.app` in place and relaunches (`open -n`). The feed,
+the tarball layout and the signature format are the Tauri updater's, so
+installed Tauri builds (0.8.2 and earlier) update into the GPUI app through
+the same feed; see "Release and cut-over" in `docs/GPUI-PORT.md`. Daemons and their panes keep
 running across the restart, as on any quit; a host whose daemon is older then
 shows the usual "civetd vX available" hint. Pre-releases are never offered
 (`releases/latest` skips them). Debug builds and `CIVET_NO_UPDATE_CHECK=1`
@@ -159,10 +173,13 @@ The update bundles are signed with a minisign key separate from Apple's:
 
 | Secret | Value |
 |---|---|
-| `TAURI_SIGNING_PRIVATE_KEY` | contents of the private key file (`pnpm tauri signer generate -w ~/.tauri/civet-updater.key`) |
+| `TAURI_SIGNING_PRIVATE_KEY` | contents of the private key file (`npx @tauri-apps/cli signer generate -w ~/.tauri/civet-updater.key`) |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | its password |
 
-Tag runs fail without them. **Keep a backup of the private key**: installed
+Tag runs fail without them. `scripts/bundle.sh` signs with the Tauri CLI's
+signer (`npx --yes @tauri-apps/cli@2.12.3 signer sign --app-version`, or
+`$TAURI_CLI`), which also signs the version into the signature (installed
+apps refuse a tarball announced under another version). **Keep a backup of the private key**: installed
 apps only accept updates signed by it, so losing it means users must
 reinstall by hand once a new key ships. Rotating the key takes two releases:
 one signed with the old key that carries the new public key, then the rest.
@@ -175,12 +192,42 @@ plugin moves to a newer `zip`; update other crates with `cargo update -p <crate>
 ## Building release artifacts locally
 
 ```sh
-cd crates/civet-desktop/ui && pnpm install
-pnpm tauri build --bundles app,dmg                              # this Mac's arch
-pnpm tauri build --target x86_64-apple-darwin --bundles app,dmg # Intel (rustup target add x86_64-apple-darwin)
+scripts/bundle.sh                            # this Mac's arch: target/bundle/Civet.app + .app.tar.gz + .app.zip
+scripts/bundle.sh --arch x86_64 --dmg        # Intel, plus a DMG (rustup target add x86_64-apple-darwin)
+scripts/bundle.sh --arch universal           # one lipo'd app for both
 ```
 
-`beforeBuildCommand` runs `scripts/build-remote.sh --bundle`, which builds the
-Linux daemons and the daemon for the target Mac (from Tauri's
-`TAURI_ENV_TARGET_TRIPLE`). Output is under `target/release/bundle/`
-(`target/<triple>/release/bundle/` with `--target`).
+Without `--daemons DIR` it builds the daemons with `scripts/build-remote.sh`
+(both Linux musl targets and the app's Mac triple, into
+`target/civet-dist-bundle`). It signs ad-hoc unless `APPLE_SIGNING_IDENTITY`
+or `--sign` names an identity, writes the update `.sig` only when
+`TAURI_SIGNING_PRIVATE_KEY(_PATH)` is set, and `latest.json` only with
+`--base-url`. Nothing is uploaded. `scripts/bundle.sh --help` lists the rest.
+Until `app.rs` calls `updater::init`, the release check refuses the build
+("no updater linked in"); `CIVET_ALLOW_NO_UPDATER=1` builds it anyway, for
+local tests only.
+
+### Rehearsing updates
+
+Both scripts use a throwaway key, a feed on `127.0.0.1` and copies in a work
+folder (default `mktemp -d`); the app runs hidden (`CIVET_DEV_BACKGROUND=1`,
+a scratch `CIVET_STATE_DIR`, `dev-hooks` builds) and nothing outside the work
+folder changes.
+
+```sh
+scripts/rehearse-update.sh [WORKDIR]                     # GPUI N -> N+1
+scripts/rehearse-bridge.sh /path/to/Tauri/Civet.app [WORKDIR]   # Tauri -> GPUI
+```
+
+- `rehearse-update.sh` builds N and N+1 (the patch bumped), then N must
+  refuse a tampered N+1 and stay N, then download, verify and install the
+  real one, relaunch from the swapped bundle and find itself up to date.
+- `rehearse-bridge.sh` runs the Tauri app's own updater
+  (`scripts/bridge-rehearsal`, tauri-plugin-updater 2.14.0 as shipped in
+  0.8.2, on Tauri's mock runtime) against a copy of a Tauri `Civet.app` (e.g.
+  the v0.8.2 `.app.tar.gz` unpacked in a scratch folder), checks the swapped
+  bundle, and starts the GPUI app hidden from it.
+
+Neither covers the real key, Developer ID signing, notarization or the
+release build's `open -n` relaunch: check those by hand on the first
+release (see "Release and cut-over" in `docs/GPUI-PORT.md`).
