@@ -19,6 +19,7 @@ use rust_embed::RustEmbed;
 pub struct CivetAssets;
 
 gpui_component_assets::icon_assets!(pub LucideIcons, [
+    Activity,
     ArrowDownToLine,
     ArrowRightLeft,
     CornerDownLeft,
@@ -27,6 +28,7 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     FileCode,
     FileImage,
     GitBranch,
+    Keyboard,
     Laptop,
     Layers,
     Server,

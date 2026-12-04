@@ -82,6 +82,9 @@ impl TitleBar {
             _subs: vec![
                 cx.observe(&s.store, |_, _, cx| cx.notify()),
                 cx.observe(&s.layout, |_, _, cx| cx.notify()),
+                // The host stats indicator (Phase 6).
+                cx.observe(&s.stats, |_, _, cx| cx.notify()),
+                cx.observe(&s.prefs, |_, _, cx| cx.notify()),
             ],
         }
     }
@@ -500,7 +503,7 @@ impl Render for TitleBar {
             )
             .children(active.as_ref().map(|a| self.tabs(store, a, stats_open, cx)))
             .child(div().min_w(px(16.)).flex_1().h_full())
-            .child(chrome::stats_indicator())
+            .children(super::stats::stats_indicator(window, cx))
             .children(
                 active
                     .as_ref()

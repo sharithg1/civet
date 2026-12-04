@@ -20,7 +20,16 @@ pub mod title_bar;
 pub mod toasts;
 pub mod workspace;
 
+// Phase 6.
+pub mod agent_usage;
+pub mod prompt_dialog;
+pub mod settings;
+pub mod stats;
+pub mod worktree_template_editor;
+
 pub use root::RootView;
 
+#[cfg(test)]
+mod phase6_tests;
 #[cfg(test)]
 mod tests;

@@ -19,6 +19,8 @@ use kit::panel_resize::{self, Edge, ResizeDrag};
 use super::confirm::ConfirmView;
 use super::connect_screen::ConnectScreen;
 use super::placeholders;
+use super::prompt_dialog::PromptDialogView;
+use super::settings::SettingsView;
 use super::status_bar::StatusBar;
 use super::title_bar::TitleBar;
 use super::toasts::ToastsView;
@@ -46,6 +48,14 @@ pub struct RootView {
     status_bar: Entity<StatusBar>,
     toasts: Entity<ToastsView>,
     confirm: Entity<ConfirmView>,
+    /// Settings (shown while `layout.settings` is set).
+    settings: Entity<SettingsView>,
+    /// The prompt dialog (shown while `prompts.dialog()` is set).
+    prompt_dialog: Entity<PromptDialogView>,
+    /// Whether settings / the prompt dialog were open at the last render
+    /// (focus moves on open and back on close).
+    settings_was_open: bool,
+    dialog_was_open: bool,
     /// While the connect screen shows (dropped when it closes: the form
     /// starts empty each time, as the React component remounts).
     connect: Option<Entity<ConnectScreen>>,
@@ -68,6 +78,7 @@ impl RootView {
             cx.observe(&state.layout, |_, _, cx| cx.notify()),
             cx.observe(&state.store, |_, _, cx| cx.notify()),
             cx.observe(&state.prefs, |_, _, cx| cx.notify()),
+            cx.observe(&state.prompts, |_, _, cx| cx.notify()),
             // Native notifications only while no window is focused; back in
             // focus, catch up on what changed (store.ts's focus listener).
             cx.observe_window_activation(window, |_, window, cx| {
@@ -85,6 +96,10 @@ impl RootView {
             status_bar: cx.new(StatusBar::new),
             toasts: cx.new(|cx| ToastsView::new(toaster, cx)),
             confirm: cx.new(ConfirmView::new),
+            settings: cx.new(|cx| SettingsView::new(window, cx)),
+            prompt_dialog: cx.new(PromptDialogView::new),
+            settings_was_open: false,
+            dialog_was_open: false,
             connect: None,
             resize: None,
             focus: cx.focus_handle(),
@@ -95,6 +110,14 @@ impl RootView {
 
     pub fn workspace(&self) -> &Entity<WorkspaceView> {
         &self.workspace
+    }
+
+    pub fn settings(&self) -> &Entity<SettingsView> {
+        &self.settings
+    }
+
+    pub fn prompt_dialog(&self) -> &Entity<PromptDialogView> {
+        &self.prompt_dialog
     }
 
     pub fn connect_screen(&self) -> Option<&Entity<ConnectScreen>> {
@@ -110,6 +133,7 @@ impl RootView {
             || l.new_worktree.is_some()
             || l.add_project.is_some()
             || l.remove_worktree.is_some()
+            || self.state.prompts.read(cx).dialog().is_some()
     }
 
     fn has_hosts(&self, cx: &App) -> bool {
@@ -147,7 +171,9 @@ impl RootView {
             l.set_switcher_open(false, cx);
             l.set_settings(None, cx);
         });
-        // TODO(merge): views::prompt_dialog (Phase 6) — `openSendPrompt()`.
+        self.state
+            .prompts
+            .update(cx, |p, cx| p.open_send_prompt(None, cx));
     }
 
     fn on_toggle_switcher(&mut self, _: &ToggleSwitcher, _: &mut Window, cx: &mut Context<Self>) {
@@ -426,6 +452,7 @@ impl Render for RootView {
         };
         let hosts = self.has_hosts(cx);
         self.sync_connect(show_connect, window, cx);
+        self.sync_focus(settings, window, cx);
         // Keys need a focused element on the root's path to reach the
         // Workspace bindings (no pane yet, a dialog just closed).
         if window.focused(cx).is_none() {
@@ -598,7 +625,8 @@ impl Render for RootView {
                     .child(self.status_bar.clone()),
             )
             .when(right_open, |d| d.child(self.right_panel(cx)))
-            .when(settings, |d| d.child(placeholders::settings(cx)))
+            .when(settings, |d| d.child(self.settings.clone()))
+            .child(self.prompt_dialog.clone())
             .children(self.connect.clone())
             .child(self.confirm.clone())
             .child(self.toasts.clone())
@@ -607,6 +635,26 @@ impl Render for RootView {
 }
 
 impl RootView {
+    /// Settings and the prompt dialog take the focus when they open and
+    /// give it back to the focused pane when they close
+    /// (`focusActiveTerminal` / `restoreTerminalFocus`).
+    fn sync_focus(&mut self, settings: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = self.state.prompts.read(cx).dialog().is_some();
+        if settings && !self.settings_was_open && !dialog {
+            let h = self.settings.focus_handle(cx);
+            window.focus(&h, cx);
+        }
+        let closed = (self.settings_was_open && !settings) || (self.dialog_was_open && !dialog);
+        self.settings_was_open = settings;
+        self.dialog_was_open = dialog;
+        if closed && !settings && !dialog {
+            match self.workspace.read(cx).focused_pane_handle(cx) {
+                Some(h) => window.focus(&h, cx),
+                None => window.focus(&self.focus, cx),
+            }
+        }
+    }
+
     fn agent_tab(&mut self, kind: AgentKind, cx: &mut Context<Self>) -> bool {
         let Some((h, w)) = self.connected_target(cx) else {
             return false;

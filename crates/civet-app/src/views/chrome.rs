@@ -262,12 +262,6 @@ pub fn right_panel_toggle(open: bool, cx: &App) -> Stateful<Div> {
     })
 }
 
-/// StatsView.tsx's host stats indicator in the title bar.
-// TODO(merge): logic::stats / views::stats (Phase 6) — nothing until then.
-pub fn stats_indicator() -> Div {
-    div()
-}
-
 /// Text with the tooltip `title` (HTML `title=`).
 pub fn titled(id: impl Into<gpui::ElementId>, title: impl Into<SharedString>) -> Stateful<Div> {
     div().id(id).tooltip(tooltip(title))

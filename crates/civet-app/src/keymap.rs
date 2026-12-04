@@ -95,6 +95,12 @@ pub fn bindings() -> Vec<KeyBinding> {
         b.push(KeyBinding::new(key, ActivateTab(i), ws));
     }
     b.extend(terminal());
+    // Settings (Phase 6): ⌘F focuses its search.
+    b.push(KeyBinding::new(
+        "cmd-f",
+        FocusSettingsSearch,
+        Some(crate::views::settings::SETTINGS),
+    ));
     b
 }
 
