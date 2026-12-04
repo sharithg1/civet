@@ -1145,6 +1145,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "kit",
+ "regex",
  "rust-embed",
  "tempfile",
  "tokio",
