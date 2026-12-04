@@ -32,3 +32,6 @@ pub mod view;
 pub use events::{OpenFileIn, TerminalEvent, Toast, ToastKind};
 pub use pane::TerminalPane;
 pub use view::TerminalView;
+
+#[cfg(test)]
+mod tests;
