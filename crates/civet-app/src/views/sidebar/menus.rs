@@ -377,10 +377,34 @@ pub fn run(action: &MenuAction, cx: &mut App) {
     }
 }
 
-/// A menu row as the shadcn menus draw it: 28 px, a 16 px icon, 13 px text;
-/// destructive rows in the error colour.
+/// The rows' pitch in the TS menus (shadcn items, no gap between them).
+const ROW_PITCH: f32 = 26.;
+/// gpui-component's `PopupMenu` puts `gap_y_0p5` (0.125 rem; the rem is
+/// 13 px) between its items.
+const MENU_ITEM_GAP: f32 = 13. * 0.125;
+
+/// A row's opacity: `data-[disabled]:opacity-50`. The row paints its own
+/// colours, so `PopupMenuItem::disabled` alone leaves it looking enabled.
+pub(crate) fn disabled_opacity(disabled: bool) -> f32 {
+    if disabled { 0.5 } else { 1. }
+}
+
+/// A menu row as the shadcn menus draw it: 26 px apart, a 16 px icon,
+/// 13 px text; destructive rows in the error colour.
 fn row(i: &MenuItem) -> PopupMenuItem {
-    let (label, glyph, bad) = (i.label.clone(), i.icon, i.destructive);
+    menu_row(i.label.clone(), i.icon, i.destructive, i.disabled)
+}
+
+/// [`row`] for menus built elsewhere (the title bar's "…" menu): shadcn's
+/// `DropdownMenuItem` / `ContextMenuItem` share the look.
+pub fn menu_row(
+    label: impl Into<String>,
+    glyph: Option<IconName>,
+    bad: bool,
+    disabled: bool,
+) -> PopupMenuItem {
+    let label: String = label.into();
+    let opacity = disabled_opacity(disabled);
     PopupMenuItem::element(move |_, cx| {
         let p = cx.palette();
         let color = if bad { p.destructive } else { p.body };
@@ -390,7 +414,8 @@ fn row(i: &MenuItem) -> PopupMenuItem {
                 move || s
             })
             .flex_1()
-            .h(px(26.))
+            .h(px(ROW_PITCH - MENU_ITEM_GAP))
+            .opacity(opacity)
             .flex()
             .items_center()
             .gap(px(8.))

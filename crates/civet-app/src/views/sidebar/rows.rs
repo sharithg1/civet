@@ -45,14 +45,14 @@ fn plain_row(id: SharedString, selected: bool, cx: &App) -> gpui::Stateful<gpui:
     div()
         .id(id.clone())
         .debug_selector(move || id.to_string())
-        .mx_2()
-        .mb_1()
+        .mx(px(8.))
+        .mb(px(4.))
         .h(px(30.))
         .flex()
         .items_center()
         .gap(px(10.))
         .rounded(kit::theme::radius::MD)
-        .px_2()
+        .px(px(8.))
         .when(selected, |d| d.bg(p.muted))
         .when(!selected, |d| d.hover(move |s| s.bg(hover)))
 }
@@ -104,8 +104,11 @@ impl Sidebar {
         };
         let entries = menus::workspace_menu(&host_id, &repo, host.connected());
         let wid = wt.map(|w| w.id.0);
-        plain_row(format!("ws:{host_id}:{repo}").into(), selected, cx)
-            .tooltip(tooltip(title.join("\n")))
+        let id: SharedString = format!("ws:{host_id}:{repo}").into();
+        let menu = self.row_menu(id.clone(), entries, cx);
+        let menu_open = self.row_menu_is_open(&id);
+        plain_row(id, selected, cx)
+            .when(!menu_open, |d| d.tooltip(tooltip(title.join("\n"))))
             .on_click(move |_, _, cx| {
                 if let Some(w) = &wid {
                     select(&host_id, w, cx);
@@ -129,7 +132,7 @@ impl Sidebar {
                     .text_color(if missing { p.status_wait } else { p.dim })
                     .child(count),
             )
-            .context_menu(move |m, w, cx| menus::build(&entries, 224., m, w, cx))
+            .context_menu(menu)
             .into_any_element()
     }
 
@@ -183,8 +186,11 @@ impl Sidebar {
         let entries = menus::project_menu(&host_id, repo, host.connected());
         let wid = wt.map(|w| w.id.0);
         let h = host_id.clone();
-        let row = plain_row(format!("folder:{host_id}:{repo}").into(), selected, cx)
-            .tooltip(tooltip(title))
+        let id: SharedString = format!("folder:{host_id}:{repo}").into();
+        let menu = self.row_menu(id.clone(), entries, cx);
+        let menu_open = self.row_menu_is_open(&id);
+        let row = plain_row(id, selected, cx)
+            .when(!menu_open, |d| d.tooltip(tooltip(title)))
             .on_click(move |_, _, cx| {
                 if let Some(w) = &wid {
                     select(&h, w, cx);
@@ -207,7 +213,7 @@ impl Sidebar {
                     .text_color(if selected { p.body } else { p.soft })
                     .child(name.to_owned()),
             )
-            .context_menu(move |m, w, cx| menus::build(&entries, 224., m, w, cx));
+            .context_menu(menu);
         self.repo_wrapper(&host_id, repo, i, n, ids, cx)
             .child(row)
             .into_any_element()
@@ -286,7 +292,13 @@ impl Sidebar {
             .when(!collapsed, |d| {
                 d.child(icon(IconName::ChevronDown, 16., p.quiet))
             });
-        let entries = menus::project_menu(&host_id, repo, connected);
+        let head_id: SharedString = format!("project-head:{host_id}:{repo}").into();
+        let menu = self.row_menu(
+            head_id.clone(),
+            menus::project_menu(&host_id, repo, connected),
+            cx,
+        );
+        let menu_open = self.row_menu_is_open(&head_id);
         let (h_new, r_new) = (host_id.clone(), repo.to_owned());
         let plus = row_action(
             SharedString::from(format!("project-new:{host_id}:{repo}")),
@@ -326,7 +338,7 @@ impl Sidebar {
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap(px(4.))
                 .rounded(kit::theme::radius::MD)
                 .px(px(6.))
                 .text_size(kit::theme::text::SM)
@@ -348,21 +360,23 @@ impl Sidebar {
                 .child(stale.to_string())
         });
         let header = div()
-            .id(SharedString::from(format!("project-head:{host_id}:{repo}")))
+            .id(head_id)
             .debug_selector({
                 let s = format!("project-head:{repo}");
                 move || s
             })
             .group(group.clone())
-            .mx_2()
+            .mx(px(8.))
             .h(px(30.))
             .flex()
             .items_center()
             .gap(px(10.))
             .rounded(kit::theme::radius::MD)
-            .px_2()
+            .px(px(8.))
             .hover(move |s| s.bg(hover))
-            .tooltip(tooltip("Click to collapse, drag to reorder"))
+            .when(!menu_open, |d| {
+                d.tooltip(tooltip("Click to collapse, drag to reorder"))
+            })
             .on_click(move |_, _, cx| {
                 if let Some(s) = AppState::try_store(cx) {
                     s.update(cx, |s, cx| s.toggle_repo_collapsed(&h_click, &r_click, cx));
@@ -387,13 +401,13 @@ impl Sidebar {
             )
             .children(cleanup)
             .child(plus)
-            .context_menu(move |m, w, cx| menus::build(&entries, 224., m, w, cx));
+            .context_menu(menu);
 
         let mut wrapper = self
             .repo_wrapper(&host_id, repo, i, n, ids, cx)
             .child(header);
         if !collapsed {
-            let mut list = div().mb_1().flex().flex_col().gap(px(1.));
+            let mut list = div().mb(px(4.)).flex().flex_col().gap(px(1.));
             for wt in &live {
                 list = list.child(self.worktree_row(host, wt, false, cx));
             }
@@ -408,13 +422,13 @@ impl Sidebar {
                             let s = format!("archived:{repo}");
                             move || s
                         })
-                        .mx_2()
+                        .mx(px(8.))
                         .h(px(30.))
                         .flex()
                         .items_center()
                         .gap(px(10.))
                         .rounded(kit::theme::radius::MD)
-                        .px_2()
+                        .px(px(8.))
                         .text_size(kit::theme::text::BASE)
                         .text_color(p.quiet)
                         .cursor_pointer()
@@ -574,6 +588,8 @@ impl Sidebar {
             .collect::<Vec<_>>()
             .join("\n")
         };
+        let row_id: SharedString = format!("wt:{key}").into();
+        let menu_open = self.row_menu_is_open(&row_id);
         let menu = menus::worktree_menu(
             &host_id,
             wt,
@@ -682,7 +698,7 @@ impl Sidebar {
             });
 
         let tab_rows = show_tabs.then(|| {
-            let mut col = div().mt(px(-2.)).mb_1().flex().flex_col();
+            let mut col = div().mt(px(-2.)).mb(px(4.)).flex().flex_col();
             for (ti, t) in tabs.iter().enumerate() {
                 let is_active = selected && t.id.map_or(ti == 0, |id| Some(id) == active_tab);
                 let g: SharedString = format!("tab:{key}:{ti}").into();
@@ -702,10 +718,12 @@ impl Sidebar {
                         .h(px(24.))
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(px(8.))
                         .pl(px(26.))
                         .text_size(kit::theme::text::SM)
-                        .tooltip(tooltip(format!("{} · {}", t.label, t.what.text)))
+                        .when(!menu_open, |d| {
+                            d.tooltip(tooltip(format!("{} · {}", t.label, t.what.text)))
+                        })
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             let Some(s) = AppState::try_store(cx) else {
@@ -757,7 +775,7 @@ impl Sidebar {
                 ps.dedup();
                 ps.len() > 1
             };
-            let mut col = div().mt(px(-2.)).mb_1().flex().flex_col();
+            let mut col = div().mt(px(-2.)).mb(px(4.)).flex().flex_col();
             for (qi, q) in queued.iter().enumerate() {
                 let next = qi == 0 || queued[qi - 1].pane != q.pane;
                 let pane_title = pane_titles
@@ -775,15 +793,17 @@ impl Sidebar {
                         .h(px(24.))
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(px(8.))
                         .pl(px(26.))
                         .text_size(kit::theme::text::SM)
-                        .tooltip(tooltip(format!(
-                            "Queued for {pane_title}, sent {}{}\n\n{}",
-                            trigger_label(q.trigger),
-                            if next { "" } else { " (after the one above)" },
-                            q.text
-                        )))
+                        .when(!menu_open, |d| {
+                            d.tooltip(tooltip(format!(
+                                "Queued for {pane_title}, sent {}{}\n\n{}",
+                                trigger_label(q.trigger),
+                                if next { "" } else { " (after the one above)" },
+                                q.text
+                            )))
+                        })
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             stubs::edit_queued_prompt(&h1, id, cx);
@@ -835,22 +855,22 @@ impl Sidebar {
         let hover = p.hover;
         let ring = p.status_run.opacity(0.7);
         let row = div()
-            .id(SharedString::from(format!("wt:{key}")))
+            .id(row_id.clone())
             .debug_selector({
                 let s = format!("wt:{}", wt.id.0);
                 move || s
             })
             .relative()
-            .mx_2()
+            .mx(px(8.))
             .flex()
             .flex_col()
             .rounded(kit::theme::radius::MD)
-            .px_2()
+            .px(px(8.))
             .when(selected, |d| d.bg(p.muted))
             .when(!selected && !removing, |d| d.hover(move |s| s.bg(hover)))
             .when(archived && !selected, |d| d.opacity(0.6))
             .when(removing, |d| d.opacity(0.5))
-            .tooltip(tooltip(tooltip_text))
+            .when(!menu_open, |d| d.tooltip(tooltip(tooltip_text)))
             .on_click(move |e: &ClickEvent, _: &mut Window, cx: &mut App| {
                 if removing {
                     return;
@@ -880,7 +900,7 @@ impl Sidebar {
         if removing {
             row.into_any_element()
         } else {
-            row.context_menu(move |m, w, cx| menus::build(&menu, 224., m, w, cx))
+            row.context_menu(self.row_menu(row_id, menu, cx))
                 .into_any_element()
         }
     }
