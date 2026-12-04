@@ -69,7 +69,8 @@ jobs:
         run: cargo test --doc --workspace --all-features --locked
 
   # civetd runs on Linux remotes: build and test everything but the desktop
-  # app there too (Tauri on Linux would need webkit2gtk and isn't shipped).
+  # apps there too (Tauri on Linux would need webkit2gtk, the GPUI app its
+  # Linux platform deps; neither is shipped for Linux).
   rust-linux:
     name: clippy + test (Linux, daemon crates)
     runs-on: ubuntu-latest
@@ -82,15 +83,15 @@ jobs:
         with:
           tool: nextest@0.9
       - name: clippy
-        run: cargo clippy --workspace --exclude civet-desktop --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --workspace --exclude civet-desktop --exclude civet-app --all-targets --all-features --locked -- -D warnings
       - name: test
         id: test
         env:
           CIVETD_BIN: ${{ github.workspace }}/target/debug/civetd
-        run: cargo nextest run --profile ci --workspace --exclude civet-desktop --all-features --locked
+        run: cargo nextest run --profile ci --workspace --exclude civet-desktop --exclude civet-app --all-features --locked
       - name: doctests
         if: ${{ !cancelled() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure') }}
-        run: cargo test --doc --workspace --exclude civet-desktop --all-features --locked --no-fail-fast
+        run: cargo test --doc --workspace --exclude civet-desktop --exclude civet-app --all-features --locked --no-fail-fast
 
   ui:
     name: desktop UI (typecheck, lint, test)

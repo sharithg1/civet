@@ -275,7 +275,8 @@ Errors mapping quinn close reasons into `TransportError::Closed`
 1 = hello rejected, 2 = protocol violation, 3 = replaced by a newer
 connection of the same client, 4 = daemon shutting down. The daemon keeps
 one live connection per `ClientId`, so every client app needs its own id
-(desktop: `client-id-desktop`; civet-cli: random per run unless
+(desktop: `client-id-desktop`; the GPUI port, civet-app, while in
+progress: `client-id-gpui`; civet-cli: random per run unless
 `--client-id`).
 
 Stateless resets: the daemon's endpoint uses a reset key derived from the
@@ -2059,7 +2060,8 @@ the desktop): `logs/civet-desktop.log` (the desktop app's tracing output,
 also on stderr; `CIVET_LOG` filter, default `info`; renamed to
 `civet-desktop.log.1` when it reaches 8 MiB, so at most 16 MiB in all),
 `client-id-desktop` (hex, the
-desktop's `ClientId`), `client-id` (legacy, unused by the shipped clients), `ssh/` (ssh
+desktop's `ClientId`), `client-id-gpui` and `logs/civet-app.log` (the same
+for civet-app, the GPUI port in progress; docs/GPUI-PORT.md), `client-id` (legacy, unused by the shipped clients), `ssh/` (ssh
 ControlPath sockets, 0700), `dist/` (optional `civetd-<triple>` binaries for
 dev; also `CIVET_DIST_DIR`).
 

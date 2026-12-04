@@ -8,14 +8,15 @@ members = [
     "crates/civetd",
     "crates/civet-client",
     "crates/civet-desktop",
+    "crates/civet-app",
     # Hardening / end-to-end harness (impairment proxy, resume, throughput,
     # memory). Not a default member: `cargo test -p civet-e2e`.
     "tests/e2e",
 ]
-# civet-desktop pulls in Tauri (hundreds of crates + webview bindings). Keep it
-# out of the default build so `cargo check` / `cargo test` at the root stay
-# fast for the daemon/transport crates. Build it explicitly with
-# `cargo check -p civet-desktop`.
+# civet-desktop pulls in Tauri (hundreds of crates + webview bindings) and
+# civet-app pulls in GPUI. Keep both out of the default build so `cargo check`
+# / `cargo test` at the root stay fast for the daemon/transport crates. Build
+# them explicitly with `cargo check -p civet-desktop` / `-p civet-app`.
 default-members = [
     "crates/civet-proto",
     "crates/civet-transport",
@@ -103,6 +104,19 @@ objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSString"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSPasteboard"] }
 block2 = "0.6.2"
+
+# --- GPUI app (only used by civet-app, which is not a default member) ---
+# GPUI comes from the `gpui-pre-*` crates.io snapshots of Zed's crates, the
+# exact pin gpui-component 0.11.0 is built against. kit
+# (github.com/sharithg1/kit) pins the same versions and its API uses their
+# types: bump kit first, then these, all together.
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+# runtime_shaders: compile the Metal shaders at run time, so building needs
+# only the Command Line Tools (no full Xcode / `metal` compiler).
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "runtime_shaders"] }
+gpui-component = { version = "=0.11.0", default-features = false }
+gpui-component-assets = { package = "gpui-kit-assets", version = "=0.11.0" }
+rust-embed = { version = "8", features = ["include-exclude"] }
 
 # --- test helpers ---
 tempfile = "3.27"

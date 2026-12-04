@@ -18,6 +18,9 @@ pub const CLIENT_ID_FILE: &str = "client-id";
 /// the daemon keeps one live connection per id and closes the older one
 /// (REPLACED) when another connects with the same id.
 pub const DESKTOP_CLIENT_ID_FILE: &str = "client-id-desktop";
+/// Persisted client id of the GPUI desktop app (civet-app), so it can run
+/// next to civet-desktop while it is being ported.
+pub const GPUI_CLIENT_ID_FILE: &str = "client-id-gpui";
 
 /// The state directory: `$CIVET_STATE_DIR` if set and non-empty, else
 /// `~/.civet` (else `./.civet` when the home directory is unknown).
