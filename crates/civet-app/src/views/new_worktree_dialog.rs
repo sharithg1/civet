@@ -173,7 +173,13 @@ impl NewWorktreeDialog {
             .filter(|r| repos.contains(r))
             .or_else(|| repos.first().cloned())
             .unwrap_or_default();
-        let prompt = cx.new(|cx| TextareaState::new(window, cx).rows(3).submit_on_enter(true));
+        const FIRST_PLACEHOLDER: &str = "What should Claude do? Names the branch, too";
+        let prompt = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .submit_on_enter(true)
+                .placeholder(FIRST_PLACEHOLDER)
+        });
         let branch = cx.new(|cx| InputState::new(window, cx).placeholder("branch"));
         let base = cx.new(|cx| InputState::new(window, cx).placeholder("HEAD"));
         prompt.update(cx, |p, cx| p.focus(window, cx));
@@ -233,7 +239,7 @@ impl NewWorktreeDialog {
             template: None,
             busy: false,
             error: None,
-            placeholder: String::new(),
+            placeholder: FIRST_PLACEHOLDER.to_owned(),
             _subs: subs,
         };
         this.pick_repo(&repo, window, cx);
@@ -315,6 +321,7 @@ impl NewWorktreeDialog {
             .into_iter()
             .map(|s| self.step_row(s, window, cx))
             .collect();
+        self.sync_placeholder(window, cx);
     }
 
     /// A project chip: resets the branch, base, steps and prompt.
@@ -417,6 +424,7 @@ impl NewWorktreeDialog {
             inp.set_placeholder(placeholder, window, cx);
         });
         self.touched_steps = true;
+        self.sync_placeholder(window, cx);
         cx.notify();
     }
 
@@ -431,14 +439,31 @@ impl NewWorktreeDialog {
         );
         self.steps.push(row);
         self.touched_steps = true;
+        self.sync_placeholder(window, cx);
         cx.notify();
     }
 
-    pub fn remove_step(&mut self, i: usize, cx: &mut Context<Self>) {
+    pub fn remove_step(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if i < self.steps.len() {
             self.steps.remove(i);
             self.touched_steps = true;
+            self.sync_placeholder(window, cx);
             cx.notify();
+        }
+    }
+
+    /// The task field names the first agent step (or none).
+    fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let first_agent = self.steps().iter().find_map(|s| step_agent(s.kind));
+        let placeholder = match first_agent {
+            Some(AgentKind::Codex) => "What should Codex do? Names the branch, too",
+            Some(_) => "What should Claude do? Names the branch, too",
+            None => "What is it for? Names the branch",
+        };
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder.to_owned();
+            self.prompt
+                .update(cx, |p, cx| p.set_placeholder(placeholder, window, cx));
         }
     }
 
@@ -553,9 +578,12 @@ fn small_check(checked: bool, cx: &App) -> gpui::Div {
 
 /// A borderless mono field of the preview line, `chars` wide.
 fn inline_field(state: &Entity<InputState>, chars: usize) -> impl IntoElement {
-    div().flex_none().w(px(chars as f32 * 6.6)).child(
+    // 11px mono advances ~6.7px; a little room for the caret.
+    div().flex_none().w(px(chars as f32 * 6.7 + 3.)).child(
         Input::new(state)
             .appearance(false)
+            .px_0()
+            .py_0()
             .h(px(16.))
             .font_family(kit::theme::MONO_FONT)
             .text_size(kit::theme::text::XXS)
@@ -595,25 +623,6 @@ impl Render for NewWorktreeDialog {
         let steps = self.steps();
         let step_err = step_error(&steps);
         let can_submit = self.can_submit(cx);
-        let first_agent = steps.iter().find_map(|s| step_agent(s.kind));
-        let agent_label = if first_agent == Some(AgentKind::Codex) {
-            "Codex"
-        } else {
-            "Claude"
-        };
-        let placeholder = if first_agent.is_some() {
-            format!("What should {agent_label} do? Names the branch, too")
-        } else {
-            "What is it for? Names the branch".to_owned()
-        };
-        if self.placeholder != placeholder {
-            self.placeholder = placeholder.clone();
-            let ph = placeholder.clone();
-            let prompt = self.prompt.clone();
-            cx.defer_in(_window, move |_, window, cx| {
-                prompt.update(cx, |p, cx| p.set_placeholder(ph, window, cx));
-            });
-        }
         let setup_summary = self
             .template
             .as_ref()
@@ -827,7 +836,7 @@ impl Render for NewWorktreeDialog {
                             .cursor_pointer()
                             .hover(move |s| s.bg(muted).text_color(body))
                             .tooltip(crate::views::chrome::tooltip("Remove step"))
-                            .on_click(cx.listener(move |this, _, _, cx| this.remove_step(i, cx)))
+                            .on_click(cx.listener(move |this, _, w, cx| this.remove_step(i, w, cx)))
                             .child("×"),
                     ),
             );

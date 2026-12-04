@@ -617,7 +617,10 @@ impl Sidebar {
                 .items_center()
                 .gap_2()
                 .px_2()
-                .tooltip(tooltip("Click to collapse, drag to reorder"))
+                // Not over its open "…" menu.
+                .when(!menu_open, |d| {
+                    d.tooltip(tooltip("Click to collapse, drag to reorder"))
+                })
                 .on_click(move |_, _, cx| {
                     if let Some(s) = AppState::try_store(cx) {
                         s.update(cx, |s, cx| s.toggle_host_collapsed(&h_click, cx));

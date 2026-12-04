@@ -64,6 +64,7 @@ pub fn surface(id: &'static str, width: f32, cx: &App) -> Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(move || id.to_owned())
+        .relative()
         .w_full()
         .max_w(px(width))
         .flex()
@@ -78,6 +79,33 @@ pub fn surface(id: &'static str, width: f32, cx: &App) -> Stateful<gpui::Div> {
         .shadow_lg()
         .text_color(p.body)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+/// `DialogContent`'s close button: an ✕ at the top right, 70% until
+/// hovered.
+pub fn close_x(
+    id: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    let p = cx.palette();
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .absolute()
+        .top(px(16.))
+        .right(px(16.))
+        .size(px(16.))
+        .rounded(px(2.))
+        .opacity(0.7)
+        .hover(|s| s.opacity(1.))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(crate::views::chrome::icon(
+            crate::views::chrome::IconName::X,
+            16.,
+            p.body,
+        ))
 }
 
 /// `DialogTitle`: text-base semibold.
@@ -400,6 +428,7 @@ impl Render for AddProjectDialog {
             let _ = this.update(cx, |d, cx| d.pick_location(h, w, cx));
         });
         let close = cx.listener(|this, _, _, cx| this.close(cx));
+        let close_top = cx.listener(|this, _, _, cx| this.close(cx));
         scrim(
             "add-project-scrim",
             {
@@ -412,6 +441,7 @@ impl Render for AddProjectDialog {
             surface("add-project-dialog", 512., cx)
                 .on_action(cx.listener(|this, _: &Escape, _, cx| this.close(cx)))
                 .on_action(cx.listener(|this, _: &Dismiss, _, cx| this.close(cx)))
+                .child(close_x("add-project-close", close_top, cx))
                 .child(header(
                     "Add project",
                     "A git repository or any folder on this Mac or a connected host.",

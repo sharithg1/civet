@@ -382,7 +382,8 @@ impl TitleBar {
                 .with_size(px(24.))
                 .icon(IconName::Ellipsis)
                 .tooltip("Worktree actions")
-                .dropdown_menu(move |menu, _, _| {
+                // `align="end"`: the menu's right edge under the button.
+                .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                     let (path, remote) = (path.clone(), remote.clone());
                     let mut menu = menu.min_w(px(224.)).item(
                         PopupMenuItem::new("Copy remote path")

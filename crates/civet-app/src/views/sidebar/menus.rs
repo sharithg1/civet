@@ -390,7 +390,7 @@ fn row(i: &MenuItem) -> PopupMenuItem {
                 move || s
             })
             .flex_1()
-            .h(px(28.))
+            .h(px(26.))
             .flex()
             .items_center()
             .gap(px(8.))

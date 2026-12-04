@@ -317,6 +317,11 @@ impl Render for WorkspaceDialog {
             surface("workspace-dialog", 512., cx)
                 .on_action(cx.listener(|this, _: &Escape, _, cx| this.close(cx)))
                 .on_action(cx.listener(|this, _: &Dismiss, _, cx| this.close(cx)))
+                .child(super::dialogs::close_x(
+                    "workspace-close",
+                    cx.listener(|this, _, _, cx| this.close(cx)),
+                    cx,
+                ))
                 .child(header(t, d, cx))
                 .child(
                     div()

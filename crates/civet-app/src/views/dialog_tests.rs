@@ -361,9 +361,28 @@ fn new_worktree_edits_its_steps(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>()
         })
     };
+    let placeholder = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            d.read(cx)
+                .prompt_input()
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string()
+        })
+    };
     assert_eq!(kinds(vcx), [(StepKind::Agent, "claude".into())]);
+    assert_eq!(
+        placeholder(vcx),
+        "What should Claude do? Names the branch, too"
+    );
     click(vcx, "nw-step-kind:0:Codex");
     assert_eq!(kinds(vcx), [(StepKind::Codex, "codex".into())]);
+    // The task field names the first agent.
+    assert_eq!(
+        placeholder(vcx),
+        "What should Codex do? Names the branch, too"
+    );
     click(vcx, "nw-add-step");
     assert_eq!(
         kinds(vcx),
@@ -374,6 +393,7 @@ fn new_worktree_edits_its_steps(cx: &mut TestAppContext) {
     );
     click(vcx, "nw-step-remove:0");
     assert_eq!(kinds(vcx), [(StepKind::Terminal, String::new())]);
+    assert_eq!(placeholder(vcx), "What is it for? Names the branch");
     // "Save as default" saves the steps on create.
     click(vcx, "nw-save");
     vcx.simulate_input("x");
@@ -911,4 +931,18 @@ fn live_add_a_project_and_create_a_worktree_from_the_dialogs(cx: &mut TestAppCon
         .unwrap();
     assert!(row.top() > head.top());
     drop(rt);
+}
+
+#[gpui::test]
+fn add_project_and_workspace_close_with_their_x(cx: &mut TestAppContext) {
+    let state = seeded(cx);
+    let (_root, vcx) = open_root(cx);
+    click(vcx, "nav-add-project");
+    vcx.update(|_, cx| assert!(state.layout.read(cx).add_project.is_some()));
+    click(vcx, "add-project-close");
+    vcx.update(|_, cx| assert!(state.layout.read(cx).add_project.is_none()));
+    click(vcx, "nav-new-workspace");
+    vcx.update(|_, cx| assert!(state.floating.read(cx).request.is_some()));
+    click(vcx, "workspace-close");
+    vcx.update(|_, cx| assert!(state.floating.read(cx).request.is_none()));
 }
