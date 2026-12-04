@@ -47,10 +47,12 @@ packet, not a new TCP + SSH + WebSocket handshake.
 | `civet-term` | `crates/civet-term` | Server-side terminal per pane (alacritty_terminal), snapshots, snapshot → VT diff encoder, absolute-numbered scrollback. |
 | `civet-session` | `crates/civet-session` | PTYs, repos/worktrees via the git CLI, input dedup, per-client subscriptions with mosh-style flow control, agent status. |
 | `civetd` | `crates/civetd` | The daemon (`serve`, `bootstrap`, `stdio-tunnel`, `version`), the client bootstrap library (ssh, install, stdio tunnel) and `civet-cli`, a test client. |
-| `civet-desktop` | `crates/civet-desktop` | Tauri 2 app: commands, binary channels, wake detection, notifications, local-echo prediction; React UI in `ui/`. |
+| `civet-client` | `crates/civet-client` | The desktop's client core, shared by both apps: `HostManager` (connect, reconnect, every daemon command), pane attach and record batching, link state, local-echo prediction, port forwards, wake poller. |
+| `civet-desktop` | `crates/civet-desktop` | Tauri 2 app: commands, binary channels, AppKit wake observer, notifications, updater; React UI in `ui/`. |
+| `civet-app` | `crates/civet-app` | The GPUI port of the desktop app, in progress (Phase 0 spike). Plan, status and dev env vars: [docs/GPUI-PORT.md](GPUI-PORT.md). |
 | `civet-e2e` | `tests/e2e` | Hardening harness: UDP impairment proxy, network-change / loss / sleep / restart / fallback / throughput / memory scenarios. |
 
-`civet-desktop` and `civet-e2e` are not default members: `cargo build` /
+`civet-desktop`, `civet-app` and `civet-e2e` are not default members: `cargo build` /
 `cargo test` at the root cover the daemon-side crates only.
 
 ## Build and run
@@ -237,7 +239,7 @@ CIVETD_BIN="$PWD/target/debug/civetd" cargo nextest run --profile ci --workspace
 cargo test --doc --workspace --all-features --locked
 ```
 
-On Linux, add `--exclude civet-desktop` to both commands. Cargo builds the
+On Linux, add `--exclude civet-desktop --exclude civet-app` to both commands. Cargo builds the
 daemon for its integration tests; `CIVETD_BIN` lets the e2e harness reuse it.
 Doctests run separately because nextest does not run them.
 
