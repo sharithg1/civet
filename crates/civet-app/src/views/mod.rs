@@ -24,7 +24,6 @@ pub mod folder_path_input;
 pub mod highlighted_text;
 pub mod markdown_view;
 pub mod new_worktree_dialog;
-pub mod placeholders;
 pub mod ports_tab;
 pub mod remove_worktree_dialog;
 pub mod right_panel;
@@ -39,10 +38,19 @@ pub mod workspace;
 pub mod workspace_dialog;
 pub mod worktree_switcher;
 
+// Phase 6.
+pub mod agent_usage;
+pub mod prompt_dialog;
+pub mod settings;
+pub mod stats;
+pub mod worktree_template_editor;
+
 pub use root::RootView;
 
 #[cfg(test)]
 mod files_tests;
+#[cfg(test)]
+mod phase6_tests;
 #[cfg(test)]
 mod tests;
 

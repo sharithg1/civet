@@ -21,6 +21,7 @@ pub struct CivetAssets;
 gpui_component_assets::icon_assets!(pub LucideIcons, [
     Archive,
     ArchiveRestore,
+    Activity,
     ArrowDownToLine,
     ArrowLeftToLine,
     ArrowRightLeft,
@@ -38,6 +39,7 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     GitBranch,
     GitBranchPlus,
     GitMerge,
+    Keyboard,
     Laptop,
     Layers,
     ListEnd,

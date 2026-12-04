@@ -12,6 +12,8 @@
 //!   (`files.ts`, `fileops.ts`).
 //! - [`ports`]: listening ports and forwards (`ports.ts`).
 //! - [`updates`]: in-app updates (`kit::updater`; see `crate::updater`).
+//! - [`prompts`], [`usage`], [`stats`], [`templates`]: broadcast / queued
+//!   prompts, agent usage, host stats, worktree templates (Phase 6).
 //!
 //! - [`changes`], [`git_actions`], [`lifecycle`]: git status, the git
 //!   actions and the worktree lifecycle (`changes.ts`, `git-actions.ts`,
@@ -33,3 +35,8 @@ pub mod saved_hosts;
 pub mod store;
 pub mod toasts;
 pub mod updates;
+// Phase 6.
+pub mod prompts;
+pub mod stats;
+pub mod templates;
+pub mod usage;

@@ -53,6 +53,8 @@ actions!(
         NewCodexTab,
         /// Escape: closes the topmost overlay (switcher, settings).
         Dismiss,
+        /// ⌘F in Settings: the search field.
+        FocusSettingsSearch,
     ]
 );
 

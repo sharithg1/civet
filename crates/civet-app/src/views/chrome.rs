@@ -255,12 +255,6 @@ pub fn right_panel_toggle(open: bool, cx: &App) -> Stateful<Div> {
     })
 }
 
-/// StatsView.tsx's host stats indicator in the title bar.
-// TODO(merge): logic::stats / views::stats (Phase 6) — nothing until then.
-pub fn stats_indicator() -> Div {
-    div()
-}
-
 /// chrome.tsx `ProjectTile`: a project's coloured square (its initial at 14
 /// / 16 px).
 pub fn project_tile(name: &str, size: f32, cx: &App) -> Div {

@@ -29,9 +29,13 @@ use crate::models::layout::Layout;
 use crate::models::local_storage;
 use crate::models::ports::Ports;
 use crate::models::prefs::Prefs;
+use crate::models::prompts::Prompts;
 use crate::models::saved_hosts::SavedHosts;
+use crate::models::stats::Stats;
 use crate::models::store::Store;
+use crate::models::templates::Templates;
 use crate::models::toasts::Toaster;
+use crate::models::usage::Usage;
 
 /// The desktop app's files under the state dir.
 pub const DESKTOP_DIR: &str = "desktop";
@@ -53,6 +57,11 @@ pub struct AppState {
     pub files: Entity<Files>,
     /// Phase 5a: ports and forwards (`models::ports`).
     pub ports: Entity<Ports>,
+    // Phase 6: prompts, agent usage, host stats, worktree templates.
+    pub prompts: Entity<Prompts>,
+    pub usage: Entity<Usage>,
+    pub stats: Entity<Stats>,
+    pub templates: Entity<Templates>,
 }
 
 impl Global for AppState {}
@@ -107,6 +116,26 @@ impl AppState {
             toaster.clone(),
             cx,
         );
+        let prompts = cx.new(|cx| Prompts::new(store.clone(), client.clone(), toaster.clone(), cx));
+        let usage = cx.new(|cx| {
+            Usage::new(
+                store.clone(),
+                prefs.clone(),
+                layout.clone(),
+                client.clone(),
+                cx,
+            )
+        });
+        let stats = cx.new(|cx| {
+            Stats::new(
+                store.clone(),
+                prefs.clone(),
+                layout.clone(),
+                client.clone(),
+                cx,
+            )
+        });
+        let templates = cx.new(|_| Templates::new(store.clone(), client.clone()));
         let state = Self {
             client,
             state_dir: state_dir.to_owned(),
@@ -119,6 +148,10 @@ impl AppState {
             floating: cx.new(|_| Floating::default()),
             files,
             ports,
+            prompts,
+            usage,
+            stats,
+            templates,
         };
         cx.set_global(state.clone());
         state

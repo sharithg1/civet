@@ -24,6 +24,7 @@ use super::file_view::FileView;
 use super::split_layout::{
     DividerDrag, OnDividerDown, OnPaneDown, SplitBounds, SplitCtx, split_layout,
 };
+use super::stats::StatsView;
 use std::time::Duration;
 
 use kit::toasts::NewToast;
@@ -56,6 +57,8 @@ pub struct WorkspaceView {
     file_view: Option<((TabId, String), Entity<FileView>)>,
     /// The active diff tab's view (kept while it shows the same file).
     diff_tab: Option<Entity<DiffTab>>,
+    /// The host stats page (shown over the tab while open).
+    stats: Entity<StatsView>,
     _subs: Vec<Subscription>,
 }
 
@@ -92,6 +95,7 @@ impl WorkspaceView {
             focused: None,
             file_view: None,
             diff_tab: None,
+            stats: cx.new(StatsView::new),
             _subs: subs,
         }
     }
@@ -389,8 +393,7 @@ impl WorkspaceView {
             .is_some_and(|a| store.is_folder_worktree(&a.host_id, &a.worktree));
         let stats = AppState::global(cx).layout.read(cx).stats_open;
         if stats {
-            // TODO(merge): views::stats (Phase 6) — StatsView.
-            return div().size_full().into_any_element();
+            return self.stats.clone().into_any_element();
         }
         match tab {
             Some(Tab::Panes(t)) => {
