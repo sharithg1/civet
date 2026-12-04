@@ -237,6 +237,8 @@ mod tests {
         assert!(is_executable(&dir.path().join("missing")));
     }
 
+    /// `xattr` and `com.apple.quarantine` are macOS-only.
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn downloads_are_quarantined() {
         let dir = tempfile::tempdir().unwrap();
