@@ -10,7 +10,7 @@
 //! - Pure helpers for the dialog and the editor: [`describe_template`],
 //!   [`Draft`] / [`draft_of`] / [`template_of`], [`agent_step_kind`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use civet_client::error::CmdError;
@@ -95,10 +95,42 @@ impl TemplatesApi for Client {
 }
 
 /// Worktree templates by `wtKey(host, repo)`.
+/// A project's effective worktree template, as the New worktree dialog
+/// uses it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TemplateDefaults {
+    /// The agent command (`template.agent`).
+    pub agent: Option<String>,
+    /// The first task (`template.prompt`).
+    pub prompt: Option<String>,
+    /// `describeTemplate`: "pnpm install (+1) · copies .env"; empty: no setup.
+    pub summary: String,
+}
+
+impl TemplateDefaults {
+    pub fn of(t: &WorktreeTemplate) -> Self {
+        Self {
+            agent: t.agent.clone(),
+            prompt: t.prompt.clone(),
+            summary: describe_template(t),
+        }
+    }
+}
+
+/// [`Templates::effective`] on the app's model; None without one (tests).
+pub fn effective(host_id: &str, repo: &str, cx: &mut App) -> Option<TemplateDefaults> {
+    let templates = crate::app_state::AppState::try_global(cx)?
+        .templates
+        .clone();
+    templates.update(cx, |t, cx| t.effective(host_id, repo, cx))
+}
+
 pub struct Templates {
     store: Entity<Store>,
     api: Rc<dyn TemplatesApi>,
     views: HashMap<String, TemplateView>,
+    /// Projects `effective` has started loading.
+    asked: HashSet<String>,
 }
 
 impl std::fmt::Debug for Templates {
@@ -115,6 +147,7 @@ impl Templates {
             store,
             api: Rc::new(client),
             views: HashMap::new(),
+            asked: HashSet::new(),
         }
     }
 
@@ -131,6 +164,36 @@ impl Templates {
     /// `hasWorktreeTemplates(hostId)`.
     pub fn supported(&self, host_id: &str, cx: &App) -> bool {
         has_worktree_templates(self.store.read(cx).host(host_id))
+    }
+
+    /// The project's effective template as the New worktree dialog uses it
+    /// (`hasWorktreeTemplates` + `loadTemplate` + `info.effective`). None
+    /// until it has loaded, or without templates; the first ask loads it,
+    /// and the store's observers are notified when it lands.
+    pub fn effective(
+        &mut self,
+        host_id: &str,
+        repo: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<TemplateDefaults> {
+        if !self.supported(host_id, cx) {
+            return None;
+        }
+        let key = wt_key(host_id, repo);
+        if let Some(info) = self.views.get(&key).and_then(|v| v.info.as_ref()) {
+            return Some(TemplateDefaults::of(&info.effective));
+        }
+        if self.asked.insert(key) {
+            let store = self.store.clone();
+            let load = self.load(host_id, repo, cx);
+            cx.spawn(async move |_, cx| {
+                if load.await.is_some() {
+                    store.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+        }
+        None
     }
 
     fn put(&mut self, host_id: &str, repo: &str, view: TemplateView, cx: &mut Context<Self>) {

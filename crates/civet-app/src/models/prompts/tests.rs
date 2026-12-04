@@ -466,3 +466,58 @@ fn cancel_drops_the_prompt_from_its_queue(cx: &mut TestAppContext) {
     assert_eq!(*fake.cancel.borrow(), [1]);
     assert_eq!(queues(&state, cx)[&PaneId(1)], [queued(2, 1, "b")]);
 }
+
+#[gpui::test]
+fn the_sidebar_reads_queues_and_edits_or_cancels_by_id(cx: &mut TestAppContext) {
+    let fake = Rc::new(Fake::with_list(vec![
+        queued(1, 1, "a"),
+        queued(2, 1, "b"),
+        queued(3, 2, "c"),
+    ]));
+    let state = with_fake(cx, fake.clone());
+    connect(
+        &state,
+        "0.4.4",
+        vec![agent_pane(1, "/w/a"), agent_pane(2, "/w/a")],
+        cx,
+    );
+    let rows = state
+        .prompts
+        .read_with(cx, |p, _| p.queued_on("h", &[PaneId(2), PaneId(1)]));
+    let ids: Vec<u64> = rows.iter().map(|q| q.id).collect();
+    assert_eq!(ids, [3, 1, 2]);
+
+    cx.update(|cx| super::open_edit("h", 2, cx));
+    let edit = state.prompts.read_with(cx, |p, _| p.dialog().cloned());
+    assert!(
+        matches!(edit, Some(PromptDialogRequest::Edit { ref prompt, .. }) if prompt.id == 2),
+        "{edit:?}"
+    );
+
+    state
+        .prompts
+        .update(cx, |p, cx| p.cancel("h", 99, cx).detach());
+    cx.run_until_parked();
+    assert!(fake.cancel.borrow().is_empty(), "an unknown id is not sent");
+    state
+        .prompts
+        .update(cx, |p, cx| p.cancel("h", 1, cx).detach());
+    cx.run_until_parked();
+    assert_eq!(*fake.cancel.borrow(), [1]);
+    assert_eq!(queues(&state, cx)[&PaneId(1)], [queued(2, 1, "b")]);
+
+    state
+        .prompts
+        .update(cx, |p, cx| p.toggle_selected("h\u{0}/w/a", cx));
+    assert!(
+        state
+            .prompts
+            .read_with(cx, |p, _| p.is_selected("h\u{0}/w/a"))
+    );
+    cx.update(|cx| super::open_send_prompt(Vec::new(), cx));
+    let send = state.prompts.read_with(cx, |p, _| p.dialog().cloned());
+    assert!(
+        matches!(send, Some(PromptDialogRequest::Send { ref targets, .. }) if targets.len() == 2),
+        "{send:?}"
+    );
+}

@@ -52,6 +52,14 @@ pub struct AgentUsageView {
 }
 
 /// `hasAgentUsage`.
+/// [`Usage::worktree_spend`] on the app's model, for the sidebar row's
+/// tooltip. Polling runs while `sidebarSpend` is on (or the stats view is
+/// open); None without the model (tests).
+pub fn worktree_spend(host_id: &str, worktree: &str, cx: &App) -> Option<String> {
+    let state = crate::app_state::AppState::try_global(cx)?;
+    state.usage.read(cx).worktree_spend(host_id, worktree, cx)
+}
+
 pub fn has_agent_usage(h: Option<&HostView>) -> bool {
     h.is_some_and(|h| {
         h.connected()

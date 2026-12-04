@@ -992,3 +992,49 @@ fn live_send_a_prompt_to_a_pane_then_queue_and_cancel_one(cx: &mut TestAppContex
     });
     crate::models::store::tests::settle(cx);
 }
+
+#[gpui::test]
+fn the_effective_template_loads_on_first_ask_and_notifies_the_store(cx: &mut TestAppContext) {
+    let (state, _root, vcx) = open(cx);
+    let t = WorktreeTemplate {
+        setup: Some("pnpm install".into()),
+        copy: Some(vec![".env".into()]),
+        agent: Some("claude".into()),
+        prompt: Some("Read CONTRIBUTING.md".into()),
+    };
+    let fake = Rc::new(TemplatesFake {
+        info: RefCell::new(WorktreeTemplateInfo {
+            repo: RepoId("r".into()),
+            host: crate::models::templates::EMPTY_TEMPLATE,
+            file_path: "/r/.civet/worktree.toml".into(),
+            file: None,
+            file_error: None,
+            effective: t.clone(),
+        }),
+        fail: Cell::new(false),
+        sets: Cell::new(0),
+    });
+    vcx.update(|_, cx| state.templates.update(cx, |t, _| t.set_api(fake.clone())));
+    seed(&state, "9.9.9", Vec::new(), vcx);
+    let notified = Rc::new(Cell::new(0));
+    let n = notified.clone();
+    let _sub = vcx.update(|_, cx| cx.observe(&state.store, move |_, _| n.set(n.get() + 1)));
+
+    let first = vcx.update(|_, cx| crate::models::templates::effective("h", "r", cx));
+    assert_eq!(first, None, "not loaded yet");
+    vcx.run_until_parked();
+    assert!(notified.get() > 0, "the store's observers hear it landed");
+    let loaded = vcx.update(|_, cx| crate::models::templates::effective("h", "r", cx));
+    assert_eq!(
+        loaded,
+        Some(crate::models::templates::TemplateDefaults {
+            agent: Some("claude".into()),
+            prompt: Some("Read CONTRIBUTING.md".into()),
+            summary: crate::models::templates::describe_template(&t),
+        })
+    );
+    // Without templates (an old daemon): nothing.
+    seed(&state, "0.1.0", Vec::new(), vcx);
+    let old = vcx.update(|_, cx| crate::models::templates::effective("h", "r", cx));
+    assert_eq!(old, None);
+}

@@ -57,6 +57,39 @@ pub enum PromptDialogRequest {
     },
 }
 
+/// `openSendPrompt(keys)` on the app's model: the Send prompt dialog,
+/// preselecting the worktrees `keys` (empty: the ⌘-click selection or the
+/// active worktree).
+pub fn open_send_prompt(keys: Vec<String>, cx: &mut App) {
+    let Some(prompts) = crate::app_state::AppState::try_global(cx).map(|s| s.prompts.clone())
+    else {
+        return;
+    };
+    prompts.update(cx, |p, cx| {
+        p.open_send_prompt((!keys.is_empty()).then_some(keys.as_slice()), cx)
+    });
+}
+
+/// `openPromptDialog({kind: 'edit'})` for a queued prompt by id; nothing if
+/// it is no longer queued.
+pub fn open_edit(host_id: &str, id: u64, cx: &mut App) {
+    let Some(prompts) = crate::app_state::AppState::try_global(cx).map(|s| s.prompts.clone())
+    else {
+        return;
+    };
+    prompts.update(cx, |p, cx| {
+        if let Some(prompt) = p.find(host_id, id).cloned() {
+            p.open_dialog(
+                PromptDialogRequest::Edit {
+                    host_id: host_id.to_owned(),
+                    prompt,
+                },
+                cx,
+            );
+        }
+    });
+}
+
 /// `hasPrompts`: connected, and the daemon is new enough (or hasn't said).
 pub fn has_prompts(h: Option<&HostView>) -> bool {
     h.is_some_and(|h| {
@@ -256,6 +289,29 @@ impl Prompts {
 
     pub fn selected(&self) -> &[String] {
         &self.selected
+    }
+
+    /// The worktree `key` is ⌘-click picked for "Send prompt".
+    pub fn is_selected(&self, key: &str) -> bool {
+        self.selected.iter().any(|k| k == key)
+    }
+
+    /// The prompts queued on `panes` of a host, next first per pane (a
+    /// worktree row's queue in the sidebar).
+    pub fn queued_on(&self, host_id: &str, panes: &[PaneId]) -> Vec<QueuedPrompt> {
+        panes
+            .iter()
+            .flat_map(|p| self.queue(host_id, *p).iter().cloned())
+            .collect()
+    }
+
+    /// A queued prompt by its id.
+    pub fn find(&self, host_id: &str, id: u64) -> Option<&QueuedPrompt> {
+        self.queues
+            .get(host_id)?
+            .values()
+            .flatten()
+            .find(|q| q.id == id)
     }
 
     pub fn dialog(&self) -> Option<&PromptDialogRequest> {
@@ -643,6 +699,15 @@ impl Prompts {
             })
             .map_err(super::store::gone)?
         })
+    }
+
+    /// [`Self::cancel_queued`] by id (the sidebar's ×); false if it is no
+    /// longer queued.
+    pub fn cancel(&mut self, host_id: &str, id: u64, cx: &mut Context<Self>) -> Task<bool> {
+        match self.find(host_id, id).cloned() {
+            Some(p) => self.cancel_queued(host_id, &p, cx),
+            None => Task::ready(false),
+        }
     }
 
     /// `cancelQueuedPrompt`: false (after an error toast) if it could not be
