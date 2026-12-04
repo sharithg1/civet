@@ -114,7 +114,7 @@ pub enum CursorShape {
 }
 
 /// Modes that affect how the *client* encodes input or renders; mirrored to
-/// xterm.js by the encoder.
+/// the client's terminal by the encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TermModes {
     /// DECCKM `?1`.

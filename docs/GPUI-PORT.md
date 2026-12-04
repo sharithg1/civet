@@ -63,7 +63,6 @@ CIVET_STATE_DIR=$S/state CIVET_DEV_BACKGROUND=1 \
 | `CIVET_SCREENSHOT=<png>` | `screenshot` | Offscreen capture of the main window after `CIVET_SCREENSHOT_DELAY_MS` (1500), then quit. |
 | `CIVET_DEV_BENCH=<md>` | `screenshot` | The renderer benchmark below; writes a markdown table, quits. |
 | `CIVET_DEV_STATS=1` | | Logs frame / input latency percentiles every 5 s. |
-| `CIVET_DEV_HOST=user@host` | | Phase 0: connect to this SSH host instead of the local daemon. |
 | `CIVET_LOG` | | `tracing` filter (default `info`), to stderr and `<state>/logs/civet-desktop.log`. |
 
 The local daemon is started detached (`civetd serve --detach

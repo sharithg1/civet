@@ -1,5 +1,5 @@
 //! Binary channel records for `attach_pane` → `onOutput`
-//! (docs/INTERFACES.md §6.2, mirrored by `ui/src/terminal/records.ts`).
+//! (docs/INTERFACES.md §6.2).
 //!
 //! Each channel message holds one or more records back to back; all integers
 //! are little-endian:

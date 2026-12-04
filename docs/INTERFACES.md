@@ -922,7 +922,7 @@ pub struct CursorState { pub row: u16, pub col: u16, pub visible: bool, pub shap
 pub enum CursorShape { #[default] Block, Underline, Bar, BlinkingBlock, BlinkingUnderline, BlinkingBar }
 
 /// Modes that affect how the *client* encodes input or renders; must be
-/// mirrored to xterm.js by the encoder.
+/// mirrored to the client's terminal by the encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TermModes {
     pub app_cursor: bool,        // DECCKM ?1
@@ -1821,8 +1821,8 @@ unless shown. Errors are `CmdError { code, message }` where `code` is an
 | `set_workspace_roots` | `{ hostId, workspace, roots }` | `RepoView` with the roots replaced (`unsupported` before civetd 0.6.3) |
 | `list_dirs` | `{ hostId, path }` | `HostDirListing` (subdirectories of any host directory, for the Add project folder field; `unsupported` before civetd 0.1.18) |
 | `host_stats` | `{ hostId, since, processes }` | `HostStats` (CPU / memory / swap / network / disk I/O samples newer than `since` (`null`: the daemon's whole history, up to 10 min), cores, load, disks, GPUs, and with `processes` every pane's processes plus the busiest others; `unsupported` before civetd 0.2.1) |
-| `pull_request_detail` | `{ hostId, worktree, threads }` | `PullRequestDetail \| null` (the branch's PR with CI checks, reviews and, with `threads`, the unresolved review threads; `unsupported` before civetd 0.4.3). Polled every 30 s by the Changes tab (with threads) and every 2 min for sidebar rows with an open PR |
-| `create_pull_request` | `{ hostId, request: { worktree, title, body, base, draft } }` | `PullRequestInfo` (`gh pr create` on the host; the UI pushes / publishes the branch first if needed; `unsupported` before civetd 0.4.3) |
+| `pull_request_detail` | `{ hostId, worktree, threads }` | `PullRequestDetail \| null` (the branch's PR with CI checks, reviews and, with `threads`, the unresolved review threads; `unsupported` before civetd 0.4.3). Not called by the app yet (the PR shown in the title bar and sidebar comes from `list_pull_requests`) |
+| `create_pull_request` | `{ hostId, request: { worktree, title, body, base, draft } }` | `PullRequestInfo` (`gh pr create` on the host; `unsupported` before civetd 0.4.3). Not called by the app yet |
 | `agent_usage` | `{ hostId, sinceMs }` | `AgentUsage` (Claude Code / Codex sessions with token use since `sinceMs`, by hour, matched to worktrees, with estimated cost in micro-dollars and the price table used; `unsupported` before civetd 0.4.5) |
 | `list_worktrees` | `{ hostId, repo }` | `WorktreeInfo[]` |
 | `worktree_template` | `{ hostId, repo }` | `WorktreeTemplateInfo` (`unsupported` before civetd 0.4.2) |
@@ -1860,8 +1860,6 @@ unless shown. Errors are `CmdError { code, message }` where `code` is an
 | `list_forwards` | `{ hostId }` | `ForwardView[]` |
 | `git_status` | `{ hostId, worktree }` | `GitStatusInfo` (`unsupported` from a daemon older than 0.1.11). The Changes tab polls it every 2.5 s while showing (and so does an open diff tab), every 15 s while the panel shows another tab |
 | `git_diff` | `{ hostId, worktree, path, oldPath: string \| null, staged: boolean, contextLines: number }` | `GitDiffInfo` |
-| `agent_activity` | `{ hostId, worktree }` | `AgentActivity` (`unsupported` from a daemon older than 0.4.6). The Activity tab polls it every 3 s while showing |
-| `turn_diff` | `{ hostId, worktree, from, to, path, oldPath: string \| null, contextLines: number }` | `GitDiffInfo` of one file between a turn's `fromTree` and `toTree` |
 | `git_branch` | `{ hostId, worktree }` | `GitBranchInfo` (`unsupported` from a daemon older than 0.1.14: the Changes tab greys its git actions out). Fetched with every `git_status` poll |
 | `worktree_lifecycle` | `{ hostId, repo, fetch, review }` | `RepoLifecycle` (`unsupported` before civetd 0.4.1: the sidebar shows no counts and Clean up is unavailable). Fetched after every worktree re-list and once a minute without `fetch` / `review`; the Clean up dialog asks with both |
 | `update_worktree` | `{ hostId, worktree, strategy }` | `WorktreeUpdate` (`strategy`: `"rebase"` or `"merge"`) |
