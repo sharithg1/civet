@@ -175,6 +175,7 @@ impl ButtonDisabledExt for gpui_component::button::Button {
     fn primary_disabled(self, disabled: bool, cx: &App) -> Self {
         use gpui_component::{Disableable as _, button::ButtonVariants as _};
         let t = gpui_component::ActiveTheme::theme(cx);
+        // Dark text: half of it over the dark page is about itself.
         let (bg, fg) = (t.tokens.button_primary.color, t.button_primary_foreground);
         faded(self.primary().disabled(disabled), disabled, bg, fg)
     }
@@ -182,13 +183,22 @@ impl ButtonDisabledExt for gpui_component::button::Button {
     fn danger_disabled(self, disabled: bool, cx: &App) -> Self {
         use gpui_component::{Disableable as _, button::ButtonVariants as _};
         let t = gpui_component::ActiveTheme::theme(cx);
+        // White text: half of it over the dark page is a mid grey.
         let (bg, fg) = (t.tokens.button_danger.color, t.button_danger_foreground);
-        faded(self.danger().disabled(disabled), disabled, bg, fg)
+        faded(
+            self.danger().disabled(disabled),
+            disabled,
+            bg,
+            fg.opacity(0.5),
+        )
     }
 }
 
 /// gpui-component replays the caller's own style over its disabled state,
-/// so these win over the tint.
+/// so these win over the tint. CSS `opacity` fades the button as one layer;
+/// GPUI's fades each primitive, so the text would show the half-faded fill
+/// through it. Fade the fill and pass the text's colour as the layer would
+/// show it instead.
 fn faded(
     b: gpui_component::button::Button,
     disabled: bool,
@@ -197,7 +207,9 @@ fn faded(
 ) -> gpui_component::button::Button {
     use gpui::{Styled as _, prelude::FluentBuilder as _};
     b.when(disabled, |b| {
-        b.bg(bg).text_color(fg).border_color(bg).opacity(0.5)
+        b.bg(bg.opacity(0.5))
+            .border_color(bg.opacity(0.5))
+            .text_color(fg)
     })
 }
 
@@ -254,17 +266,15 @@ mod tests {
             // `disabled:opacity-50`.
             let mut b = Button::new("p").primary_disabled(true, cx);
             let s = b.style();
-            assert_eq!(s.opacity, Some(0.5));
-            assert_eq!(s.background, Some(t.tokens.button_primary.color.into()));
+            let primary = t.tokens.button_primary.color;
+            assert_eq!(s.background, Some(primary.opacity(0.5).into()));
             // White on the dark theme, so a disabled one is white at 50 %.
-            assert!(t.tokens.button_primary.color.l > 0.9);
+            assert!(primary.l > 0.9);
             assert_eq!(s.text.color, Some(t.button_primary_foreground));
             let mut b = Button::new("d").danger_disabled(true, cx);
-            assert_eq!(
-                b.style().background,
-                Some(t.tokens.button_danger.color.into())
-            );
-            assert_eq!(b.style().opacity, Some(0.5));
+            let danger = t.tokens.button_danger.color;
+            assert_eq!(b.style().background, Some(danger.opacity(0.5).into()));
+            assert_eq!(b.style().text.color, Some(gpui::white().opacity(0.5)));
             // Enabled ones are left to the variant.
             let mut b = Button::new("e").primary_disabled(false, cx);
             assert_eq!(b.style().opacity, None);

@@ -342,6 +342,30 @@ pub fn menu_icon_row(
     })
 }
 
+/// button.tsx `size="default"`: `h-9` (36 px), `px-4` (`px-3` beside an
+/// icon), 13 px text. gpui-component's medium button is 26 px with 11.4 px
+/// text (kit's 13 px rem); give it its icon with [`button_icon`].
+pub fn ts_button(
+    b: gpui_component::button::Button,
+    with_icon: bool,
+) -> gpui_component::button::Button {
+    b.h(px(36.))
+        .px(px(if with_icon { 12. } else { 16. }))
+        .text_size(kit::theme::text::SM)
+}
+
+/// button.tsx's `[&_svg]:size-4`: a 16 px icon in the button's text colour
+/// (a child, not `Button::icon`, which sizes it to the button's 13 px).
+pub fn button_icon(name: IconName) -> Icon {
+    gpui_component::Sizable::with_size(Icon::new(name), px(16.))
+}
+
+/// input.tsx: `h-9 px-3 text-sm`. gpui-component's medium input is 26 px; its large
+/// one is 35.75 px with 12 px padding and 13 px text (kit's 13 px rem).
+pub fn ts_input(i: gpui_component::input::Input) -> gpui_component::input::Input {
+    gpui_component::Sizable::large(i)
+}
+
 /// Text with the tooltip `title` (HTML `title=`).
 pub fn titled(id: impl Into<gpui::ElementId>, title: impl Into<SharedString>) -> Stateful<Div> {
     div().id(id).tooltip(tooltip(title))
@@ -758,5 +782,20 @@ mod tests {
             assert_ne!(style(HostState::Failed), Some(gpui::BorderStyle::Dashed));
             assert_ne!(style(HostState::Connected), Some(gpui::BorderStyle::Dashed));
         });
+    }
+
+    #[test]
+    fn a_ts_button_is_button_tsx_s_default_size() {
+        use gpui::{DefiniteLength, Length};
+        let mut b = ts_button(gpui_component::button::Button::new("b"), true);
+        let s = b.style();
+        // h-9 at the TS's 16 px rem, not gpui-component's 26 px.
+        assert_eq!(
+            s.size.height,
+            Some(Length::Definite(DefiniteLength::Absolute(
+                gpui::AbsoluteLength::Pixels(px(36.))
+            )))
+        );
+        assert_eq!(s.text.font_size, Some(kit::theme::text::SM.into()));
     }
 }

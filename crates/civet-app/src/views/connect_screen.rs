@@ -16,7 +16,7 @@ use gpui_component::spinner::Spinner;
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Sizable as _};
 
-use super::chrome::IconName;
+use super::chrome::{IconName, button_icon, ts_button, ts_input};
 use crate::app_state::AppState;
 use crate::models::store::target_host_id;
 use crate::theme::ActivePalette as _;
@@ -230,7 +230,7 @@ impl ConnectScreen {
                             .text_color(p.quiet)
                             .child("SSH destination"),
                     )
-                    .child(Input::new(&self.input).disabled(busy)),
+                    .child(ts_input(Input::new(&self.input).disabled(busy))),
             )
             .child(
                 div()
@@ -280,10 +280,10 @@ impl ConnectScreen {
                     .items_center()
                     .gap_2()
                     .child(
-                        Button::new("connect-ssh")
+                        ts_button(Button::new("connect-ssh"), true)
                             .primary_disabled(busy || empty, cx)
-                            .icon(IconName::Server)
-                            .label("Connect")
+                            .child(button_icon(IconName::Server))
+                            .child("Connect")
                             .on_click(cx.listener(|this, _, window, cx| this.connect_ssh(window, cx))),
                     )
                     .child(
@@ -293,10 +293,10 @@ impl ConnectScreen {
                             .flex_none()
                             .tooltip(crate::views::chrome::tooltip("Run civetd on this machine"))
                             .child(
-                                Button::new("connect-local")
+                                ts_button(Button::new("connect-local"), true)
                                     .outline()
-                                    .icon(IconName::Laptop)
-                                    .label("This Mac")
+                                    .child(button_icon(IconName::Laptop))
+                                    .child("This Mac")
                                     .disabled(busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.connect(HostTarget::Local, window, cx)
@@ -305,7 +305,7 @@ impl ConnectScreen {
                     )
                     .when(dialog, |d| {
                         d.child(div().flex_1()).child(
-                            Button::new("connect-cancel")
+                            ts_button(Button::new("connect-cancel"), false)
                                 .ghost()
                                 .label("Cancel")
                                 .disabled(busy)
