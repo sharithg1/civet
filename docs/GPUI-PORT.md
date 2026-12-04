@@ -1,6 +1,6 @@
 # Porting the desktop app to GPUI
 
-Plan and running notes for replacing `crates/civet-desktop` (Tauri 2 +
+Plan and record of replacing `crates/civet-desktop` (Tauri 2 +
 React / xterm.js in `crates/civet-desktop/ui`) with `crates/civet-app`, a
 pure-Rust [GPUI](https://www.gpui.rs) app built on
 [kit](https://github.com/sharithg1/kit) that looks and behaves the same.
@@ -11,7 +11,10 @@ This is a port for parity, not a redesign: the current app is the spec.
   Changes to `crates/civet-desktop/ui` after that commit have to be carried
   over by hand. Diff `c7fe0b9..main -- crates/civet-desktop/ui` before
   each phase.
-- **Status:** Phase 0 (spike) done; see [Phase 0 results](#phase-0-results).
+- **Status:** Phases 0–7 merged; `crates/civet-desktop` was deleted in
+  `4acf8ab` (cut-over), and civet-app took over the desktop client id and
+  log file. The parity audit is `docs/parity-audit.md`. The Tauri source
+  is in history: `git show af24f8f:crates/civet-desktop/<path>`.
 - **Pins:** `gpui-pre =0.3.14` (as `gpui`), `gpui-pre-platform =0.3.14` (as
   `gpui_platform`, `default-features = false`, `font-kit` +
   `runtime_shaders`), `gpui-component =0.11.0` (`default-features = false`),
@@ -27,7 +30,7 @@ This is a port for parity, not a redesign: the current app is the spec.
 | Crate | What |
 |---|---|
 | `civet-client` (new) | Everything the desktop needs that isn't Tauri, moved out of `civet-desktop` unchanged: `HostManager` (hosts), connect, pane attach + record batching, link state, prediction, port forwards, records codec, log file, wake poller. Both apps depend on it. |
-| `civet-desktop` | The Tauri app, unchanged in behaviour: re-exports `civet_client::*` under the old module paths, keeps `commands`, `clipboard`, `updater` and the AppKit wake observer. Builds and works until the GPUI app reaches parity, then is deleted (Phase 7). |
+| `civet-desktop` | The Tauri app, unchanged in behaviour during the port (re-exported `civet_client::*` under the old module paths, kept `commands`, `clipboard`, `updater` and the AppKit wake observer). Deleted at the cut-over (`4acf8ab`). |
 | `civet-app` (new) | The GPUI app, bin `civet-app`. Follows Boa's `boa-app` layout: `models/` (entities, `AppState` global), `views/` (one per React component), `logic/` (pure), `terminal/` (custom element), `actions.rs`, `keymap.rs`, `theme.rs`, `assets.rs`. |
 | `civet-term` | Gains read access to whole rows (`Row`, `Snapshot::rows`) and an opt-in history-row ring (`keep_history_rows`) so the app can keep scrollback cells next to its mirror. Off (cap 0) for every existing user. |
 
@@ -35,11 +38,11 @@ Both apps read and write the same files: the state dir
 (`~/.civet`, `~/.civet-dev` in debug builds, `$CIVET_STATE_DIR`), the
 daemons, saved hosts and prefs (imported from the Tauri app's WebKit
 localStorage in Phase 1, see [Persisted data](#3-persisted-data-must-carry-over)).
-During the port the GPUI app uses its own client id
-(`client-id-gpui`, `civetd::paths::GPUI_CLIENT_ID_FILE`) so the two apps
-can be attached to the same daemons at once without replacing each other's
-sessions; it switches to `client-id-desktop` when it replaces the Tauri app
-(Phase 7).
+During the port the GPUI app used its own client id (`client-id-gpui`)
+so the two apps could be attached to the same daemons at once without
+replacing each other's sessions; at the cut-over it switched to the Tauri
+app's `client-id-desktop` (`civetd::paths::DESKTOP_CLIENT_ID_FILE`) and
+log file (`logs/civet-desktop.log`).
 
 ## Running it
 
@@ -61,7 +64,7 @@ CIVET_STATE_DIR=$S/state CIVET_DEV_BACKGROUND=1 \
 | `CIVET_DEV_BENCH=<md>` | `screenshot` | The renderer benchmark below; writes a markdown table, quits. |
 | `CIVET_DEV_STATS=1` | | Logs frame / input latency percentiles every 5 s. |
 | `CIVET_DEV_HOST=user@host` | | Phase 0: connect to this SSH host instead of the local daemon. |
-| `CIVET_LOG` | | `tracing` filter (default `info`), to stderr and `<state>/logs/civet-app.log`. |
+| `CIVET_LOG` | | `tracing` filter (default `info`), to stderr and `<state>/logs/civet-desktop.log`. |
 
 The local daemon is started detached (`civetd serve --detach
 --state-dir <state>`) and outlives the app: stop it by pid
@@ -76,7 +79,8 @@ including a test against an in-process daemon (`civetd` `server` feature).
 
 For everyone working on the port, people and agents:
 
-- **The spec is the TS at `c7fe0b9`** (`crates/civet-desktop/ui/src`). Port
+- **The spec is the TS at `c7fe0b9`** (`crates/civet-desktop/ui/src`;
+  deleted at the cut-over, read it with `git show af24f8f:crates/civet-desktop/ui/src/<file>`). Port
   behaviour, copy (every label, tooltip, toast and error text), spacing,
   sizes, colours (`assets/main.css` tokens → `theme.rs`), icons (Lucide
   names → `gpui_kit_assets::IconName`) and keyboard shortcuts. Port the
@@ -84,9 +88,9 @@ For everyone working on the port, people and agents:
   act on `docs/ui-review/REVIEW.md` (it proposes changes; parity first).
 - **Reference screenshots** of the Tauri UI (mock backend, 1400×900 at 2×)
   are in `docs/ui-review/tauri/screenshots/` of the main port worktree
-  (gitignored; regenerate with
-  `PORT=5287 BASE_PORT=5288 .claude/skills/run-civet-desktop/catalog.sh docs/ui-review/tauri`;
-  the screen list is `.claude/skills/run-civet-desktop/tour.txt`). Take the
+  (gitignored; they were taken with the `run-civet-desktop` skill's
+  `catalog.sh`, which went with the Tauri app: check out `af24f8f` in a
+  scratch worktree to regenerate them; the screen list is its `tour.txt`). Take the
   GPUI app's shot of the same screen and compare.
 - **Never take the user's focus or touch their Civet state.** Every run:
   `CIVET_DEV_BACKGROUND=1`, `CIVET_STATE_DIR=<new scratch dir>`, built with
@@ -123,7 +127,7 @@ For everyone working on the port, people and agents:
 ## Phases
 
 Each phase ends with tests, offscreen screenshots next to the Tauri app's
-(`docs/ui-review/`, gitignored, taken with the `run-civet-desktop` skill),
+(`docs/ui-review/`, gitignored),
 fmt, clippy `-D warnings`, and commits on the branch. Line counts are the
 TS being ported (see [Totals](#6-totals)).
 
@@ -525,8 +529,8 @@ Where it lives (macOS WKWebView, verified on this machine):
 Tabs / split layouts per worktree, active worktree, MRU / `seen`, `unread`, `dismissedUpgrades`, toasts, window size/position (no tauri window-state plugin; window always opens 1280×820, min 720×480). Panes themselves live on the daemons and are re-listed on connect.
 
 #### Rust-side files (state dir = `$CIVET_STATE_DIR`, else `~/.civet` release / `~/.civet-dev` debug; civetd::paths)
-- `client-id-desktop` (civetd::paths::DESKTOP_CLIENT_ID_FILE): the desktop client's ClientId. Two apps with the same id replace each other's sessions, so during the port the GPUI app uses `client-id-gpui` and switches to `client-id-desktop` at cut-over (see [Layout](#layout)).
-- `logs/civet-desktop.log` (+ `.1` rotation) via civet-client logfile.rs; the GPUI app writes `logs/civet-app.log`.
+- `client-id-desktop` (civetd::paths::DESKTOP_CLIENT_ID_FILE): the desktop client's ClientId. Two apps with the same id replace each other's sessions, so during the port the GPUI app used `client-id-gpui`; it switched to `client-id-desktop` at the cut-over (see [Layout](#layout)).
+- `logs/civet-desktop.log` (+ `.1` rotation) via civet-client logfile.rs; the GPUI app wrote `logs/civet-app.log` during the port and writes `logs/civet-desktop.log` since the cut-over.
 - Daemon-side state in the same dir (`civetd.lock`, `daemon.json`, `civetd.sock`, `bin/`, `ssh/`, `dist/`) belongs to civetd/connect.rs, unchanged.
 - Saved hosts and prefs are **not** in the state dir today; suggest `~/.civet/desktop/hosts.json` + `prefs.json` (or alongside `client-id-desktop`) with a one-time import from WebKit.
 
