@@ -311,6 +311,36 @@ pub fn ring_glyph(size: f32, cx: &App) -> Div {
         .border_color(cx.palette().faint)
 }
 
+/// dropdown-menu.tsx `DropdownMenuItem`: 26 px tall, a 16 px icon in
+/// `muted-foreground`, a 13 px label, 8 px apart; `variant="destructive"`
+/// turns both red. gpui-component's own icon items are ~21 px with 13 px
+/// icons.
+pub fn menu_icon_row(
+    name: IconName,
+    label: impl Into<SharedString>,
+    destructive: bool,
+) -> gpui_component::menu::PopupMenuItem {
+    let label: SharedString = label.into();
+    gpui_component::menu::PopupMenuItem::element(move |_, cx| {
+        let p = cx.palette();
+        let (fg, icon_fg) = if destructive {
+            (p.destructive, p.destructive)
+        } else {
+            (p.body, p.quiet)
+        };
+        div()
+            .flex_1()
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(kit::theme::text::SM)
+            .text_color(fg)
+            .child(icon(name, 16., icon_fg))
+            .child(div().whitespace_nowrap().child(label.clone()))
+    })
+}
+
 /// Text with the tooltip `title` (HTML `title=`).
 pub fn titled(id: impl Into<gpui::ElementId>, title: impl Into<SharedString>) -> Stateful<Div> {
     div().id(id).tooltip(tooltip(title))

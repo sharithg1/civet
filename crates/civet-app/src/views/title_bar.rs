@@ -191,7 +191,7 @@ impl TitleBar {
         } else if let Some(f) = &t.file {
             file_icon(f)
         } else {
-            IconName::SquareTerminal
+            IconName::Terminal
         };
         icon(glyph, 14., p.quiet).into_any_element()
     }
@@ -311,10 +311,13 @@ impl TitleBar {
             self.scroll.scroll_to_item(i);
         }
         let (host, wt) = (a.host_id.clone(), a.worktree.clone());
+        // `text-quiet`, `hover:text-foreground` (gpui-component's ghost
+        // button draws its icon in the body colour).
         let new_tab = Button::new("title-new-tab")
             .ghost()
             .with_size(px(24.))
             .icon(IconName::Plus)
+            .text_color(p.quiet)
             .ml(px(2.))
             .disabled(!connected || removing)
             .dropdown_menu(move |menu, _, _| {
@@ -375,7 +378,8 @@ impl TitleBar {
     }
 
     /// `WorktreeActions`: the "…" menu.
-    fn worktree_actions(store: &Store, a: &WorktreeRef, _cx: &App) -> Option<AnyElement> {
+    fn worktree_actions(store: &Store, a: &WorktreeRef, cx: &App) -> Option<AnyElement> {
+        let quiet = cx.palette().quiet;
         let (repo, info) = store.worktree_info(&a.host_id, &a.worktree)?;
         let folder = is_folder_repo(Some(repo));
         let remote = format!("{}:{}", store.host_label(&a.host_id), info.path);
@@ -389,13 +393,14 @@ impl TitleBar {
                 .ghost()
                 .with_size(px(24.))
                 .icon(IconName::Ellipsis)
+                // `text-muted-foreground`.
+                .text_color(quiet)
                 // `align="end"`: the menu's right edge under the button.
                 .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                     let (path, remote) = (path.clone(), remote.clone());
                     let mut menu = menu.min_w(px(224.)).item(
-                        PopupMenuItem::new("Copy remote path")
-                            .icon(IconName::Copy)
-                            .on_click(move |_, _, cx| {
+                        chrome::menu_icon_row(IconName::Copy, "Copy remote path", false).on_click(
+                            move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
                                 if let Some(s) = AppState::try_global(cx).cloned() {
                                     s.toaster.info(
@@ -404,12 +409,12 @@ impl TitleBar {
                                         Duration::from_millis(3200),
                                     );
                                 }
-                            }),
+                            },
+                        ),
                     );
                     if !folder {
                         menu = menu.item(
-                            PopupMenuItem::new("Branch details")
-                                .icon(IconName::GitBranch)
+                            chrome::menu_icon_row(IconName::GitBranch, "Branch details", false)
                                 .on_click(|_, _, cx| {
                                     if let Some(s) = AppState::try_global(cx).cloned() {
                                         s.layout.update(cx, |l, cx| {
@@ -421,19 +426,21 @@ impl TitleBar {
                     }
                     if let Some(pr) = pr.clone() {
                         menu = menu.item(
-                            PopupMenuItem::new(format!("Open PR #{} on GitHub", pr.number))
-                                .icon(IconName::ExternalLink)
-                                .on_click(move |_, _, cx| {
-                                    let pr = pr.clone();
-                                    store_update(cx, |s, cx| s.open_pull_request(&pr, cx));
-                                }),
+                            chrome::menu_icon_row(
+                                IconName::ExternalLink,
+                                format!("Open PR #{} on GitHub", pr.number),
+                                false,
+                            )
+                            .on_click(move |_, _, cx| {
+                                let pr = pr.clone();
+                                store_update(cx, |s, cx| s.open_pull_request(&pr, cx));
+                            }),
                         );
                     }
                     if !is_main {
                         let t = target.clone();
                         menu = menu.separator().item(
-                            PopupMenuItem::new("Remove worktree…")
-                                .icon(IconName::Trash)
+                            chrome::menu_icon_row(IconName::Trash, "Remove worktree…", true)
                                 .disabled(!connected)
                                 .on_click(move |_, _, cx| {
                                     if let Some(s) = AppState::try_global(cx).cloned() {
