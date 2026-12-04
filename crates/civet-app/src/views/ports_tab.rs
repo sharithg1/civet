@@ -467,16 +467,17 @@ impl PortsTab {
                 p,
             );
             if self.connected {
-                b.on_click(move |_, _, cx| {
-                    if let Some(s) = AppState::try_global(cx).cloned() {
-                        s.ports
-                            .update(cx, |ports, cx| {
-                                ports.forward_port(&host, n, None, false, cx)
-                            })
-                            .detach();
-                    }
-                })
-                .into_any_element()
+                b.debug_selector(move || format!("port-{n}-forward"))
+                    .on_click(move |_, _, cx| {
+                        if let Some(s) = AppState::try_global(cx).cloned() {
+                            s.ports
+                                .update(cx, |ports, cx| {
+                                    ports.forward_port(&host, n, None, false, cx)
+                                })
+                                .detach();
+                        }
+                    })
+                    .into_any_element()
             } else {
                 b.into_any_element()
             }
@@ -590,6 +591,7 @@ impl PortsTab {
             "Stop forwarding",
             cx,
         )
+        .debug_selector(move || format!("fwd-{n}-stop"))
         .on_click(move |_, _, cx| {
             if let Some(s) = AppState::try_global(cx).cloned() {
                 s.ports

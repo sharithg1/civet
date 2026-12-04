@@ -161,6 +161,8 @@ impl Render for DragGhost {
 struct NameField {
     input: Entity<InputState>,
     initial: String,
+    /// The text last seen (Enter also sends a Change, with none).
+    last: String,
     error: Option<&'static str>,
     done: bool,
     _sub: Subscription,
@@ -230,8 +232,6 @@ pub struct FilesTab {
     scroll: ScrollHandle,
     /// Paths of the drawn items, by child index (to scroll to a row).
     drawn: Vec<Option<String>>,
-    /// A pick cleared the query: empty the field at the next frame.
-    clear_query: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -241,6 +241,7 @@ impl std::fmt::Debug for FilesTab {
             .field("host", &self.host)
             .field("worktree", &self.worktree)
             .field("selection", &self.selection)
+            .field("query", &self.query_text)
             .finish_non_exhaustive()
     }
 }
@@ -259,7 +260,7 @@ impl FilesTab {
             cx.subscribe_in(
                 &query,
                 window,
-                |this, input, ev: &InputEvent, _, cx| match ev {
+                |this, input, ev: &InputEvent, window, cx| match ev {
                     InputEvent::Change => {
                         this.query_text = input.read(cx).value().to_string();
                         this.sel = 0;
@@ -270,7 +271,7 @@ impl FilesTab {
                     InputEvent::PressEnter { .. } => {
                         if let Some(m) = this.matches.get(this.sel) {
                             let path = m.path.clone();
-                            this.pick(&path, cx);
+                            this.pick(&path, window, cx);
                         }
                     }
                     _ => {}
@@ -320,7 +321,6 @@ impl FilesTab {
             last_refresh: Instant::now(),
             scroll: ScrollHandle::new(),
             drawn: Vec::new(),
-            clear_query: false,
             _subs: subs,
         }
     }
@@ -395,6 +395,11 @@ impl FilesTab {
 
     pub fn name_error(&self) -> Option<&'static str> {
         self.name.as_ref().and_then(|n| n.error)
+    }
+
+    /// The entries the context menu is (or was last) for.
+    pub fn menu_target(&self) -> &MenuTarget {
+        &self.menu
     }
 
     pub fn drop_target(&self) -> Option<&str> {
@@ -543,14 +548,16 @@ impl FilesTab {
     }
 
     /// A quick-open pick: reveal it in the tree, clear the query, open it.
-    pub fn pick(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub fn pick(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (h, w) = (self.host.clone(), self.worktree.clone());
         self.files
             .update(cx, |f, cx| f.reveal_path(&h, &w, path, cx));
         self.query_text.clear();
         self.matches.clear();
         self.sel = 0;
-        self.clear_query = true;
+        // Quietly (`set_value` emits no Change); Enter's own Change, still
+        // to come, then reads the empty field.
+        self.query.update(cx, |s, cx| s.set_value("", window, cx));
         self.open(path, true, cx);
         cx.notify();
     }
@@ -674,7 +681,11 @@ impl FilesTab {
             |this, input, ev: &InputEvent, window, cx| {
                 match ev {
                     InputEvent::Change => {
-                        if let Some(n) = this.name.as_mut() {
+                        let v = input.read(cx).value().to_string();
+                        if let Some(n) = this.name.as_mut()
+                            && n.last != v
+                        {
+                            n.last = v;
                             n.error = None;
                         }
                         cx.notify();
@@ -714,6 +725,7 @@ impl FilesTab {
         self.name = Some(NameField {
             input,
             initial: initial.to_owned(),
+            last: initial.to_owned(),
             error: None,
             done: false,
             _sub: sub,
@@ -1395,7 +1407,12 @@ impl FilesTab {
         } else {
             p.soft
         };
-        let (p1, p2, p3) = (path.to_owned(), path.to_owned(), path.to_owned());
+        let (p0, p1, p2, p3) = (
+            path.to_owned(),
+            path.to_owned(),
+            path.to_owned(),
+            path.to_owned(),
+        );
         let drag_paths = if self.selection.iter().any(|s| s == path) {
             self.selection.clone()
         } else {
@@ -1409,6 +1426,7 @@ impl FilesTab {
         let t2 = target_dir.clone();
         let mut el = div()
             .id(SharedString::from(format!("tree-row:{path}")))
+            .debug_selector(|| format!("tree-row:{p0}"))
             .relative()
             .h(px(22.))
             .w_full()
@@ -1561,7 +1579,14 @@ impl FilesTab {
     /// Sets the quick-open query (as typing would).
     pub fn set_query(&mut self, q: &str, window: &mut Window, cx: &mut Context<Self>) {
         let q = q.to_owned();
-        self.query.update(cx, |s, cx| s.set_value(q, window, cx));
+        // `set_value` emits no Change: follow it here.
+        self.query
+            .update(cx, |s, cx| s.set_value(q.clone(), window, cx));
+        self.query_text = q;
+        self.sel = 0;
+        self.load_all(cx);
+        self.rematch(cx);
+        cx.notify();
     }
 
     fn toolbar(
@@ -1678,6 +1703,10 @@ impl FilesTab {
             body = body.child(
                 div()
                     .id(SharedString::from(format!("quick-open:{}", m.path)))
+                    .debug_selector({
+                        let p = m.path.clone();
+                        move || format!("quick-open:{p}")
+                    })
                     .h(px(22.))
                     .w_full()
                     .flex()
@@ -1697,7 +1726,7 @@ impl FilesTab {
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick(&path, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| this.pick(&path, window, cx))),
             );
         }
         if list.truncated {
@@ -1839,10 +1868,6 @@ fn menu_item(name: IconName, label: SharedString, shortcut: &'static str) -> Pop
 impl Render for FilesTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
-        if self.clear_query {
-            self.clear_query = false;
-            self.query.update(cx, |s, cx| s.set_value("", window, cx));
-        }
         let key = self.key();
         let editable = self.editable(cx);
         let (dirs, expanded) = {
@@ -1949,6 +1974,7 @@ impl Render for FilesTab {
         let weak = cx.entity().downgrade();
         let tree = div()
             .id("files-tree")
+            .debug_selector(|| "files-tree".into())
             .key_context("FilesTree")
             .track_focus(&self.focus)
             .track_scroll(&self.scroll)

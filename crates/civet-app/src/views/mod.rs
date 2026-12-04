@@ -27,4 +27,6 @@ pub mod workspace;
 pub use root::RootView;
 
 #[cfg(test)]
+mod files_tests;
+#[cfg(test)]
 mod tests;

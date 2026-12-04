@@ -433,4 +433,4 @@ pub fn watching(report: Option<&PortsEvent>) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

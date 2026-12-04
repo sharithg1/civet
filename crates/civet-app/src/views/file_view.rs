@@ -349,12 +349,12 @@ impl FileView {
             };
             let key = self.key.clone();
             row = row.child(
-                icon_button("file-view-source", name, 12., label, cx).on_click(cx.listener(
-                    move |this, _, _, cx| {
+                icon_button("file-view-source", name, 12., label, cx)
+                    .debug_selector(|| "file-view-source".into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         let k = key.clone();
                         this.files.update(cx, |f, cx| f.toggle_source(&k, cx));
-                    },
-                )),
+                    })),
             );
         }
         let reload = icon_button("file-view-reload", IconName::RotateCw, 12., "Reload", cx);
