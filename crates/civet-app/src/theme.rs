@@ -134,11 +134,31 @@ impl ActivePalette for App {
     }
 }
 
-/// Installs kit's theme ([`kit::theme::init`]), then Civet's palette. Call
-/// after `gpui_component::init`.
+/// Installs kit's theme ([`kit::theme::init`]), Civet's overrides of it
+/// ([`apply_overrides`]), then Civet's palette. Call after
+/// `gpui_component::init`.
 pub fn init(cx: &mut App) {
     kit::theme::init(cx);
+    gpui_component::Theme::update(cx, apply_overrides);
     cx.set_global(Palette::dark());
+}
+
+/// Where gpui-component's defaults differ from the TS's shadcn components:
+///
+/// - `variant="destructive"` buttons (button.tsx) are solid
+///   `bg-destructive` with white text, `bg-destructive/90` on hover.
+///   gpui-component's `danger()` falls back to a 20 % tint with red text.
+/// - Focused inputs and textareas show a 1 px `border-ring` (#599de7).
+///   gpui-component adds a second, translucent ring outside the border;
+///   with `focus_ring` off it keeps only the ring-coloured border.
+pub fn apply_overrides(theme: &mut gpui_component::Theme) {
+    let destructive = kit::theme::Palette::dark().destructive;
+    let c = &mut theme.colors;
+    c.button_danger = destructive;
+    c.button_danger_foreground = gpui::white();
+    c.button_danger_hover = destructive.opacity(0.9);
+    c.button_danger_active = destructive.opacity(0.9);
+    theme.focus_ring = false;
 }
 
 #[cfg(test)]
@@ -161,5 +181,23 @@ mod tests {
         assert_eq!(p.term.indexed(231), gpui::rgb(0xffffff));
         assert_eq!(p.term.indexed(232), gpui::rgb(0x080808));
         assert_eq!(p.term.indexed(255), gpui::rgb(0xeeeeee));
+    }
+
+    #[gpui::test]
+    fn danger_buttons_are_solid_and_focus_shows_only_the_border(cx: &mut gpui::TestAppContext) {
+        use gpui_component::ActiveTheme as _;
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            init(cx);
+            let t = cx.theme();
+            // button.tsx `destructive`: bg-destructive, text-white.
+            assert_eq!(t.button_danger, hex(0xf07178));
+            assert_eq!(t.tokens.button_danger.color, hex(0xf07178));
+            assert_eq!(t.button_danger_foreground, gpui::white());
+            assert!((t.tokens.button_danger_hover.color.a - 0.9).abs() < 0.001);
+            // input.tsx: focus-visible:border-ring, no outer ring.
+            assert!(!t.focus_ring);
+            assert_eq!(t.ring, hex(0x599de7));
+        });
     }
 }
