@@ -793,6 +793,38 @@ fn the_workspace_shows_a_diff_tab_and_drops_it_after(cx: &mut TestAppContext) {
     assert!(fake.count("diff h /w a.rs") >= 1);
 }
 
+#[gpui::test]
+fn a_diff_tab_loads_without_a_frame(cx: &mut TestAppContext) {
+    // A hidden window draws no frame: the store observer mounts the view,
+    // so it loads before anything is drawn.
+    let (state, _models, fake, st) = world(cx);
+    st.borrow_mut().unstaged = vec![modified("a.rs")];
+    fake.on_diff(move |p, _| ok(diff_info(&p, 1)));
+    let (ws, vcx) = cx.add_window_view(crate::views::workspace::WorkspaceView::new);
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.open_diff_tab(
+                "h",
+                "/w",
+                "a.rs",
+                DiffTarget {
+                    side: DiffSide::Unstaged,
+                    old_path: None,
+                },
+                true,
+                cx,
+            )
+        })
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let t = ws.read(cx).diff_tab().expect("a diff tab").read(cx);
+        assert_eq!(t.path(), "a.rs");
+    });
+    assert!(fake.count("diff h /w a.rs") >= 1);
+}
+
 // ── Update from main ────────────────────────────────────────────────────
 
 #[gpui::test]

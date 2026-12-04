@@ -195,7 +195,7 @@ impl ConnectScreen {
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(8.))
                 .text_size(kit::theme::text::XS)
                 .text_color(p.quiet)
                 .child(Spinner::new().xsmall().color(p.quiet))
@@ -209,7 +209,7 @@ impl ConnectScreen {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(4.))
                     .child(
                         div()
                             .text_size(kit::theme::text::LG)
@@ -237,7 +237,7 @@ impl ConnectScreen {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap(px(12.))
                     .child(
                         div()
                             .flex()
@@ -278,7 +278,7 @@ impl ConnectScreen {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(
                         ts_button(Button::new("connect-ssh"), true)
                             .primary_disabled(busy || empty, cx)

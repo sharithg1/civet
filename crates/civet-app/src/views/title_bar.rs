@@ -232,7 +232,7 @@ impl TitleBar {
                 .gap(px(6.))
                 .h(px(28.))
                 .pl(px(10.))
-                .pr_1()
+                .pr(px(4.))
                 .rounded(kit::theme::radius::MD)
                 .text_size(kit::theme::text::BASE)
                 .when(is_active, |d| d.bg(p.card).text_color(p.body))
@@ -358,7 +358,7 @@ impl TitleBar {
             .child(
                 div()
                     .id("title-tabs")
-                    .ml_2()
+                    .ml(px(8.))
                     .min_w_0()
                     .flex()
                     .items_center()
@@ -502,14 +502,19 @@ impl Render for TitleBar {
             .h(px(40.))
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(4.))
             .bg(p.background)
-            .pr_2()
+            .pr(px(8.))
             .pl(if sidebar_open { px(12.) } else { inset });
         self.drag
             .apply(row)
             .when(!sidebar_open, |d| {
-                d.child(div().mr_1().flex_none().child(sidebar_toggle(false, cx)))
+                d.child(
+                    div()
+                        .mr(px(4.))
+                        .flex_none()
+                        .child(sidebar_toggle(false, cx)),
+                )
             })
             .children(
                 active

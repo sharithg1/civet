@@ -18,6 +18,7 @@
 //!   (the Edit menu) — ⇧⌘V in the pane works on its own;
 //! - `cx.subscribe(&pane, …)` for [`TerminalEvent`].
 
+use crate::views::chrome::status_dot;
 use crate::views::chrome::{TipSide, TooltipExt as _};
 use civet_client::hosts::HostFile;
 use civet_proto::{AgentStatus, PaneId, PaneInfo, TermSize};
@@ -28,7 +29,7 @@ use gpui::{
     relative,
 };
 use gpui_component::menu::PopupMenu;
-use kit::chrome::{DotKind, IconName, icon, menu_row, status_dot};
+use kit::chrome::{DotKind, IconName, icon, menu_row};
 
 use super::element::Padding;
 use super::events::{OpenFileIn, TerminalEvent, Toast, pane_error_title};
