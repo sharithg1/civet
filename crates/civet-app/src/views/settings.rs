@@ -693,9 +693,12 @@ impl SettingsView {
         &self,
         page: SettingsPage,
         searching: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = cx.palette().clone();
+        // `focus-within:border-border-strong`.
+        let search_focused = self.search.focus_handle(cx).contains_focused(window, cx);
         let nav_item =
             |id: &'static str, icon_name: IconName, label: &'static str, current: bool| {
                 let (hover, body) = (p.hover, p.body);
@@ -776,7 +779,11 @@ impl SettingsView {
                             .px(px(8.))
                             .rounded(radius::MD)
                             .border_1()
-                            .border_color(p.border)
+                            .border_color(if search_focused {
+                                p.border_strong
+                            } else {
+                                p.border
+                            })
                             .bg(p.field)
                             .child(icon(IconName::Search, 16., p.faint))
                             .child(
@@ -1347,7 +1354,7 @@ impl Focusable for SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
         let page = Self::page(cx);
         let searching = !self.query(cx).is_empty();
@@ -1379,7 +1386,7 @@ impl Render for SettingsView {
             .flex()
             .bg(p.background)
             .text_color(p.body)
-            .child(self.render_nav(page, searching, cx))
+            .child(self.render_nav(page, searching, window, cx))
             .child(
                 div()
                     .flex()

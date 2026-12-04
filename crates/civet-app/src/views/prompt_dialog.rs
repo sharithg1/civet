@@ -488,11 +488,15 @@ impl PromptDialogView {
             .border_1()
             .border_color(p.border)
             .bg(p.field)
-            .px(px(10.))
+            .px(px(6.))
             .py(px(8.))
-            .text_size(text::SM)
-            .line_height(px(19.5))
-            .child(Textarea::new(&f.text).appearance(false))
+            .child(
+                Textarea::new(&f.text)
+                    .appearance(false)
+                    .xsmall()
+                    .text_size(text::SM)
+                    .line_height(px(19.5)),
+            )
             .into_any_element()
     }
 
@@ -710,7 +714,7 @@ impl PromptDialogView {
                     })
                     .into_any_element(),
                 vec![
-                    Button::new("prompt-cancel")
+                    md(Button::new("prompt-cancel"))
                         .outline()
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
@@ -758,7 +762,7 @@ impl PromptDialogView {
             self.prompt_text(&p),
             self.when_picker(&EDIT_WHEN, cx),
             self.footer(
-                Button::new("prompt-cancel-queued")
+                md(Button::new("prompt-cancel-queued"))
                     .outline()
                     .label("Cancel prompt")
                     .text_color(p.status_err_text)
@@ -767,7 +771,7 @@ impl PromptDialogView {
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_prompt(cx)))
                     .into_any_element(),
                 vec![
-                    Button::new("prompt-close")
+                    md(Button::new("prompt-close"))
                         .outline()
                         .label("Close")
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
@@ -796,7 +800,7 @@ impl PromptDialogView {
             .child(left)
             .children(buttons)
             .child(
-                Button::new("prompt-submit")
+                md(Button::new("prompt-submit"))
                     .primary()
                     .label(label)
                     .loading(busy)
@@ -805,6 +809,15 @@ impl PromptDialogView {
             )
             .into_any_element()
     }
+}
+
+/// `Button size="md"`, the v3 dialog button: 30px tall, px-3.5,
+/// 12.5px text, 5px radius.
+fn md(b: Button) -> Button {
+    b.h(px(30.))
+        .px(px(14.))
+        .text_size(text::SM)
+        .rounded(radius::SM)
 }
 
 impl Focusable for PromptDialogView {

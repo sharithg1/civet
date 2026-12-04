@@ -8,9 +8,9 @@
 use civet_proto::WorktreeTemplateInfo;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, Subscription, Task, Window, div, px};
-use gpui_component::Disableable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::{Disableable as _, Sizable as _};
 
 use crate::app_state::AppState;
 use crate::models::templates::{Draft, EMPTY_TEMPLATE, Templates, draft_of, template_of};
@@ -222,18 +222,41 @@ impl WorktreeTemplateEditor {
             .into_any_element()
     }
 
-    /// `FIELD`: border-border, transparent, px-2, mono, text-xs.
-    fn boxed(el: impl IntoElement, sans: bool, p: &Palette) -> AnyElement {
+    /// `FIELD`: border-border, transparent, px-2, mono, text-xs; an `h-7`
+    /// input (the xsmall frame is 16.25px tall).
+    fn boxed(el: impl IntoElement, p: &Palette) -> AnyElement {
         div()
             .rounded(radius::MD)
             .border_1()
             .border_color(p.border)
             .px(px(8.))
-            .py(px(6.))
+            .py(px(5.))
             .text_size(text::XS)
             .line_height(text::XS_LINE)
-            .when(!sans, |d| d.font_family(MONO_FONT))
+            .font_family(MONO_FONT)
             .child(el)
+            .into_any_element()
+    }
+
+    /// A `FIELD` textarea, `py-1.5`: the xsmall editor pads 4px across and
+    /// none down, so the frame adds the rest. Lines are 20px like the
+    /// webview's. The prompt's `font-sans` loses to `FIELD`'s `font-mono`
+    /// in `cn`, so every field is mono.
+    fn area(state: &Entity<TextareaState>, p: &Palette) -> AnyElement {
+        div()
+            .rounded(radius::MD)
+            .border_1()
+            .border_color(p.border)
+            .px(px(4.))
+            .py(px(6.))
+            .font_family(MONO_FONT)
+            .child(
+                Textarea::new(state)
+                    .appearance(false)
+                    .xsmall()
+                    .text_size(text::XS)
+                    .line_height(px(20.)),
+            )
             .into_any_element()
     }
 }
@@ -329,7 +352,7 @@ impl Render for WorktreeTemplateEditor {
                     "Runs in a Setup tab (sh -e, or its #! line). {}",
                     from_file(file.setup.is_some())
                 ),
-                Self::boxed(Textarea::new(&self.setup).appearance(false), false, &p),
+                Self::area(&self.setup, &p),
                 &p,
             ))
             .child(Self::field(
@@ -338,7 +361,7 @@ impl Render for WorktreeTemplateEditor {
                     "One path per line; * and ? match within a name; existing files are kept. {}",
                     from_file(file.copy.is_some())
                 ),
-                Self::boxed(Textarea::new(&self.copy).appearance(false), false, &p),
+                Self::area(&self.copy, &p),
                 &p,
             ))
             .child(Self::field(
@@ -350,10 +373,11 @@ impl Render for WorktreeTemplateEditor {
                 Self::boxed(
                     Input::new(&self.agent)
                         .appearance(false)
+                        .xsmall()
+                        .text_size(text::XS)
                         .h(px(16.))
                         .px_0()
                         .py_0(),
-                    false,
                     &p,
                 ),
                 &p,
@@ -364,7 +388,7 @@ impl Render for WorktreeTemplateEditor {
                     "Prefills the first task; put before a handoff's brief. {}",
                     from_file(file.prompt.is_some())
                 ),
-                Self::boxed(Textarea::new(&self.prompt).appearance(false), true, &p),
+                Self::area(&self.prompt, &p),
                 &p,
             ))
             .child(

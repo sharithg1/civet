@@ -173,7 +173,9 @@ impl StatusBar {
         Some(
             Popover::new("host-popover")
                 .anchor(Anchor::BottomLeft)
+                // `w-[280px] px-3.5 py-3` live on the body; the panel adds no padding.
                 .w(px(280.))
+                .p_0()
                 .trigger(trigger)
                 .content(move |_, _, cx| host_popover_content(&id, cx.entity(), cx))
                 .into_any_element(),
@@ -271,6 +273,9 @@ fn host_popover_content(host_id: &str, popover: Entity<PopoverState>, cx: &App) 
         .flex()
         .flex_col()
         .gap_2()
+        .w(px(280.))
+        // The bar is `whitespace-nowrap`; the popover renders inside it.
+        .whitespace_normal()
         .px(px(14.))
         .py(px(12.))
         .text_size(kit::theme::text::XS)
