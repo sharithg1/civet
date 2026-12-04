@@ -303,6 +303,10 @@ impl GithubDark {
                 _ => {}
             }
         }
+        if matches!(lang, "shellscript" | "fish" | "make") && name.starts_with("function") {
+            // Shiki scopes a command name `entity.name.command`.
+            return Some(Self::color(entity()));
+        }
         let js = matches!(lang, "javascript" | "jsx" | "typescript" | "tsx");
         Some(match name {
             "comment" => Self::color(comment()),
