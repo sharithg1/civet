@@ -478,6 +478,12 @@ export type HostStateEvent = {
   rttMs: number | null
   message: string | null
   upgrade: DaemonUpgrade | null
+  /**
+   * The daemon instance; null before the first connect. A new value means the
+   * daemon restarted and its panes are gone, even if the host never left
+   * `connected` (a sub-second re-bootstrap shows no other state).
+   */
+  instanceId: string | null
 }
 
 export type BootstrapStep = 'probe' | 'upload' | 'start' | 'resolve' | 'dial' | 'fallback'

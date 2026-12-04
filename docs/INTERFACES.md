@@ -1933,7 +1933,7 @@ visible latency for keystroke echoes).
 
 | Event | Payload |
 |---|---|
-| `civet://host-state` | `{ hostId, state: HostState, transport: "quic" \| "stream" \| null, rttMs: number \| null, message: string \| null, upgrade: DaemonUpgrade \| null }` |
+| `civet://host-state` | `{ hostId, state: HostState, transport: "quic" \| "stream" \| null, rttMs: number \| null, message: string \| null, upgrade: DaemonUpgrade \| null, instanceId: string \| null }`. A new `instanceId` means the daemon restarted and its panes are gone, even when the host never left `"connected"` (a sub-second re-bootstrap); the UI then drops the host's panes and their tab leaves and re-lists |
 | `civet://bootstrap-progress` | `{ hostId, step: "probe" \| "upload" \| "start" \| "resolve" \| "dial" \| "fallback", message: string \| null }` |
 | `civet://daemon-event` | `{ hostId, event: Event }` (proto JSON, e.g. `{ "paneTitle": { "pane": 3, "title": "vim" } }`) |
 | `civet://agent-attention` | `{ hostId, pane, status: "done" \| "needsInput", previous, title, worktree: string \| null, message: string \| null }` |

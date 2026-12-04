@@ -942,6 +942,16 @@ async fn daemon_restart_rebootstraps_with_reconnecting_only_after_1s() {
         !quick.contains(&HostState::Reconnecting),
         "sub-second recovery must be invisible: {quick:?}"
     );
+    // The UI never saw the host leave "connected": the new instance id in
+    // host-state is how it learns the old panes are gone.
+    let new_instance = rig.mgr.list_hosts()[0].instance_id.clone();
+    assert!(new_instance.is_some());
+    eventually("new instance in host-state", || {
+        rig.ui.states.lock().unwrap()[before..]
+            .iter()
+            .any(|e| e.state == HostState::Connected && e.instance_id == new_instance)
+    })
+    .await;
     // The old daemon's panes are gone: the view got a pane-closed record.
     screen
         .until("pane closed", |s| {

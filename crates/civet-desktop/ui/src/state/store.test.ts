@@ -121,7 +121,8 @@ describe('store', () => {
         transport: 'quic',
         rttMs: 40,
         message: null,
-        upgrade
+        upgrade,
+        instanceId: null
       })
     }
     const h = useStore.getState().hosts['dev-arm']!
@@ -143,6 +144,42 @@ describe('store', () => {
     await vi.waitFor(() => expect(useStore.getState().hosts['dev-arm']!.upgrade).toBeNull())
   })
 
+  it('a daemon that restarted unseen drops its panes, so new panes with old ids get tabs', async () => {
+    const listPanes = vi.fn(async () => [] as PaneInfo[])
+    useStore.setState({ backend: fakeBackend({ listPanes }) })
+    const connected = (instanceId: string) =>
+      store.onHostState({
+        hostId: 'rh',
+        state: 'connected',
+        transport: 'quic',
+        rttMs: 5,
+        message: null,
+        upgrade: null,
+        instanceId
+      })
+    const tabsOf = (wt: string) => useStore.getState().workspaces[store.wsKey('rh', wt)]?.tabs ?? []
+    connected('1')
+    store.onDaemonEvent('rh', { paneCreated: pane(2, { worktree: '/a' }) })
+    store.openPaneInTab('rh', '/a', 2)
+    store.openFileTab('rh', '/a', 'README.md')
+    // Same instance (an RTT update): nothing is dropped or re-listed.
+    connected('1')
+    expect(useStore.getState().panes.rh![2]).toBeDefined()
+    expect(tabsOf('/a')).toHaveLength(2)
+    expect(listPanes).not.toHaveBeenCalled()
+
+    // Restarted and re-bootstrapped within a second: still "connected", new instance.
+    connected('2')
+    expect(useStore.getState().panes.rh).toEqual({})
+    expect(tabsOf('/a').map((x) => ('kind' in x ? x.kind : 'pane'))).toEqual(['file'])
+    await vi.waitFor(() => expect(listPanes).toHaveBeenCalledWith('rh'))
+
+    // The new daemon numbers panes from 1 again: pane 2 gets a tab of its own.
+    store.addPaneSnapshot('rh', pane(2, { worktree: '/b' }))
+    store.openPaneInTab('rh', '/b', 2)
+    expect(tabsOf('/b')).toHaveLength(1)
+  })
+
   it('reconnect goes through reconnect_host (Rust keeps the ssh options)', async () => {
     const reconnectHost = vi.fn(async (hostId: string) => summary(hostId))
     const connectHost = vi.fn()
@@ -153,7 +190,8 @@ describe('store', () => {
       transport: null,
       rttMs: null,
       message: 'x',
-      upgrade: null
+      upgrade: null,
+      instanceId: null
     })
     await store.reconnectHost('box')
     expect(reconnectHost).toHaveBeenCalledWith('box')
@@ -172,7 +210,8 @@ describe('store', () => {
       transport: null,
       rttMs: null,
       message: null,
-      upgrade: null
+      upgrade: null,
+      instanceId: null
     })
     await store.reconnectHost('box')
     const h = useStore.getState().hosts.box!
