@@ -1567,10 +1567,14 @@ impl FilesTab {
             }))
             .child(icon(IconName::Search, 12., p.dim))
             .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(Input::new(&self.query).appearance(false)),
+                div().min_w_0().flex_1().child(
+                    Input::new(&self.query)
+                        .appearance(false)
+                        .px_0()
+                        .py_0()
+                        .h(px(16.))
+                        .text_size(text::XS),
+                ),
             )
             .when(!self.query_text.is_empty(), |d| {
                 d.child(
@@ -1904,10 +1908,12 @@ impl Render for FilesTab {
                     div()
                         .rounded(px(5.))
                         .border_1()
+                        .border_dashed()
                         .border_color(p.border)
                         .px(px(8.))
                         .py(px(6.))
                         .text_size(text::XS)
+                        .line_height(text::XS_LINE)
                         .text_color(p.faint)
                         .child(message.clone()),
                 )

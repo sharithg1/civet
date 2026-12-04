@@ -644,14 +644,15 @@ pub(crate) fn xs_button(
         })
 }
 
-/// `Note`: a bordered hint (dashed in the TS; GPUI has no dashed borders).
+/// `Note`: a dashed box of faint text.
 pub(crate) fn note(textual: impl Into<SharedString>, cx: &App) -> Div {
     let p = cx.palette();
     div()
         .rounded(px(5.))
         .border_1()
+        .border_dashed()
         .border_color(p.border)
-        .px_2()
+        .px(px(8.))
         .py(px(6.))
         .text_size(text::XS)
         .line_height(px(18.))
@@ -999,8 +1000,8 @@ impl ChangesTab {
             .gap(px(6.))
             .border_b_1()
             .border_color(p.border)
-            .px_3()
-            .pt_2()
+            .px(px(12.))
+            .pt(px(8.))
             .pb(px(10.))
             .child(
                 Textarea::new(&self.message)
@@ -1008,6 +1009,10 @@ impl ChangesTab {
                     .bg(gpui::transparent_black())
                     .border_color(p.border)
                     .rounded(px(5.))
+                    // `px-2 py-1.5 min-h-[52px]`.
+                    .px(px(8.))
+                    .py(px(6.))
+                    .min_h(px(52.))
                     .text_size(text::SM)
                     .text_color(p.soft),
             )
@@ -1015,7 +1020,7 @@ impl ChangesTab {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex()
@@ -1050,11 +1055,11 @@ impl ChangesTab {
             .h(px(36.))
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(4.))
             .border_b_1()
             .border_color(p.border)
             .pr(px(6.))
-            .pl_3()
+            .pl(px(12.))
             .text_size(text::SM)
             .child(icon(IconName::GitBranch, 14., p.faint))
             .child(
@@ -1111,7 +1116,7 @@ impl ChangesTab {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .px_1()
+                        .px(px(4.))
                         .text_size(text::XS)
                         .text_color(p.quiet)
                         .child(Spinner::new().with_size(px(12.)).color(p.quiet))
@@ -1218,8 +1223,8 @@ impl ChangesTab {
                     .h(px(36.))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_3()
+                    .gap(px(8.))
+                    .px(px(12.))
                     .text_size(text::SM)
                     .child(div().text_color(p.soft).child(label))
                     .when(count > 0, |d| d.child(counts(Some(adds), Some(dels), cx)))
@@ -1261,7 +1266,7 @@ impl ChangesTab {
             .items_center()
             .gap(px(6.))
             .pr(px(10.))
-            .pl_3()
+            .pl(px(12.))
             .text_size(text::XS)
             .text_color(p.faint)
             .child(title.to_owned())
@@ -1403,7 +1408,7 @@ impl ChangesTab {
                     .flex_1()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .pl(px(6.))
                     .cursor_pointer()
                     .text_size(text::SM)
@@ -1458,7 +1463,7 @@ impl ChangesTab {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .pr_1()
+                        .pr(px(4.))
                         .children(buttons)
                         .children(more),
                 )
@@ -1489,8 +1494,8 @@ impl Render for ChangesTab {
         {
             return div()
                 .flex_1()
-                .px_3()
-                .py_2()
+                .px(px(12.))
+                .py(px(8.))
                 .child(note(
                     "The civetd on this host is too old to report git changes. Restart its \
                      daemon to upgrade.",
@@ -1520,12 +1525,12 @@ impl Render for ChangesTab {
             .track_scroll(&self.scroll)
             .flex()
             .flex_col()
-            .pb_3();
+            .pb(px(12.));
         if let Some(e) = entry.as_ref().and_then(|e| e.error.as_ref()) {
             body = body.child(
                 div()
-                    .px_3()
-                    .pb_2()
+                    .px(px(12.))
+                    .pb(px(8.))
                     .text_size(text::XS)
                     .text_color(p.status_err_text)
                     .child(e.message.clone()),
@@ -1534,19 +1539,23 @@ impl Render for ChangesTab {
         match &status {
             None => {
                 if entry.as_ref().is_none_or(|e| e.error.is_none()) {
-                    body = body.child(div().px_3().text_size(text::XS).text_color(p.faint).child(
-                        if connected {
-                            "Reading git status…"
-                        } else {
-                            "Not connected."
-                        },
-                    ));
+                    body = body.child(
+                        div()
+                            .px(px(12.))
+                            .text_size(text::XS)
+                            .text_color(p.faint)
+                            .child(if connected {
+                                "Reading git status…"
+                            } else {
+                                "Not connected."
+                            }),
+                    );
                 }
             }
             Some(s) if changed_file_count(Some(s)) == 0 => {
                 body = body.child(
                     div()
-                        .px_3()
+                        .px(px(12.))
                         .text_size(text::SM)
                         .text_color(p.quiet)
                         .child("No uncommitted changes."),
@@ -1563,7 +1572,7 @@ impl Render for ChangesTab {
                     let mut group = div()
                         .flex()
                         .flex_col()
-                        .pb_1()
+                        .pb(px(4.))
                         .child(self.group_header(side, title, list, !can_act, cx));
                     for (ix, c) in list.iter().enumerate() {
                         let active = open
@@ -1576,7 +1585,7 @@ impl Render for ChangesTab {
                     body = body.child(group);
                 }
                 if s.truncated {
-                    body = body.child(div().px_3().py_2().child(note(
+                    body = body.child(div().px(px(12.)).py(px(8.)).child(note(
                         "Too many changed files; only the first ones are listed.",
                         cx,
                     )));
@@ -1596,7 +1605,7 @@ impl Render for ChangesTab {
                 |d, s| d.child(self.commit_box(s, branch.as_ref(), !can_act, cx)),
             )
             .when(actions == GitActionSupport::Unsupported, |d| {
-                d.child(div().px_3().pt_2().child(note(
+                d.child(div().px(px(12.)).pt(px(8.)).child(note(
                     "This host's civetd is too old for git actions (stage, commit, push…). \
                      Restart its daemon to upgrade.",
                     cx,

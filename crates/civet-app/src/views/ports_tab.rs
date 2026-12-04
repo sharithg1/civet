@@ -57,12 +57,12 @@ impl std::fmt::Debug for PortsTab {
     }
 }
 
-/// `Note`: a dashed (solid here: GPUI has no dashed borders) box of faint
-/// text.
+/// `Note`: a dashed box of faint text.
 fn note(text_: impl Into<SharedString>, p: &Palette) -> AnyElement {
     div()
         .rounded(px(5.))
         .border_1()
+        .border_dashed()
         .border_color(p.border)
         .px(px(8.))
         .py(px(6.))
@@ -304,7 +304,9 @@ impl PortsTab {
             .size(px(7.))
             .rounded_full()
             .when(r.live, |d| d.bg(p.status_ok))
-            .when(!r.live, |d| d.border(px(1.5)).border_color(p.dim));
+            .when(!r.live, |d| {
+                d.border(px(1.5)).border_dashed().border_color(p.dim)
+            });
         let command = r.info.as_ref().and_then(|i| i.command.clone());
         let process = r
             .info

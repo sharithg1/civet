@@ -225,7 +225,7 @@ impl CleanupWorktreesDialog {
             div()
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap(px(4.))
                 .rounded(px(4.))
                 .bg(p.hover_strong)
                 .px(px(6.))
@@ -244,7 +244,7 @@ impl CleanupWorktreesDialog {
             .flex()
             .gap(px(10.))
             .rounded(radius::MD)
-            .px_2()
+            .px(px(8.))
             .py(px(6.))
             .when(blocked, |d| d.opacity(0.7))
             .when(!blocked, |d| d.hover(move |s| s.bg(hover)))
@@ -256,13 +256,13 @@ impl CleanupWorktreesDialog {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(4.))
                     .child(
                         div()
                             .flex()
                             .min_w_0()
                             .items_center()
-                            .gap_2()
+                            .gap(px(8.))
                             .child(
                                 div()
                                     .min_w_0()
@@ -283,7 +283,7 @@ impl CleanupWorktreesDialog {
                                 )
                             }),
                     )
-                    .child(div().flex().flex_wrap().gap_1().children(chips))
+                    .child(div().flex().flex_wrap().gap(px(4.)).children(chips))
                     .when(blocked || !c.warnings.is_empty(), |d| {
                         d.child(
                             div()
@@ -296,7 +296,7 @@ impl CleanupWorktreesDialog {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_1()
+                                            .gap(px(4.))
                                             .text_color(p.status_err_text)
                                             .child(icon(
                                                 IconName::TriangleAlert,
@@ -336,7 +336,7 @@ impl CleanupWorktreesDialog {
             Review::Loading => div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(8.))
                 .py(px(24.))
                 .text_size(text::SM)
                 .text_color(p.quiet)
@@ -414,7 +414,7 @@ impl CleanupWorktreesDialog {
             .max_w_full()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(12.))
             .rounded(radius::XL)
             .border_1()
             .border_color(p.border)
@@ -427,7 +427,7 @@ impl CleanupWorktreesDialog {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .text_size(text::BASE)
                     .line_height(text::BASE_LINE)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -453,10 +453,10 @@ impl CleanupWorktreesDialog {
             )
             .child(
                 div()
-                    .mt_1()
+                    .mt(px(4.))
                     .flex()
                     .justify_end()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(cancel)
                     .children(remove),
             )
