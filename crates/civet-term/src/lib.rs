@@ -22,7 +22,7 @@ pub use encode::{
     EncodedUpdate, MAX_REPLAY_BYTES, MAX_UPDATE_BYTES, encode_cells, encode_diff, encode_full,
 };
 pub use scrollback::ScrollbackStore;
-pub use snapshot::Snapshot;
+pub use snapshot::{Row, Snapshot};
 pub use terminal::{DEFAULT_SNAPSHOT_RING, PaneTerminal};
 pub use types::{
     Cell, CellFlags, Color, CursorShape, CursorState, FeedOutcome, MouseMode, OscNotification,

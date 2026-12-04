@@ -11,9 +11,12 @@ use civet_proto::TermSize;
 
 use crate::types::{Cell, CellFlags, Color, CursorState, TermModes};
 
-/// One visible row.
+/// One row of cells: a visible row of a [`Snapshot`] (one cell per column),
+/// or a history row kept by [`crate::PaneTerminal::keep_history_rows`]
+/// (trailing blanks trimmed). Every `WIDE` cell is followed by its
+/// `WIDE_SPACER`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Row {
+pub struct Row {
     pub(crate) cells: Box<[Cell]>,
     /// The row soft-wraps into the next one.
     pub(crate) wrapped: bool,
@@ -25,6 +28,16 @@ impl Row {
             cells: vec![Cell::BLANK; cols].into_boxed_slice(),
             wrapped: false,
         }
+    }
+
+    /// The row's cells.
+    pub fn cells(&self) -> &[Cell] {
+        &self.cells
+    }
+
+    /// True if the row soft-wraps into the next one.
+    pub fn wrapped(&self) -> bool {
+        self.wrapped
     }
 }
 
@@ -93,6 +106,12 @@ impl Snapshot {
     /// 0-based visible row/col; None if out of range.
     pub fn cell(&self, row: u16, col: u16) -> Option<&Cell> {
         self.rows.get(usize::from(row))?.cells.get(usize::from(col))
+    }
+
+    /// The visible rows, top to bottom. Unchanged rows are the same `Arc`
+    /// from one snapshot to the next (a renderer can cache by pointer).
+    pub fn rows(&self) -> &[Arc<Row>] {
+        &self.rows
     }
 
     /// True if visible `row` soft-wraps into the next row.
