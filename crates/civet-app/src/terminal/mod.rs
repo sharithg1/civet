@@ -10,10 +10,15 @@
 //! - [`search`]: find in screen + local scrollback (the search addon).
 //! - [`scrollback`]: paging older history from the daemon.
 //! - [`view`]: `TerminalView`, one attached pane (pane-controller.ts).
+//! - [`find_bar`]: the ⌘F bar (TerminalFindBar.tsx).
+//! - [`history`]: older scrollback above the live terminal (HistoryView.tsx).
 //! - [`pane`]: `TerminalPane`, the view the workspace places (TerminalPane.tsx).
 
 pub mod element;
+pub mod events;
+pub mod find_bar;
 pub mod glyphs;
+pub mod history;
 pub mod io;
 pub mod keys;
 pub mod links;
@@ -24,5 +29,6 @@ pub mod scrollback;
 pub mod search;
 pub mod view;
 
+pub use events::{OpenFileIn, TerminalEvent, Toast, ToastKind};
 pub use pane::TerminalPane;
 pub use view::TerminalView;

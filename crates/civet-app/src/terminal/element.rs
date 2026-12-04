@@ -1,13 +1,17 @@
 //! The terminal's GPUI element: paints a [`Screen`]'s viewport as a cell
 //! grid (xterm.js's renderer, with terminal-options.ts's look: Geist Mono
-//! 13 px, the Ghostty palette, block cursor, outline when unfocused).
+//! 13 px, the Ghostty palette, a blinking block cursor, an outline when
+//! unfocused), with what xterm draws over it: find highlights, the hovered
+//! link's underline, the IME composition at the cursor, and the 7 px
+//! scrollbar with its overview ruler.
 //!
 //! Per row: one background rect per run of equal colours, then the text in
 //! runs of equal style shaped with a forced advance of one cell, so every
 //! glyph (fallback fonts included) lands on its column. A wide character,
-//! or one with combining marks, is shaped on its own at its column. The
-//! cell size comes from the font: the advance of `m`, and ascent + descent
-//! rounded up (xterm's `lineHeight: 1`).
+//! or one with combining marks, is shaped on its own at its column. Box
+//! drawing, blocks and Powerline separators are drawn as shapes (`glyphs`).
+//! The cell size comes from the font: the advance of `m`, and ascent +
+//! descent rounded up (xterm's `lineHeight: 1`).
 
 use std::cell::Cell as StdCell;
 use std::rc::Rc;
@@ -15,21 +19,25 @@ use std::rc::Rc;
 use civet_term::{Cell, CellFlags, Color, CursorShape};
 use gpui::{
     App, Bounds, ElementId, ElementInputHandler, Entity, FocusHandle, Font, FontStyle, FontWeight,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, Pixels, Point,
-    ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle,
-    Window, fill, outline, point, px, relative, size,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, PathBuilder,
+    Pixels, Point, ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextAlign, TextRun,
+    UnderlineStyle, Window, fill, outline, point, px, relative, size,
 };
 
+use super::glyphs::{self, Prim};
+use super::options::{ExtraColors, SCROLLBAR_WIDTH, SLIDER_RADIUS};
 use super::screen::{Point as CellPoint, Screen};
+use super::search::Match;
 use super::view::TerminalView;
 use crate::theme::{ActivePalette as _, MONO_FONT, TerminalColors};
 
-/// terminal-options.ts `fontSize`.
-pub const FONT_SIZE: Pixels = px(13.);
+pub use super::options::FONT_SIZE;
 /// xterm's `fontWeight: 350` / `fontWeightBold: '500'`, as the nearest
 /// bundled Geist Mono faces (Regular / Medium; kit ships static TTFs).
 pub const WEIGHT: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_BOLD: FontWeight = FontWeight::MEDIUM;
+/// VS Code's scrollable element: the slider is never shorter than this.
+const MIN_SLIDER: Pixels = px(20.);
 
 /// Inset of the grid in the pane (main.css `--term-pad`: top right bottom
 /// left).
@@ -42,20 +50,22 @@ pub struct Padding {
 }
 
 impl Padding {
+    const fn new(top: f32, bottom: f32, left: f32) -> Self {
+        Padding {
+            top: px(top),
+            right: px(0.),
+            bottom: px(bottom),
+            left: px(left),
+        }
+    }
     /// A pane alone in its tab: `10px 0 8px 14px`.
-    pub const SINGLE: Padding = Padding {
-        top: px(10.),
-        right: px(0.),
-        bottom: px(8.),
-        left: px(14.),
-    };
+    pub const SINGLE: Padding = Padding::new(10., 8., 14.);
     /// One of several panes (`.pane-multi`): `6px 0 4px 6px`.
-    pub const MULTI: Padding = Padding {
-        top: px(6.),
-        right: px(0.),
-        bottom: px(4.),
-        left: px(6.),
-    };
+    pub const MULTI: Padding = Padding::new(6., 4., 6.);
+    /// The history view of a lone pane (`.history-host`): `6px 0 4px 6px`.
+    pub const HISTORY: Padding = Padding::new(6., 4., 6.);
+    /// The history view in a split (`.pane-multi .history-host`).
+    pub const MULTI_HISTORY: Padding = Padding::new(4., 4., 6.);
 }
 
 /// Where the grid was last painted, for mouse hit testing (shared with the
@@ -68,6 +78,10 @@ pub struct Geometry {
     /// Columns × rows that fit (what the pane asks the daemon for).
     pub fit_cols: u16,
     pub fit_rows: u16,
+    /// The scrollbar's gutter (right edge, the grid's height).
+    pub track: Bounds<Pixels>,
+    /// The slider in it, when there is anything to scroll.
+    pub slider: Option<Bounds<Pixels>>,
 }
 
 impl Geometry {
@@ -81,10 +95,44 @@ impl Geometry {
         let clamp = |v: f32, n: u16| v.max(0.).min(f32::from(n.saturating_sub(1))) as u16;
         (clamp(y, rows), clamp(x, cols))
     }
+
+    /// Whether `pos` is over the scrollbar's gutter.
+    pub fn in_scrollbar(&self, pos: Point<Pixels>) -> bool {
+        self.slider.is_some() && self.track.contains(&pos)
+    }
 }
 
 /// Shared handle the view reads its geometry through.
 pub type GeometryCell = Rc<StdCell<Geometry>>;
+
+/// The slider's state (xterm's `.xterm-slider` hover / active colours).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SliderLook {
+    /// Faded out: the pointer is elsewhere and nothing scrolled lately.
+    #[default]
+    Hidden,
+    Visible,
+    Hover,
+    Dragging,
+}
+
+/// Slider position and size in a track of `track_h` for a viewport of
+/// `rows` rows over `total` lines, scrolled `from_top` rows below the
+/// oldest line: (top offset, height). None when nothing scrolls.
+pub fn slider_metrics(
+    track_h: Pixels,
+    rows: usize,
+    total: usize,
+    from_top: usize,
+) -> Option<(Pixels, Pixels)> {
+    if total <= rows || rows == 0 || track_h <= px(0.) {
+        return None;
+    }
+    let h = (track_h * (rows as f32 / total as f32)).max(MIN_SLIDER.min(track_h));
+    let max_from_top = (total - rows) as f32;
+    let top = (track_h - h) * (from_top as f32 / max_from_top).clamp(0., 1.);
+    Some((top, h))
+}
 
 /// The cell metrics of the terminal font.
 pub fn cell_size(window: &Window) -> (Size<Pixels>, Pixels) {
@@ -151,14 +199,45 @@ pub struct TextPaint {
     line: ShapedLine,
 }
 
+/// A procedural glyph: its shapes, at a cell's top-left, in a colour.
+#[derive(Debug)]
+struct GlyphPaint {
+    origin: Point<Pixels>,
+    prims: Vec<Prim>,
+    color: Hsla,
+}
+
+/// How the cursor is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CursorPaint {
+    Fill(Bounds<Pixels>),
+    Outline(Bounds<Pixels>),
+}
+
 /// What prepaint computed for paint.
 #[derive(Debug)]
 pub struct Prepainted {
     hitbox: Hitbox,
     backgrounds: Vec<(Bounds<Pixels>, Hsla)>,
+    /// The active find match's border, per row it spans.
+    outlines: Vec<(Bounds<Pixels>, Hsla)>,
     texts: Vec<TextPaint>,
-    cursor: Option<(Bounds<Pixels>, Hsla, bool)>,
+    glyphs: Vec<GlyphPaint>,
+    cursor: Option<(CursorPaint, Hsla)>,
+    /// The block cursor's own character, repainted over it.
+    cursor_text: Option<TextPaint>,
+    cursor_glyph: Option<GlyphPaint>,
+    /// IME composition: background, text.
+    preedit: Option<(Bounds<Pixels>, TextPaint)>,
+    /// Scrollbar: slider and its colour, ruler marks, the ruler's border.
+    slider: Option<(Bounds<Pixels>, Hsla)>,
+    ruler: Vec<(Bounds<Pixels>, Hsla)>,
+    ruler_border: Option<(Bounds<Pixels>, Hsla)>,
+    /// The scrollbar's gutter while it has a slider (an arrow cursor).
+    track: Option<Hitbox>,
     line_height: Pixels,
+    /// Pointer over a link.
+    pointer: bool,
 }
 
 /// Resolved colours of one cell.
@@ -182,7 +261,16 @@ fn color(c: Color, colors: &TerminalColors, default: Hsla) -> Hsla {
     }
 }
 
-fn style_of(cell: &Cell, selected: bool, colors: &TerminalColors) -> CellStyle {
+/// Highlight of one cell, strongest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    None,
+    Selected,
+    Match,
+    ActiveMatch,
+}
+
+fn style_of(cell: &Cell, mark: Mark, link: bool, colors: &TerminalColors) -> CellStyle {
     let f = cell.flags;
     let mut fg = color(cell.fg, colors, colors.foreground);
     let mut bg = match cell.bg {
@@ -200,16 +288,23 @@ fn style_of(cell: &Cell, selected: bool, colors: &TerminalColors) -> CellStyle {
     if f.contains(CellFlags::HIDDEN) {
         fg = Hsla::transparent_black();
     }
-    if selected {
-        bg = Some(colors.selection_background);
-        fg = colors.selection_foreground;
+    match mark {
+        Mark::None => {}
+        Mark::Selected => {
+            bg = Some(colors.selection_background);
+            fg = colors.selection_foreground;
+        }
+        // Find decorations paint their background over the cell's (the
+        // text keeps its colour).
+        Mark::Match => bg = Some(colors.find_match),
+        Mark::ActiveMatch => bg = Some(colors.find_active),
     }
     CellStyle {
         fg,
         bg,
         bold: f.contains(CellFlags::BOLD),
         italic: f.contains(CellFlags::ITALIC),
-        underline: f.intersects(CellFlags::ALL_UNDERLINES),
+        underline: link || f.intersects(CellFlags::ALL_UNDERLINES),
         strike: f.contains(CellFlags::STRIKETHROUGH),
     }
 }
@@ -232,7 +327,35 @@ fn text_run(len: usize, s: &CellStyle) -> TextRun {
     }
 }
 
-/// Builds one row's backgrounds and text runs.
+/// What a frame highlights.
+struct Marks<'a> {
+    selection: Option<(CellPoint, CellPoint)>,
+    /// Matches on visible lines.
+    matches: &'a [Match],
+    active: Option<Match>,
+    /// Hovered link: line, first and last column.
+    link: Option<(u64, u16, u16)>,
+}
+
+impl Marks<'_> {
+    fn at(&self, p: CellPoint) -> (Mark, bool) {
+        let link = self
+            .link
+            .is_some_and(|(l, a, b)| l == p.line && p.col >= a && p.col <= b);
+        if self.active.is_some_and(|m| m.contains(p)) {
+            return (Mark::ActiveMatch, link);
+        }
+        if self.matches.iter().any(|m| m.contains(p)) {
+            return (Mark::Match, link);
+        }
+        if self.selection.is_some_and(|s| p >= s.0 && p <= s.1) {
+            return (Mark::Selected, link);
+        }
+        (Mark::None, link)
+    }
+}
+
+/// Builds one row's backgrounds, text runs and glyphs.
 #[allow(clippy::too_many_arguments)]
 fn layout_row(
     screen: &Screen,
@@ -240,7 +363,7 @@ fn layout_row(
     y: Pixels,
     origin: Point<Pixels>,
     cell: Size<Pixels>,
-    selection: Option<(CellPoint, CellPoint)>,
+    marks: &Marks<'_>,
     colors: &TerminalColors,
     window: &Window,
     out: &mut Prepainted,
@@ -254,7 +377,7 @@ fn layout_row(
     let mut run: Option<(u16, String, CellStyle)> = None;
     let flush = |run: &mut Option<(u16, String, CellStyle)>, out: &mut Prepainted| {
         if let Some((col, text, style)) = run.take()
-            && !text.trim_end().is_empty()
+            && (!text.trim_end().is_empty() || style.underline || style.strike)
         {
             let runs = [text_run(text.len(), &style)];
             let line = ts.shape_line(text.into(), FONT_SIZE, &runs, Some(cell.width));
@@ -279,11 +402,8 @@ fn layout_row(
     let mut col = 0u16;
     while col < cols {
         let c = cells.get(usize::from(col)).unwrap_or(&Cell::BLANK);
-        let selected = selection.is_some_and(|span| {
-            let p = CellPoint { line, col };
-            p >= span.0 && p <= span.1
-        });
-        let style = style_of(c, selected, colors);
+        let (mark, link) = marks.at(CellPoint { line, col });
+        let style = style_of(c, mark, link, colors);
         let wide = c.flags.contains(CellFlags::WIDE);
         let width = if wide { 2 } else { 1 };
 
@@ -300,6 +420,33 @@ fn layout_row(
             col += 1;
             continue;
         }
+        let x = origin.x + cell.width * f32::from(col);
+        if glyphs::is_custom(c.ch)
+            && c.zerowidth.is_none()
+            && let Some(prims) = glyphs::glyph(
+                c.ch,
+                f32::from(cell.width) * width as f32,
+                f32::from(cell.height),
+            )
+        {
+            flush(&mut run, out);
+            out.glyphs.push(GlyphPaint {
+                origin: point(x, y),
+                prims,
+                color: style.fg,
+            });
+            if style.underline || style.strike {
+                // Keep the decoration: a blank run carrying it.
+                let runs = [text_run(1, &style)];
+                let line = ts.shape_line(" ".into(), FONT_SIZE, &runs, Some(cell.width));
+                out.texts.push(TextPaint {
+                    origin: point(x, y),
+                    line,
+                });
+            }
+            col += width;
+            continue;
+        }
         if wide || c.zerowidth.is_some() {
             // On its own, at its column: its advance may not be one cell.
             flush(&mut run, out);
@@ -311,7 +458,7 @@ fn layout_row(
                 let runs = [text_run(text.len(), &style)];
                 let line = ts.shape_line(text.into(), FONT_SIZE, &runs, None);
                 out.texts.push(TextPaint {
-                    origin: point(origin.x + cell.width * f32::from(col), y),
+                    origin: point(x, y),
                     line,
                 });
             }
@@ -336,6 +483,75 @@ fn layout_row(
     }
     flush(&mut run, out);
     flush_bg(&mut bg_run, out);
+}
+
+/// The active match's border on the visible rows it spans.
+fn active_outline(
+    m: Match,
+    screen: &Screen,
+    origin: Point<Pixels>,
+    cell: Size<Pixels>,
+    color: Hsla,
+    out: &mut Prepainted,
+) {
+    let cols = screen.size().cols;
+    for line in m.start.line..=m.end.line {
+        let Some(vr) = screen.viewport_row(line) else {
+            continue;
+        };
+        let from = if line == m.start.line { m.start.col } else { 0 };
+        let to = if line == m.end.line {
+            m.end.col
+        } else {
+            cols.saturating_sub(1)
+        };
+        let wide_end = screen
+            .cell(CellPoint { line, col: to })
+            .flags
+            .contains(CellFlags::WIDE);
+        let to = to + u16::from(wide_end);
+        let b = Bounds::new(
+            point(
+                origin.x + cell.width * f32::from(from),
+                origin.y + cell.height * f32::from(vr),
+            ),
+            size(cell.width * f32::from(to + 1 - from), cell.height),
+        );
+        out.outlines.push((b, color));
+    }
+}
+
+fn paint_glyph(g: &GlyphPaint, window: &mut Window) {
+    for p in &g.prims {
+        let at = |(x, y): (f32, f32)| point(g.origin.x + px(x), g.origin.y + px(y));
+        match p {
+            Prim::Rect { x, y, w, h, alpha } => {
+                let b = Bounds::new(at((*x, *y)), size(px(*w), px(*h)));
+                window.paint_quad(fill(b, g.color.opacity(*alpha)));
+            }
+            Prim::Fill(points) => {
+                let pts: Vec<_> = points.iter().map(|p| at(*p)).collect();
+                let mut b = PathBuilder::fill();
+                b.add_polygon(&pts, true);
+                if let Ok(path) = b.build() {
+                    window.paint_path(path, g.color);
+                }
+            }
+            Prim::Stroke { points, width } => {
+                let mut b = PathBuilder::stroke(px(*width));
+                let mut it = points.iter();
+                if let Some(first) = it.next() {
+                    b.move_to(at(*first));
+                    for p in it {
+                        b.line_to(at(*p));
+                    }
+                }
+                if let Ok(path) = b.build() {
+                    window.paint_path(path, g.color);
+                }
+            }
+        }
+    }
 }
 
 impl gpui::Element for TerminalElement {
@@ -376,32 +592,59 @@ impl gpui::Element for TerminalElement {
         let (cell, _ascent) = cell_size(window);
         let pad = self.padding;
         let origin = point(bounds.origin.x + pad.left, bounds.origin.y + pad.top);
-        let inner_w = bounds.size.width - pad.left - pad.right - super::view::SCROLLBAR_WIDTH;
+        let inner_w = bounds.size.width - pad.left - pad.right - SCROLLBAR_WIDTH;
         let inner_h = bounds.size.height - pad.top - pad.bottom;
         let fit_cols = ((inner_w / cell.width).floor() as i32).clamp(2, 1000) as u16;
         let fit_rows = ((inner_h / cell.height).floor() as i32).clamp(1, 1000) as u16;
-        self.geometry.set(Geometry {
-            origin,
-            cell,
-            fit_cols,
-            fit_rows,
-        });
+        let track = Bounds::new(
+            point(
+                bounds.origin.x + bounds.size.width - pad.right - SCROLLBAR_WIDTH,
+                bounds.origin.y + pad.top,
+            ),
+            size(SCROLLBAR_WIDTH, inner_h.max(px(0.))),
+        );
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let mut out = Prepainted {
             hitbox,
             backgrounds: Vec::new(),
+            outlines: Vec::new(),
             texts: Vec::new(),
+            glyphs: Vec::new(),
             cursor: None,
+            cursor_text: None,
+            cursor_glyph: None,
+            preedit: None,
+            slider: None,
+            ruler: Vec::new(),
+            ruler_border: None,
+            track: None,
             line_height: cell.height,
+            pointer: false,
         };
 
         let colors = cx.palette().term.clone();
+        let extra = ExtraColors::dark();
         let focused = self.focus.is_focused(window);
         let view = self.view.read(cx);
         let screen = &view.screen;
         let rows = screen.size().rows;
         let top = screen.viewport_top();
-        let selection = screen.selection_span();
+        let bottom = top + u64::from(rows);
+        let visible: Vec<Match> = view
+            .find
+            .matches
+            .iter()
+            .filter(|m| m.end.line >= top && m.start.line < bottom)
+            .copied()
+            .collect();
+        let link = view.hover_link.as_ref().map(|l| (l.line, l.start, l.end));
+        out.pointer = link.is_some();
+        let marks = Marks {
+            selection: screen.selection_span(),
+            matches: &visible,
+            active: view.find.active,
+            link,
+        };
         for r in 0..rows {
             let y = origin.y + cell.height * f32::from(r);
             layout_row(
@@ -410,19 +653,28 @@ impl gpui::Element for TerminalElement {
                 y,
                 origin,
                 cell,
-                selection,
+                &marks,
                 &colors,
                 window,
                 &mut out,
             );
         }
+        if let Some(a) = view.find.active {
+            active_outline(a, screen, origin, cell, colors.find_active_border, &mut out);
+        }
 
         // The cursor, if its row is in view and the program shows it.
         let cursor = screen.cursor();
         let cursor_line = screen.screen_top() + u64::from(cursor.row);
+        let cursor_at = screen.viewport_row(cursor_line).map(|vr| {
+            point(
+                origin.x + cell.width * f32::from(cursor.col),
+                origin.y + cell.height * f32::from(vr),
+            )
+        });
         if cursor.visible
             && !screen.closed
-            && let Some(vr) = screen.viewport_row(cursor_line)
+            && let Some(at) = cursor_at
         {
             let c = screen.cell(CellPoint {
                 line: cursor_line,
@@ -433,51 +685,153 @@ impl gpui::Element for TerminalElement {
             } else {
                 1.
             };
-            let at = point(
-                origin.x + cell.width * f32::from(cursor.col),
-                origin.y + cell.height * f32::from(vr),
-            );
             let full = Bounds::new(at, size(cell.width * width, cell.height));
-            let shape = cursor.shape;
-            let (bounds, filled) = if !focused {
-                (full, false)
+            // The history view: a bar, and none while unfocused
+            // (`cursorStyle: 'bar'`, `cursorInactiveStyle: 'none'`).
+            let shape = if view.read_only {
+                CursorShape::Bar
             } else {
-                match shape {
+                cursor.shape
+            };
+            let paint = if !focused {
+                (!view.read_only).then_some(CursorPaint::Outline(full))
+            } else if !view.cursor_on {
+                None
+            } else {
+                Some(match shape {
                     CursorShape::Bar | CursorShape::BlinkingBar => {
-                        (Bounds::new(at, size(px(1.), cell.height)), true)
+                        CursorPaint::Fill(Bounds::new(at, size(px(1.), cell.height)))
                     }
-                    CursorShape::Underline | CursorShape::BlinkingUnderline => (
-                        Bounds::new(
+                    CursorShape::Underline | CursorShape::BlinkingUnderline => {
+                        CursorPaint::Fill(Bounds::new(
                             point(at.x, at.y + cell.height - px(1.)),
                             size(cell.width * width, px(1.)),
-                        ),
-                        true,
-                    ),
-                    CursorShape::Block | CursorShape::BlinkingBlock => (full, true),
-                }
+                        ))
+                    }
+                    CursorShape::Block | CursorShape::BlinkingBlock => CursorPaint::Fill(full),
+                })
             };
-            out.cursor = Some((bounds, colors.cursor, filled));
+            out.cursor = paint.map(|p| (p, colors.cursor));
             // A filled block repaints its character in the accent colour.
-            if filled && matches!(shape, CursorShape::Block | CursorShape::BlinkingBlock) {
-                let mut text = String::from(c.ch);
-                if let Some(z) = &c.zerowidth {
-                    text.push_str(z);
-                }
-                if c.ch != ' ' && !c.flags.contains(CellFlags::WIDE_SPACER) {
-                    let mut style = style_of(c, false, &colors);
-                    style.fg = colors.cursor_accent;
+            let block = matches!(shape, CursorShape::Block | CursorShape::BlinkingBlock);
+            if block
+                && matches!(paint, Some(CursorPaint::Fill(_)))
+                && c.ch != ' '
+                && !c.flags.contains(CellFlags::WIDE_SPACER)
+            {
+                let mut style = style_of(c, Mark::None, false, &colors);
+                style.fg = colors.cursor_accent;
+                if glyphs::is_custom(c.ch)
+                    && let Some(prims) =
+                        glyphs::glyph(c.ch, f32::from(cell.width) * width, f32::from(cell.height))
+                {
+                    out.cursor_glyph = Some(GlyphPaint {
+                        origin: at,
+                        prims,
+                        color: style.fg,
+                    });
+                } else {
+                    let mut text = String::from(c.ch);
+                    if let Some(z) = &c.zerowidth {
+                        text.push_str(z);
+                    }
                     let runs = [text_run(text.len(), &style)];
                     let line = window.text_system().shape_line(
                         text.into(),
                         FONT_SIZE,
                         &runs,
-                        Some(cell.width),
+                        (!c.flags.contains(CellFlags::WIDE)).then_some(cell.width),
                     );
-                    out.texts.push(TextPaint { origin: at, line });
-                    // Painted after the cursor: move it to the end below.
+                    out.cursor_text = Some(TextPaint { origin: at, line });
                 }
             }
         }
+
+        // The IME composition, at the cursor (xterm's `.composition-view`:
+        // white on black, the terminal font).
+        if let (Some(marked), Some(at)) = (view.marked.as_deref(), cursor_at) {
+            let white = gpui::white();
+            let style = CellStyle {
+                fg: white,
+                bg: None,
+                bold: false,
+                italic: false,
+                underline: false,
+                strike: false,
+            };
+            let runs = [text_run(marked.len(), &style)];
+            let line =
+                window
+                    .text_system()
+                    .shape_line(marked.to_owned().into(), FONT_SIZE, &runs, None);
+            let bg = Bounds::new(at, size(line.width.max(cell.width), cell.height));
+            out.preedit = Some((bg, TextPaint { origin: at, line }));
+        }
+
+        // The scrollbar: a slider over the lines kept locally, and the
+        // overview ruler's border and find marks over it.
+        let total = screen.history_len() + usize::from(rows);
+        let from_top = screen.max_scroll().saturating_sub(screen.scroll());
+        let slider =
+            slider_metrics(track.size.height, usize::from(rows), total, from_top).map(|(t, h)| {
+                Bounds::new(
+                    point(track.origin.x, track.origin.y + t),
+                    size(track.size.width, h),
+                )
+            });
+        let slider_color = match view.slider_look {
+            SliderLook::Hidden => None,
+            SliderLook::Visible => Some(extra.slider),
+            SliderLook::Hover => Some(extra.slider_hover),
+            SliderLook::Dragging => Some(extra.slider_active),
+        };
+        if let (Some(b), Some(c)) = (slider, slider_color) {
+            out.slider = Some((b, c));
+        }
+        if slider.is_some() {
+            out.track = Some(window.insert_hitbox(track, HitboxBehavior::Normal));
+        }
+        let device = px(1. / window.scale_factor());
+        out.ruler_border = Some((
+            Bounds::new(track.origin, size(device, track.size.height)),
+            colors.foreground,
+        ));
+        if !view.find.matches.is_empty() && total > 0 {
+            let first = screen.first_line();
+            let th = track.size.height;
+            let mark_h = (th / total as f32).clamp(px(3.), px(6.));
+            let w = (SCROLLBAR_WIDTH - device) / 3.;
+            let x = track.origin.x + device + w;
+            let mut last_line = None;
+            let mut marks = Vec::new();
+            for m in &view.find.matches {
+                if last_line == Some(m.start.line) {
+                    continue;
+                }
+                last_line = Some(m.start.line);
+                let i = m.start.line.saturating_sub(first) as f32;
+                let y = track.origin.y + th * (i / total as f32) - mark_h / 2.;
+                marks.push((Bounds::new(point(x, y), size(w, mark_h)), extra.match_ruler));
+            }
+            if let Some(a) = view.find.active {
+                let i = a.start.line.saturating_sub(first) as f32;
+                let y = track.origin.y + th * (i / total as f32) - mark_h / 2.;
+                marks.push((
+                    Bounds::new(point(x, y), size(w, mark_h)),
+                    extra.active_match_ruler,
+                ));
+            }
+            out.ruler = marks;
+        }
+
+        self.geometry.set(Geometry {
+            origin,
+            cell,
+            fit_cols,
+            fit_rows,
+            track,
+            slider,
+        });
         let elapsed = started.elapsed();
         view.stats.record_prepaint(elapsed);
         out
@@ -498,52 +852,122 @@ impl gpui::Element for TerminalElement {
         for (b, color) in &prepaint.backgrounds {
             window.paint_quad(fill(*b, *color));
         }
-        // The block cursor's own glyph (if any) is the last text run: paint
-        // the others, the cursor, then it.
-        let cursor_glyph = match prepaint.cursor {
-            Some((_, _, true)) if !prepaint.texts.is_empty() => {
-                let last = prepaint.texts.last().map(|t| t.origin);
-                last.filter(|o| Some(*o) == prepaint.cursor.map(|c| c.0.origin))
-                    .map(|_| prepaint.texts.len() - 1)
+        for (b, color) in &prepaint.outlines {
+            window.paint_quad(outline(*b, *color, gpui::BorderStyle::Solid));
+        }
+        for t in &prepaint.texts {
+            let _ = t.line.paint(
+                t.origin,
+                prepaint.line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+        for g in &prepaint.glyphs {
+            paint_glyph(g, window);
+        }
+        if let Some((c, color)) = prepaint.cursor {
+            match c {
+                CursorPaint::Fill(b) => window.paint_quad(fill(b, color)),
+                CursorPaint::Outline(b) => {
+                    window.paint_quad(outline(b, color, gpui::BorderStyle::Solid))
+                }
             }
-            _ => None,
+        }
+        if let Some(t) = &prepaint.cursor_text {
+            let _ = t.line.paint(
+                t.origin,
+                prepaint.line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+        if let Some(g) = &prepaint.cursor_glyph {
+            paint_glyph(g, window);
+        }
+        if let Some((b, t)) = &prepaint.preedit {
+            window.paint_quad(fill(*b, gpui::black()));
+            let _ = t.line.paint(
+                t.origin,
+                prepaint.line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+        if let Some((b, color)) = prepaint.slider {
+            window.paint_quad(fill(b, color).corner_radii(SLIDER_RADIUS));
+        }
+        if let Some((b, color)) = prepaint.ruler_border {
+            window.paint_quad(fill(b, color));
+        }
+        for (b, color) in &prepaint.ruler {
+            window.paint_quad(fill(*b, *color));
+        }
+        let style = if prepaint.pointer {
+            gpui::CursorStyle::PointingHand
+        } else {
+            gpui::CursorStyle::IBeam
         };
-        for (i, t) in prepaint.texts.iter().enumerate() {
-            if Some(i) == cursor_glyph {
-                continue;
-            }
-            let _ = t.line.paint(
-                t.origin,
-                prepaint.line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+        window.set_cursor_style(style, &prepaint.hitbox);
+        if let Some(track) = &prepaint.track {
+            window.set_cursor_style(gpui::CursorStyle::Arrow, track);
         }
-        if let Some((b, color, filled)) = prepaint.cursor {
-            if filled {
-                window.paint_quad(fill(b, color));
-            } else {
-                window.paint_quad(outline(b, color, gpui::BorderStyle::Solid));
-            }
-        }
-        if let Some(i) = cursor_glyph {
-            let t = &prepaint.texts[i];
-            let _ = t.line.paint(
-                t.origin,
-                prepaint.line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        }
-        window.set_cursor_style(gpui::CursorStyle::IBeam, &prepaint.hitbox);
         window.handle_input(
             &self.focus,
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_slider_tracks_the_viewport() {
+        // Nothing to scroll: no slider.
+        assert_eq!(slider_metrics(px(100.), 10, 10, 0), None);
+        // A tenth of the lines in view, at the bottom.
+        let (top, h) = slider_metrics(px(500.), 10, 100, 90).unwrap();
+        assert_eq!(h, px(50.));
+        assert_eq!(top, px(450.));
+        // At the top.
+        assert_eq!(slider_metrics(px(500.), 10, 100, 0).unwrap().0, px(0.));
+        // Never shorter than 20 px.
+        let (top, h) = slider_metrics(px(500.), 10, 10_010, 5000).unwrap();
+        assert_eq!(h, px(20.));
+        assert!(top > px(200.) && top < px(280.));
+    }
+
+    #[test]
+    fn find_and_selection_marks_rank() {
+        let p = |line, col| CellPoint { line, col };
+        let m = Match {
+            start: p(5, 2),
+            end: p(5, 4),
+        };
+        let other = Match {
+            start: p(6, 0),
+            end: p(6, 1),
+        };
+        let matches = [m, other];
+        let marks = Marks {
+            selection: Some((p(5, 0), p(6, 9))),
+            matches: &matches,
+            active: Some(m),
+            link: Some((6, 5, 8)),
+        };
+        assert_eq!(marks.at(p(5, 3)), (Mark::ActiveMatch, false));
+        assert_eq!(marks.at(p(6, 1)), (Mark::Match, false));
+        assert_eq!(marks.at(p(5, 0)), (Mark::Selected, false));
+        assert_eq!(marks.at(p(6, 6)), (Mark::Selected, true));
+        assert_eq!(marks.at(p(7, 0)), (Mark::None, false));
     }
 }

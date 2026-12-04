@@ -46,6 +46,8 @@ pub struct Point {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionMode {
     Cell,
+    /// Exactly `anchor..=head`, even one cell (a find match).
+    Exact,
     Word,
     Line,
 }
@@ -90,12 +92,18 @@ pub struct Screen {
 impl Screen {
     /// A blank screen of `size` until the first record.
     pub fn new(size: TermSize) -> Self {
+        Self::with_scrollback(size, SCROLLBACK_ROWS)
+    }
+
+    /// A screen keeping `rows` rows of local scrollback (the history view
+    /// keeps 100 000).
+    pub fn with_scrollback(size: TermSize, rows: usize) -> Self {
         let mut term = PaneTerminal::new(TermConfig {
             size,
             // The VT store is the daemon's business; the mirror keeps cells.
             scrollback_limit: 1,
         });
-        term.keep_history_rows(SCROLLBACK_ROWS);
+        term.keep_history_rows(rows);
         let snapshot = term.snapshot();
         Self {
             term,
@@ -195,6 +203,34 @@ impl Screen {
             }
         }
         self.history_lines = h.history_lines;
+    }
+
+    // ── Read-only screens (the history view) ───────────────────────────
+
+    /// Write VT straight into the mirror (no record: a read-only view of
+    /// history). Returns whether anything changed.
+    pub fn feed_local(&mut self, data: &[u8]) -> bool {
+        let changed = self.term.feed(data).changed;
+        self.snapshot = self.term.snapshot();
+        changed
+    }
+
+    /// Start over: blank screen, no scrollback, at the bottom (xterm's
+    /// `reset()`).
+    pub fn reset_local(&mut self) {
+        self.term.feed(b"\x1bc");
+        self.term.clear_history_rows();
+        self.snapshot = self.term.snapshot();
+        self.scroll = 0;
+        self.selection = None;
+    }
+
+    /// Resize without a server (the history view follows its own fit).
+    pub fn resize_local(&mut self, size: TermSize) -> bool {
+        let changed = matches!(self.term.resize(size), Ok(true));
+        self.snapshot = self.term.snapshot();
+        self.scroll = self.scroll.min(self.max_scroll());
+        changed
     }
 
     /// The mirror's current snapshot (visible screen, cursor, modes, title).
@@ -318,6 +354,28 @@ impl Screen {
         moved
     }
 
+    /// Put the viewport's top row `from_top` rows below the oldest kept
+    /// line (xterm's `scrollToLine`).
+    pub fn scroll_to_row(&mut self, from_top: usize) -> bool {
+        let max = self.max_scroll();
+        let new = max.saturating_sub(from_top);
+        let moved = new != self.scroll;
+        self.scroll = new;
+        moved
+    }
+
+    /// Bring `line` into view, centred when it was out of view (the search
+    /// addon's scroll to a match). Returns whether the viewport moved.
+    pub fn scroll_to_line(&mut self, line: u64) -> bool {
+        if self.viewport_row(line).is_some() {
+            return false;
+        }
+        let half = u64::from(self.size().rows / 2);
+        let first = self.first_line();
+        let top = line.saturating_sub(half).max(first);
+        self.scroll_to_row(usize::try_from(top - first).unwrap_or(usize::MAX))
+    }
+
     /// Absolute number of the viewport's top row.
     pub fn viewport_top(&self) -> u64 {
         self.screen_top() - self.scroll.min(self.max_scroll()) as u64
@@ -368,7 +426,7 @@ impl Screen {
         self.selection = Some(Selection {
             anchor: start,
             head: end,
-            mode: SelectionMode::Cell,
+            mode: SelectionMode::Exact,
         });
     }
 
@@ -404,6 +462,7 @@ impl Screen {
                     return None;
                 }
             }
+            SelectionMode::Exact => {}
             SelectionMode::Word => {
                 a = self.word_start(a);
                 b = self.word_end(b);
