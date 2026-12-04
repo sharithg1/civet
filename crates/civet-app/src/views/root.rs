@@ -18,7 +18,9 @@ use kit::panel_resize::{self, Edge, ResizeDrag};
 
 use super::confirm::ConfirmView;
 use super::connect_screen::ConnectScreen;
+use super::dialogs::DialogLayer;
 use super::placeholders;
+use super::sidebar::Sidebar;
 use super::status_bar::StatusBar;
 use super::title_bar::TitleBar;
 use super::toasts::ToastsView;
@@ -42,10 +44,12 @@ struct PanelDrag {
 pub struct RootView {
     state: AppState,
     title_bar: Entity<TitleBar>,
+    sidebar: Entity<Sidebar>,
     workspace: Entity<WorkspaceView>,
     status_bar: Entity<StatusBar>,
     toasts: Entity<ToastsView>,
     confirm: Entity<ConfirmView>,
+    dialogs: Entity<DialogLayer>,
     /// While the connect screen shows (dropped when it closes: the form
     /// starts empty each time, as the React component remounts).
     connect: Option<Entity<ConnectScreen>>,
@@ -68,6 +72,7 @@ impl RootView {
             cx.observe(&state.layout, |_, _, cx| cx.notify()),
             cx.observe(&state.store, |_, _, cx| cx.notify()),
             cx.observe(&state.prefs, |_, _, cx| cx.notify()),
+            cx.observe(&state.floating, |_, _, cx| cx.notify()),
             // Native notifications only while no window is focused; back in
             // focus, catch up on what changed (store.ts's focus listener).
             cx.observe_window_activation(window, |_, window, cx| {
@@ -81,10 +86,12 @@ impl RootView {
         );
         Self {
             title_bar: cx.new(TitleBar::new),
+            sidebar: cx.new(Sidebar::new),
             workspace: cx.new(|cx| WorkspaceView::new(window, cx)),
             status_bar: cx.new(StatusBar::new),
             toasts: cx.new(|cx| ToastsView::new(toaster, cx)),
             confirm: cx.new(ConfirmView::new),
+            dialogs: cx.new(DialogLayer::new),
             connect: None,
             resize: None,
             focus: cx.focus_handle(),
@@ -95,6 +102,14 @@ impl RootView {
 
     pub fn workspace(&self) -> &Entity<WorkspaceView> {
         &self.workspace
+    }
+
+    pub fn sidebar_view(&self) -> &Entity<Sidebar> {
+        &self.sidebar
+    }
+
+    pub fn dialogs(&self) -> &Entity<DialogLayer> {
+        &self.dialogs
     }
 
     pub fn connect_screen(&self) -> Option<&Entity<ConnectScreen>> {
@@ -110,6 +125,7 @@ impl RootView {
             || l.new_worktree.is_some()
             || l.add_project.is_some()
             || l.remove_worktree.is_some()
+            || self.state.floating.read(cx).request.is_some()
     }
 
     fn has_hosts(&self, cx: &App) -> bool {
@@ -359,7 +375,7 @@ impl RootView {
         }
     }
 
-    fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.palette().clone();
         let width = self.panel_width(Edge::Right, cx);
         div()
@@ -374,8 +390,7 @@ impl RootView {
             .border_color(p.border)
             .bg(p.sidebar)
             .child(self.resize_handle(Edge::Right, cx))
-            .child(placeholders::sidebar_top(window, cx))
-            .child(placeholders::sidebar_body(cx))
+            .child(self.sidebar.clone())
             .into_any_element()
     }
 
@@ -586,7 +601,7 @@ impl Render for RootView {
         }
 
         root.flex()
-            .when(sidebar_open, |d| d.child(self.sidebar(window, cx)))
+            .when(sidebar_open, |d| d.child(self.sidebar(cx)))
             .child(
                 div()
                     .flex_1()
@@ -599,6 +614,7 @@ impl Render for RootView {
             )
             .when(right_open, |d| d.child(self.right_panel(cx)))
             .when(settings, |d| d.child(placeholders::settings(cx)))
+            .child(self.dialogs.clone())
             .children(self.connect.clone())
             .child(self.confirm.clone())
             .child(self.toasts.clone())

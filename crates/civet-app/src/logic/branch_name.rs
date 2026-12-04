@@ -43,9 +43,47 @@ pub fn free_branch(stem: &str, taken: &HashSet<String>) -> String {
         .unwrap_or_default()
 }
 
+/// NewWorktreeDialog.tsx `branchNameError`: a git-ish branch name check (a
+/// subset of `git check-ref-format`).
+pub fn branch_name_error(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        return Some("Name is required");
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Some("No spaces");
+    }
+    let bad = name.starts_with(['/', '.', '-'])
+        || name.ends_with(['/', '.'])
+        || name.contains("..")
+        || name.contains(['~', '^', ':', '?', '*', '[', '\\'])
+        || name.contains("@{")
+        || name.ends_with(".lock");
+    bad.then_some("Not a valid branch name")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_branch_names_like_git() {
+        assert_eq!(branch_name_error(""), Some("Name is required"));
+        assert_eq!(branch_name_error("  "), Some("Name is required"));
+        assert_eq!(branch_name_error("a b"), Some("No spaces"));
+        for bad in [
+            "/a", ".a", "-a", "a/", "a.", "a..b", "a~1", "a^", "a:b", "a?", "a*", "a[b", "a\\b",
+            "a@{1}", "a.lock",
+        ] {
+            assert_eq!(
+                branch_name_error(bad),
+                Some("Not a valid branch name"),
+                "{bad}"
+            );
+        }
+        for good in ["main", "NO-TICKET/sidebar-polish", "feat/a.b", "a-2", "a@b"] {
+            assert_eq!(branch_name_error(good), None, "{good}");
+        }
+    }
 
     #[test]
     fn makes_the_slug_civet_handoff_makes() {
