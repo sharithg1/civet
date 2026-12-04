@@ -1,48 +1,44 @@
-//! What the sidebar, the switcher and the dialogs need from models other
-//! phases port. Each is a clearly named stand-in that does nothing (or
-//! reports "nothing to show") until its owner's model is merged; the views
-//! call these and nothing else, so wiring one up is a change here only.
+//! What the sidebar, the switcher and the dialogs need from the other
+//! phases' models (prompts, usage, lifecycle, changes, templates, files),
+//! in one place: the views call these and nothing else.
 
 use civet_proto::{PaneId, PromptTrigger, UpdateStrategy};
 use gpui::App;
 
 use crate::models::changes::try_git_models;
-use crate::models::lifecycle;
+use crate::models::{lifecycle, prompts, templates, usage};
 
 // ── Prompts (Phase 6: state/prompts.ts → models::prompts) ──────────────────
 
 /// `openSendPrompt(keys)`: the Send prompt dialog, preselecting the
-/// worktrees `keys` (wsKeys; empty: the ⌘-click selection or the active
-/// worktree).
-// TODO(merge): Phase 6 — `models::prompts::open_send_prompt(keys, cx)`.
+/// ⌘-click selection if there is one, else the worktrees `keys` (wsKeys),
+/// else the active worktree.
 pub fn open_send_prompt(keys: Vec<String>, cx: &mut App) {
-    let _ = (keys, cx);
+    prompts::open_send_prompt(keys, cx);
 }
 
 /// Whether a worktree is ⌘-click picked for "Send prompt" (`selected`).
-// TODO(merge): Phase 6 — `prompts.read(cx).selected.contains(key)`.
 pub fn prompt_picked(key: &str, cx: &App) -> bool {
-    let _ = (key, cx);
-    false
+    crate::app_state::AppState::try_global(cx).is_some_and(|s| s.prompts.read(cx).is_selected(key))
 }
 
 /// ⌘-click on a worktree row (`toggleSelected`).
-// TODO(merge): Phase 6 — `prompts.update(cx, |p, cx| p.toggle_selected(key, cx))`.
 pub fn toggle_prompt_picked(key: &str, cx: &mut App) {
-    let _ = (key, cx);
+    if let Some(s) = crate::app_state::AppState::try_global(cx).cloned() {
+        s.prompts.update(cx, |p, cx| p.toggle_selected(key, cx));
+    }
 }
 
 /// A plain click drops the picks (`clearSelected`).
-// TODO(merge): Phase 6 — `prompts.update(cx, |p, cx| p.clear_selected(cx))`.
 pub fn clear_prompt_picks(cx: &mut App) {
-    let _ = cx;
+    if let Some(s) = crate::app_state::AppState::try_global(cx).cloned() {
+        s.prompts.update(cx, |p, cx| p.clear_selected(cx));
+    }
 }
 
 /// How many worktrees are picked (the selection bar shows when > 0).
-// TODO(merge): Phase 6 — `prompts.read(cx).selected.len()`.
 pub fn prompt_pick_count(cx: &App) -> usize {
-    let _ = cx;
-    0
+    crate::app_state::AppState::try_global(cx).map_or(0, |s| s.prompts.read(cx).selected().len())
 }
 
 /// A prompt queued on one of a worktree's agents.
@@ -55,33 +51,43 @@ pub struct QueuedPromptRow {
 }
 
 /// Prompts queued on `panes` of a host, next first per pane (`queues`).
-// TODO(merge): Phase 6 — `prompts.read(cx).queues[host][pane]`.
 pub fn queued_prompts(host_id: &str, panes: &[PaneId], cx: &App) -> Vec<QueuedPromptRow> {
-    let _ = (host_id, panes, cx);
-    Vec::new()
+    let Some(s) = crate::app_state::AppState::try_global(cx) else {
+        return Vec::new();
+    };
+    s.prompts
+        .read(cx)
+        .queued_on(host_id, panes)
+        .into_iter()
+        .map(|q| QueuedPromptRow {
+            id: q.id,
+            pane: q.pane,
+            text: q.text,
+            trigger: q.trigger,
+        })
+        .collect()
 }
 
 /// Click on a queued prompt: edit it (`openPromptDialog({kind: 'edit'})`).
-// TODO(merge): Phase 6 — `models::prompts::open_edit(host, id, cx)`.
 pub fn edit_queued_prompt(host_id: &str, id: u64, cx: &mut App) {
-    let _ = (host_id, id, cx);
+    prompts::open_edit(host_id, id, cx);
 }
 
 /// × on a queued prompt (`cancelQueuedPrompt`).
-// TODO(merge): Phase 6 — `prompts.update(cx, |p, cx| p.cancel(host, id, cx))`.
 pub fn cancel_queued_prompt(host_id: &str, id: u64, cx: &mut App) {
-    let _ = (host_id, id, cx);
+    if let Some(s) = crate::app_state::AppState::try_global(cx).cloned() {
+        s.prompts
+            .update(cx, |p, cx| p.cancel(host_id, id, cx))
+            .detach();
+    }
 }
 
 // ── Agent spend (Phase 6: AgentUsage.tsx `useWorktreeSpend`) ───────────────
 
 /// The row tooltip's spend line ("Agent spend, last 30 days: $1.20
 /// (estimate) · 3.4M tokens"), None below a cent or with `sidebarSpend` off.
-// TODO(merge): Phase 6 — `models::usage::worktree_spend(host, worktree, cx)`
-// (it also starts polling `agent_usage` while the sidebar shows it).
 pub fn worktree_spend(host_id: &str, worktree: &str, cx: &App) -> Option<String> {
-    let _ = (host_id, worktree, cx);
-    None
+    usage::worktree_spend(host_id, worktree, cx)
 }
 
 // ── Lifecycle (Phase 5/6: state/lifecycle.ts → models::lifecycle) ──────────
@@ -166,23 +172,12 @@ pub fn changes_busy(key: &str, cx: &App) -> bool {
 
 /// The project's effective worktree template, as the New worktree dialog
 /// uses it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TemplateDefaults {
-    /// The agent command (`template.agent`).
-    pub agent: Option<String>,
-    /// The first task (`template.prompt`).
-    pub prompt: Option<String>,
-    /// `describeTemplate`: "pnpm install (+1) · copies .env"; empty: no setup.
-    pub summary: String,
-}
+pub use crate::models::templates::TemplateDefaults;
 
 /// `hasWorktreeTemplates(host)` + `loadTemplate` + `useTemplates(...).info.effective`:
 /// None until loaded or without templates.
-// TODO(merge): Phase 6 — `models::templates::effective(host, repo, cx)`
-// (loading it on first ask, notifying the store's observers when it lands).
 pub fn worktree_template(host_id: &str, repo: &str, cx: &mut App) -> Option<TemplateDefaults> {
-    let _ = (host_id, repo, cx);
-    None
+    templates::effective(host_id, repo, cx)
 }
 
 // ── Files (Phase 5: state/fileops.ts) ──────────────────────────────────────

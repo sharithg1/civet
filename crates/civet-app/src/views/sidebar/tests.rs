@@ -159,6 +159,26 @@ fn a_click_selects_a_worktree_and_its_tabs_show(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn cmd_click_picks_worktrees_for_send_prompt(cx: &mut TestAppContext) {
+    let state = seeded(cx);
+    let (_view, vcx) = open(cx);
+    let picked = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| state.prompts.read(cx).selected().to_vec())
+    };
+    click(vcx, "wt:a", Modifiers::command());
+    click(vcx, "wt:b", Modifiers::command());
+    assert_eq!(picked(vcx), [ws_key("h", "a"), ws_key("h", "b")]);
+    // ⌘-click again unpicks; picking does not select.
+    click(vcx, "wt:a", Modifiers::command());
+    assert_eq!(picked(vcx), [ws_key("h", "b")]);
+    vcx.update(|_, cx| assert!(state.store.read(cx).active.is_none()));
+    // A plain click drops the picks and selects.
+    click(vcx, "wt:a", Modifiers::none());
+    assert!(picked(vcx).is_empty());
+    vcx.update(|_, cx| assert_eq!(state.store.read(cx).active.as_ref().unwrap().worktree, "a"));
+}
+
+#[gpui::test]
 fn headers_collapse_and_expand(cx: &mut TestAppContext) {
     let state = seeded(cx);
     let (_view, vcx) = open(cx);
