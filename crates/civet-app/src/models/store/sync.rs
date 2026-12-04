@@ -323,17 +323,17 @@ impl Store {
         }
     }
 
-    /// `openPullRequest`: in the browser. Only http(s) URLs.
-    // TODO(merge): civet-client open helpers (the Tauri app opened it with
-    // the opener plugin after the same check).
+    /// `openPullRequest`: in the browser. Only
+    /// `https://<host>/<owner>/<repo>/pull/<number>`, the check the Tauri
+    /// app's `open_pull_request` made: the URL comes from `gh` on the host.
     pub fn open_pull_request(&mut self, pr: &PullRequestInfo, cx: &mut Context<Self>) {
-        if pr.url.starts_with("https://") || pr.url.starts_with("http://") {
+        if civet_client::open::is_pull_request_url(&pr.url) {
             cx.open_url(&pr.url);
         } else {
             self.toaster.error(
                 cx,
                 format!("Could not open PR #{}", pr.number),
-                &format!("not a web URL: {}", pr.url),
+                &"not a pull request URL",
             );
         }
     }
