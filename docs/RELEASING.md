@@ -44,23 +44,19 @@ git push --atomic origin main v0.1.5 # the script prints this; it never pushes
 
 `scripts/release.sh` sets the version in the root `Cargo.toml`
 (`[workspace.package]`, inherited by every crate including `civetd` and the
-app; `scripts/bundle.sh` writes it into `Civet.app`'s `Info.plist`) and, while
-the Tauri app still exists, in `crates/civet-desktop/tauri.conf.json`;
-refreshes `Cargo.lock`, commits and
-creates an annotated tag. It refuses a version that is not newer than the
+app; `scripts/bundle.sh` writes it into `Civet.app`'s `Info.plist`),
+refreshes `Cargo.lock`, commits and creates an annotated tag. It refuses a
+version that is not newer than the
 current one (features are gated on each side's version, so going backwards
 turns them off), a dirty tree, a branch other than
 `main` (unless `--allow-branch`), an existing tag, or a `main` behind
 `origin/main`. To undo before pushing: `git tag -d v0.1.5 && git reset --hard HEAD~1`.
-(`crates/civet-desktop/ui/package.json` has its own unused `0.1.0`; it is not
-part of the release version.)
 
 The workflow then:
 
 1. **version**: `scripts/check-version.sh vX.Y.Z` fails the run unless the
-   tag and `Cargo.toml` (and `tauri.conf.json`, while it exists) all say
-   `X.Y.Z`, and decides the
-   signing policy (see [Signing and notarization](#signing-and-notarization)).
+   tag and `Cargo.toml` both say `X.Y.Z`, and decides the signing policy
+   (see [Signing and notarization](#signing-and-notarization)).
 2. **CI**: the whole CI workflow (`ci.yml`, called as a reusable workflow)
    on the release commit (tags do not trigger CI by themselves); nothing is
    published unless it passes. The push of the same commit to `main` skips
@@ -158,12 +154,12 @@ The app checks
 (`updater::UPDATE_ENDPOINT` in `crates/civet-app`, `kit::updater`) 20 s after
 launch and every 6 hours, and from **Civet → Check for Updates…** / the About
 window. A newer version is downloaded in the background and verified against
-the updater public key (`updater::PRODUCTION_PUBKEY`, the same key the Tauri
-builds carry in `tauri.conf.json`), then the status bar shows **Restart to
-update**: that swaps the `.app` in place and relaunches (`open -n`). The feed,
-the tarball layout and the signature format are the Tauri updater's, so
-installed Tauri builds (0.8.2 and earlier) update into the GPUI app through
-the same feed; see "Release and cut-over" in `docs/GPUI-PORT.md`. Daemons and their panes keep
+the updater public key (`updater::PRODUCTION_PUBKEY`, the key the Tauri
+builds carry), then the status bar shows **Restart to update**: that swaps
+the `.app` in place and relaunches (`open -n`). The feed, the tarball layout
+and the signature format are the Tauri updater's, so installed Tauri builds
+(0.8.2 and earlier) update into the GPUI app through the same feed; see
+[The bridge release](#the-bridge-release). Daemons and their panes keep
 running across the restart, as on any quit; a host whose daemon is older then
 shows the usual "civetd vX available" hint. Pre-releases are never offered
 (`releases/latest` skips them). Debug builds and `CIVET_NO_UPDATE_CHECK=1`
@@ -184,10 +180,37 @@ apps only accept updates signed by it, so losing it means users must
 reinstall by hand once a new key ships. Rotating the key takes two releases:
 one signed with the old key that carries the new public key, then the rest.
 
-`tauri-plugin-updater` depends on `zip` 4 on Windows only, and every `zip`
-4.x release is yanked; `Cargo.lock` pins the yanked 4.6.1 (never built for
-macOS), which `--locked` builds accept. A full `cargo update` fails until the
-plugin moves to a newer `zip`; update other crates with `cargo update -p <crate>`.
+`scripts/bridge-rehearsal` (its own workspace) uses `tauri-plugin-updater`,
+which depends on `zip` 4 on Windows only, and every `zip` 4.x release is
+yanked; its `Cargo.lock` pins the yanked 4.6.1 (never built for macOS),
+which `--locked` builds accept. A full `cargo update` there fails until the
+plugin moves to a newer `zip`; update other crates with
+`cargo update -p <crate>`.
+
+## The bridge release
+
+The desktop app was a Tauri 2 app until 0.8.2. The first GPUI release is
+also the bridge: the last Tauri build (0.8.2) sees it in the feed, and its
+own updater (tauri-plugin-updater) installs it over itself; from then on
+the GPUI app updates itself with `kit::updater` from the same feed. For
+that, the bundle keeps the Tauri app's identity, so installed Tauri builds
+update into it in place:
+
+| | Value | Where |
+|---|---|---|
+| Bundle | `Civet.app` | `scripts/bundle.sh` |
+| Bundle id | `dev.civet.desktop` | `crates/civet-app/bundle/Info.plist`, `bundle::BUNDLE_ID` |
+| Executable | `Contents/MacOS/civet-desktop` | same, `bundle::EXECUTABLE` |
+| Version | above 0.8.2 (the Tauri updater only installs a newer version) | root `Cargo.toml` |
+| Updater key | the same minisign key, secrets `TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)` | `updater::PRODUCTION_PUBKEY` |
+| Feed | `releases/latest/download/latest.json`, asset names `Civet_<v>_macos-<arch>.app.tar.gz` | `scripts/latest-json.sh` |
+
+The app also keeps the Tauri app's client id file (`client-id-desktop`),
+log file (`logs/civet-desktop.log`) and state dirs, and imports its saved
+hosts and prefs once from WebKit localStorage. `scripts/rehearse-bridge.sh`
+rehearses the bridge locally (see [Rehearsing updates](#rehearsing-updates));
+`docs/GPUI-PORT.md` ("Release and cut-over") has the details and what to
+check by hand on the first release.
 
 ## Building release artifacts locally
 
@@ -203,9 +226,8 @@ Without `--daemons DIR` it builds the daemons with `scripts/build-remote.sh`
 or `--sign` names an identity, writes the update `.sig` only when
 `TAURI_SIGNING_PRIVATE_KEY(_PATH)` is set, and `latest.json` only with
 `--base-url`. Nothing is uploaded. `scripts/bundle.sh --help` lists the rest.
-Until `app.rs` calls `updater::init`, the release check refuses the build
-("no updater linked in"); `CIVET_ALLOW_NO_UPDATER=1` builds it anyway, for
-local tests only.
+It refuses a build without the updater linked in ("no updater linked in");
+`CIVET_ALLOW_NO_UPDATER=1` builds one anyway, for local tests only.
 
 ### Rehearsing updates
 
