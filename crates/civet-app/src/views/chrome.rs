@@ -197,15 +197,8 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
 
 /// A Lucide icon for a file (FileIcon.tsx's role; by extension).
 pub fn file_icon(path: &str) -> IconName {
-    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
-    match ext.as_str() {
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "java" | "rb"
-        | "swift" | "kt" | "sh" | "css" | "html" => IconName::FileCode,
-        "json" | "toml" | "yaml" | "yml" => IconName::FileBraces,
-        "md" | "txt" => IconName::FileText,
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" => IconName::FileImage,
-        _ => IconName::File,
-    }
+    // FilesTab.tsx's `ICONS` table (the tab strip uses `FileIcon` too).
+    super::files_tab::file_icon(path)
 }
 
 /// `hostMeta`: "42 ms", "ssh", "connected", "connecting", "offline"…

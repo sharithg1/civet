@@ -19,6 +19,7 @@ use gpui_component::spinner::Spinner;
 
 use super::chrome::kbd;
 use super::connection_banner::connection_banner;
+use super::file_view::FileView;
 use super::split_layout::{
     DividerDrag, OnDividerDown, OnPaneDown, SplitBounds, SplitCtx, split_layout,
 };
@@ -49,6 +50,9 @@ pub struct WorkspaceView {
     drag: Option<(String, TabId, DividerDrag)>,
     /// The pane last given focus (focus moves when the store's changes).
     focused: Option<(String, PaneId)>,
+    /// The active file tab's view, by (tab, path): a preview tab replaced
+    /// in place gets a new one, and a tab shown again reloads.
+    file_view: Option<((TabId, String), Entity<FileView>)>,
     _subs: Vec<Subscription>,
 }
 
@@ -83,6 +87,7 @@ impl WorkspaceView {
             bounds: SplitBounds::default(),
             drag: None,
             focused: None,
+            file_view: None,
             _subs: subs,
         }
     }
@@ -107,6 +112,7 @@ impl WorkspaceView {
     /// panes when it is a pane tab (and the stats page is closed), none
     /// otherwise; focus follows the store's focused pane.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_file_view(window, cx);
         let store = self.store.read(cx);
         let Some(active) = store.active.clone() else {
             self.panes.clear();
@@ -136,6 +142,36 @@ impl WorkspaceView {
             let handle = view.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
             self.focused = Some(want);
+        }
+    }
+
+    /// The active file tab's view (not a diff tab's: Phase 5b).
+    pub fn file_view(&self) -> Option<&Entity<FileView>> {
+        self.file_view.as_ref().map(|(_, v)| v)
+    }
+
+    /// Mounts the active (non-diff) file tab's [`FileView`], drops any other.
+    fn sync_file_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let want = store.active.as_ref().and_then(|a| {
+            let ws = store.workspaces.get(&ws_key(&a.host_id, &a.worktree))?;
+            match ws.active()? {
+                Tab::File(f) if f.diff.is_none() => Some((
+                    (f.id, f.path.clone()),
+                    a.host_id.clone(),
+                    a.worktree.clone(),
+                )),
+                _ => None,
+            }
+        });
+        match want {
+            None => self.file_view = None,
+            Some((k, _, _)) if self.file_view.as_ref().is_some_and(|(have, _)| *have == k) => {}
+            Some((k, host, wt)) => {
+                let path = k.1.clone();
+                let view = cx.new(|cx| FileView::new(&host, &wt, &path, window, cx));
+                self.file_view = Some((k, view));
+            }
         }
     }
 
@@ -216,12 +252,18 @@ impl WorkspaceView {
             TerminalEvent::OpenFile {
                 host,
                 path,
+                line,
                 open_in,
-                ..
             } => match open_in {
                 OpenFileIn::Civet { worktree, relative } => {
-                    // TODO(phase5): the file view reveals `line` (FileView.tsx).
+                    // The file view reveals `line` once the file shows.
                     let (h, w, r) = (host.clone(), worktree.clone(), relative.clone());
+                    if let Some(line) = *line {
+                        let key = crate::models::files::file_key(&h, &w, &r);
+                        state
+                            .files
+                            .update(cx, |f, cx| f.set_pending_line(&key, Some(line), cx));
+                    }
                     self.store
                         .update(cx, |s, cx| s.open_file_tab(&h, &w, &r, false, cx));
                 }
@@ -348,8 +390,12 @@ impl WorkspaceView {
                 };
                 split_layout(&t.root, Vec::new(), &ctx, cx)
             }
+            Some(Tab::File(f)) if f.diff.is_none() => match &self.file_view {
+                Some((_, view)) => view.clone().into_any_element(),
+                None => div().size_full().into_any_element(),
+            },
             Some(Tab::File(f)) => {
-                // TODO(merge): views::file_view / views::diff_view (Phase 5).
+                // TODO(merge): views::diff_view (Phase 5b) — a diff tab.
                 div()
                     .size_full()
                     .flex()

@@ -5,6 +5,10 @@
 //! a grammar) the text shows plain, so nothing flashes or moves.
 //!
 //! [`styled_line`] and [`mono_advance`] are the pieces the diff view shares.
+//!
+//! [`HighlightedText::with_wrap`] soft-wraps long lines instead (FileView.tsx's
+//! Markdown source: `whitespace-pre-wrap`, no line numbers), and
+//! [`HighlightedText::reveal_line`] scrolls to a line and marks it.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -12,8 +16,9 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, Context, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement,
-    ListHorizontalSizingBehavior, ParentElement as _, Pixels, Render, SharedString, Styled as _,
-    StyledText, Task, UniformListScrollHandle, Window, div, font, px, uniform_list,
+    ListAlignment, ListHorizontalSizingBehavior, ListState, ParentElement as _, Pixels, Render,
+    ScrollStrategy, SharedString, Styled as _, StyledText, Task, UniformListScrollHandle, Window,
+    div, font, list, px, uniform_list,
 };
 use gpui_component::scroll::Scrollbar;
 
@@ -80,6 +85,10 @@ pub struct HighlightedText {
     tokens: Option<Arc<HighlightLines>>,
     line_numbers: bool,
     scroll: UniformListScrollHandle,
+    /// Soft-wrapped lines (variable heights): a `list` instead.
+    wrap: Option<ListState>,
+    /// The line [`Self::reveal_line`] marked (0-based).
+    marked: Option<usize>,
     _highlight: Option<Task<()>>,
 }
 
@@ -98,6 +107,8 @@ impl HighlightedText {
             tokens: None,
             line_numbers: false,
             scroll: UniformListScrollHandle::new(),
+            wrap: None,
+            marked: None,
             _highlight: None,
         };
         this.set_text(text, lang, cx);
@@ -110,6 +121,37 @@ impl HighlightedText {
         self
     }
 
+    /// Soft-wraps long lines (Markdown prose); line numbers would misalign,
+    /// so it has none.
+    pub fn with_wrap(mut self, on: bool) -> Self {
+        self.wrap = on.then(|| ListState::new(self.lines.len(), ListAlignment::Top, px(400.)));
+        if on {
+            self.line_numbers = false;
+        }
+        self
+    }
+
+    /// Whether lines soft-wrap.
+    pub fn wraps(&self) -> bool {
+        self.wrap.is_some()
+    }
+
+    /// Scrolls `line` (0-based, clamped) into view and marks it.
+    pub fn reveal_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let line = line.min(self.lines.len().saturating_sub(1));
+        self.marked = Some(line);
+        match &self.wrap {
+            Some(state) => state.scroll_to_reveal_item(line),
+            None => self.scroll.scroll_to_item(line, ScrollStrategy::Center),
+        }
+        cx.notify();
+    }
+
+    /// The marked line, if any.
+    pub fn marked_line(&self) -> Option<usize> {
+        self.marked
+    }
+
     /// Replaces the text (and language); highlighting starts again.
     pub fn set_text(
         &mut self,
@@ -120,6 +162,14 @@ impl HighlightedText {
         let text = text.into();
         self.lines = Arc::new(line_ranges(&text));
         self.widest = widest(&text, &self.lines);
+        if let Some(state) = &self.wrap {
+            let top = state.logical_scroll_top();
+            state.reset(self.lines.len());
+            state.scroll_to(top);
+        }
+        if self.marked.is_some_and(|m| m >= self.lines.len()) {
+            self.marked = None;
+        }
         self.text = text.clone();
         self.lang = lang;
         self.tokens = None;
@@ -178,10 +228,46 @@ impl std::fmt::Debug for HighlightedText {
 impl Render for HighlightedText {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette();
-        let (soft, dim, background) = (p.soft, p.dim, p.background);
+        let (soft, dim, background, mark) = (p.soft, p.dim, p.background, p.selection);
         let text = self.text.clone();
         let lines = self.lines.clone();
         let tokens = self.tokens.clone();
+        let marked = self.marked;
+        let frame = div()
+            .id("highlighted-text-frame")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .font_family(MONO_FONT)
+            .text_size(text::SM)
+            .line_height(text::SM_LINE)
+            .font_weight(FontWeight::NORMAL)
+            .text_color(soft);
+        if let Some(state) = &self.wrap {
+            // FileView.tsx's wrapped `<pre>`: px-3 py-2, break-words.
+            let count = lines.len();
+            let body = list(state.clone(), move |i, _, _| {
+                let r = lines[i].clone();
+                let line: SharedString = text[r].to_string().into();
+                let runs = tokens.as_ref().and_then(|t| t.get(i));
+                div()
+                    .px(px(12.))
+                    .when(i == 0, |d| d.pt(px(8.)))
+                    .when(i + 1 == count, |d| d.pb(px(8.)))
+                    .child(
+                        div()
+                            .min_h(text::SM_LINE)
+                            .when(marked == Some(i), |d| d.bg(mark))
+                            .child(styled_line(line, runs)),
+                    )
+                    .into_any_element()
+            })
+            .size_full();
+            return frame
+                .child(body)
+                .child(Scrollbar::vertical(state))
+                .into_any_element();
+        }
         let gutter = self.line_numbers.then(|| {
             let digits = lines.len().max(1).to_string().len() as f32;
             // pl-3 + the widest number + pr-4.
@@ -197,6 +283,7 @@ impl Render for HighlightedText {
                         .flex()
                         .flex_none()
                         .h(text::SM_LINE)
+                        .when(marked == Some(i), |row| row.bg(mark))
                         .when_some(gutter, |row, w| {
                             row.child(
                                 div()
@@ -207,7 +294,7 @@ impl Render for HighlightedText {
                                     .text_right()
                                     .whitespace_nowrap()
                                     .text_color(dim)
-                                    .bg(background)
+                                    .when(marked != Some(i), |d| d.bg(background))
                                     .child((i + 1).to_string()),
                             )
                         })
@@ -227,18 +314,10 @@ impl Render for HighlightedText {
         .track_scroll(&self.scroll)
         .size_full()
         .py(px(8.));
-        div()
-            .id("highlighted-text-frame")
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .font_family(MONO_FONT)
-            .text_size(text::SM)
-            .line_height(text::SM_LINE)
-            .font_weight(FontWeight::NORMAL)
-            .text_color(soft)
+        frame
             .child(list)
             .child(Scrollbar::new(&self.scroll))
+            .into_any_element()
     }
 }
 
