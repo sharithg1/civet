@@ -338,6 +338,21 @@ struct Marks<'a> {
 }
 
 impl Marks<'_> {
+    /// Whether anything on `line` is highlighted (most rows: nothing).
+    fn touches(&self, line: u64) -> bool {
+        self.link.is_some_and(|(l, _, _)| l == line)
+            || self
+                .active
+                .is_some_and(|m| m.start.line <= line && m.end.line >= line)
+            || self
+                .selection
+                .is_some_and(|s| s.0.line <= line && s.1.line >= line)
+            || self
+                .matches
+                .iter()
+                .any(|m| m.start.line <= line && m.end.line >= line)
+    }
+
     fn at(&self, p: CellPoint) -> (Mark, bool) {
         let link = self
             .link
@@ -399,10 +414,15 @@ fn layout_row(
         }
     };
 
+    let marked = marks.touches(line);
     let mut col = 0u16;
     while col < cols {
         let c = cells.get(usize::from(col)).unwrap_or(&Cell::BLANK);
-        let (mark, link) = marks.at(CellPoint { line, col });
+        let (mark, link) = if marked {
+            marks.at(CellPoint { line, col })
+        } else {
+            (Mark::None, false)
+        };
         let style = style_of(c, mark, link, colors);
         let wide = c.flags.contains(CellFlags::WIDE);
         let width = if wide { 2 } else { 1 };
