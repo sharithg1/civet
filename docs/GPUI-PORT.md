@@ -72,6 +72,54 @@ Tests: `cargo test -p civet-app`. The view tests (`src/tests.rs`) run the
 real keymap, input handler and hit testing in `#[gpui::test]` windows,
 including a test against an in-process daemon (`civetd` `server` feature).
 
+## Working rules
+
+For everyone working on the port, people and agents:
+
+- **The spec is the TS at `c7fe0b9`** (`crates/civet-desktop/ui/src`). Port
+  behaviour, copy (every label, tooltip, toast and error text), spacing,
+  sizes, colours (`assets/main.css` tokens → `theme.rs`), icons (Lucide
+  names → `gpui_kit_assets::IconName`) and keyboard shortcuts. Port the
+  `*.test.ts` cases next to the code they test. Don't redesign, and don't
+  act on `docs/ui-review/REVIEW.md` (it proposes changes; parity first).
+- **Reference screenshots** of the Tauri UI (mock backend, 1400×900 at 2×)
+  are in `docs/ui-review/tauri/screenshots/` of the main port worktree
+  (gitignored; regenerate with
+  `PORT=5287 BASE_PORT=5288 .claude/skills/run-civet-desktop/catalog.sh docs/ui-review/tauri`;
+  the screen list is `.claude/skills/run-civet-desktop/tour.txt`). Take the
+  GPUI app's shot of the same screen and compare.
+- **Never take the user's focus or touch their Civet state.** Every run:
+  `CIVET_DEV_BACKGROUND=1`, `CIVET_STATE_DIR=<new scratch dir>`, built with
+  `--features screenshot` (or `dev-hooks`). Never `open` the app, never
+  osascript / activate, never `screencapture`. Drive it with
+  `CIVET_DEV_INPUT` (kit's command file: `key`, `type`, `click`, `move`,
+  `wait`, `shot`), capture with `shot` / `CIVET_SCREENSHOT`. Don't read or
+  write `~/.civet`, `~/.civet-dev` or `~/Library/WebKit`; copy fixtures into
+  scratch.
+- **Processes:** kill only the ones you started, by pid. The local daemon
+  outlives the app (`civetd serve --detach --state-dir <scratch>/state`):
+  find it with `pgrep -f "<scratch>/state"` and kill those pids.
+- **Native chrome** (traffic lights, menus, native dialogs, notifications)
+  needs a visible run: ask the user first; never do it on your own.
+- **No `unsafe`** (denied workspace-wide). No kit changes (note wishes in
+  the report instead). New dependencies only if MIT / Apache-2.0 / BSD /
+  ISC / unmodified MPL-2.0; prefer gpui-component and kit. Zed is GPL:
+  ideas only, no code.
+- **Layout:** follow Boa (`../dbclient/crates/boa-app`): `app_state.rs`
+  (global), `models/` (entities), `views/` (one per React component, a
+  directory when it has parts), `logic/` (pure functions, unit tested),
+  `terminal/` (the terminal element). Shared row / icon / dot helpers in
+  `views/chrome.rs`.
+- **Tests:** pure logic in unit tests; views in `#[gpui::test]` with
+  `VisualTestContext` (see `src/tests.rs`); against a real daemon with the
+  in-process `civetd` (`server` feature) as `a_live_pane_echoes_typing`.
+- **Gates before every commit:** `cargo fmt --all`, `cargo clippy -p
+  civet-app --all-targets --all-features -- -D warnings` (plus any other
+  crate touched), `cargo test -p civet-app` (plus touched crates). Small
+  commits, message trailer `Co-Authored-By: Claude Opus 5.5
+  <noreply@anthropic.com>`. Don't push.
+- `cargo` may not be on `PATH`: `export PATH="$HOME/.cargo/bin:$PATH"`.
+
 ## Phases
 
 Each phase ends with tests, offscreen screenshots next to the Tauri app's
