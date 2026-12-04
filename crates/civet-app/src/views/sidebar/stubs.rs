@@ -199,9 +199,13 @@ pub fn worktree_template(host_id: &str, repo: &str, cx: &mut App) -> Option<Temp
 
 /// After a workspace's roots change: reload the root's files
 /// (`refreshFiles`).
-// TODO(merge): Phase 5 — `models::files::refresh(host, worktree, cx)`.
 pub fn refresh_files(host_id: &str, worktree: &str, cx: &mut App) {
-    let _ = (host_id, worktree, cx);
+    if let Some(state) = crate::app_state::AppState::try_global(cx).cloned() {
+        state
+            .files
+            .update(cx, |f, cx| f.refresh_files(host_id, worktree, cx))
+            .detach();
+    }
 }
 
 #[cfg(test)]
