@@ -1,0 +1,428 @@
+//! The sidebar's menus as data: the host "…" menu, a project's and a
+//! workspace's right-click menu, a worktree row's right-click menu. Built
+//! from the store (pure, so tests check the items), turned into
+//! `PopupMenu`s by [`build`], and run by [`run`].
+
+use civet_client::events::HostState;
+use civet_proto::{PullRequestInfo, WorktreeInfo};
+use gpui::prelude::*;
+use gpui::{App, Context, Window, div, px};
+use gpui_component::menu::{PopupMenu, PopupMenuItem};
+
+use super::stubs::{self, UpdateMode, WorktreeLifecycle};
+use crate::app_state::AppState;
+use crate::logic::worktree_view::ClearedLabel;
+use crate::models::floating::has_floating_workspaces;
+use crate::models::layout::{AddProjectRequest, WorktreeRef};
+use crate::models::store::{HostView, ws_key};
+use crate::theme::ActivePalette as _;
+use crate::views::chrome::{IconName, icon};
+
+/// What a menu item does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MenuAction {
+    AddProject(String),
+    NewWorkspace(String),
+    ConnectHost,
+    Reconnect(String),
+    RestartDaemon(String),
+    Disconnect(String),
+    /// "Stop tracking project…" / "Remove workspace…" (`requestRemoveProject`).
+    RemoveProject {
+        host_id: String,
+        repo: String,
+    },
+    EditRoots {
+        host_id: String,
+        repo: String,
+    },
+    SendPrompt(String),
+    OpenPullRequest(PullRequestInfo),
+    ClearLabel {
+        host_id: String,
+        worktree: String,
+        label: ClearedLabel,
+    },
+    SetArchived {
+        host_id: String,
+        worktree: String,
+        archived: bool,
+    },
+    UpdateFromMain {
+        host_id: String,
+        worktree: String,
+        mode: UpdateMode,
+    },
+    Cleanup {
+        host_id: String,
+        repo: String,
+    },
+    RemoveWorktree {
+        host_id: String,
+        worktree: String,
+    },
+    /// A disabled line that only informs ("Up to date with main").
+    Nothing,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuItem {
+    pub label: String,
+    pub icon: Option<IconName>,
+    pub disabled: bool,
+    pub destructive: bool,
+    pub action: MenuAction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MenuEntry {
+    Item(MenuItem),
+    Separator,
+}
+
+fn item(label: impl Into<String>, icon: Option<IconName>, action: MenuAction) -> MenuEntry {
+    MenuEntry::Item(MenuItem {
+        label: label.into(),
+        icon,
+        disabled: false,
+        destructive: false,
+        action,
+    })
+}
+
+fn disabled(mut e: MenuEntry, off: bool) -> MenuEntry {
+    if let MenuEntry::Item(i) = &mut e {
+        i.disabled = off;
+    }
+    e
+}
+
+fn destructive(mut e: MenuEntry) -> MenuEntry {
+    if let MenuEntry::Item(i) = &mut e {
+        i.destructive = true;
+    }
+    e
+}
+
+/// The labels of a menu's items (tests).
+pub fn labels(entries: &[MenuEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|e| match e {
+            MenuEntry::Item(i) if i.disabled => format!("({})", i.label),
+            MenuEntry::Item(i) => i.label.clone(),
+            MenuEntry::Separator => "---".into(),
+        })
+        .collect()
+}
+
+/// The host header's "…" menu.
+pub fn host_menu(host: &HostView) -> Vec<MenuEntry> {
+    let id = host.host_id.clone();
+    let mut m = vec![item(
+        "Add project…",
+        None,
+        MenuAction::AddProject(id.clone()),
+    )];
+    if has_floating_workspaces(Some(host)) {
+        m.push(item(
+            "New workspace…",
+            None,
+            MenuAction::NewWorkspace(id.clone()),
+        ));
+    }
+    m.push(item("Connect another host…", None, MenuAction::ConnectHost));
+    if matches!(host.state, HostState::Failed | HostState::Disconnected) {
+        m.push(item("Reconnect", None, MenuAction::Reconnect(id.clone())));
+    }
+    if host.state == HostState::Connected
+        || host.upgrade.is_some()
+        || host.error_code.as_deref() == Some("daemonBusy")
+    {
+        let label = match &host.upgrade {
+            Some(u) => format!("Restart daemon (v{})…", u.available_version),
+            None => "Restart daemon…".into(),
+        };
+        m.push(item(label, None, MenuAction::RestartDaemon(id.clone())));
+    }
+    m.push(item("Disconnect", None, MenuAction::Disconnect(id)));
+    m
+}
+
+/// A project's (or folder project's) right-click menu (`ProjectMenu`).
+pub fn project_menu(host_id: &str, repo: &str, connected: bool) -> Vec<MenuEntry> {
+    vec![disabled(
+        item(
+            "Stop tracking project…",
+            Some(IconName::EyeOff),
+            MenuAction::RemoveProject {
+                host_id: host_id.into(),
+                repo: repo.into(),
+            },
+        ),
+        !connected,
+    )]
+}
+
+/// A floating workspace row's right-click menu.
+pub fn workspace_menu(host_id: &str, repo: &str, connected: bool) -> Vec<MenuEntry> {
+    vec![
+        disabled(
+            item(
+                "Edit roots…",
+                Some(IconName::SquarePen),
+                MenuAction::EditRoots {
+                    host_id: host_id.into(),
+                    repo: repo.into(),
+                },
+            ),
+            !connected,
+        ),
+        MenuEntry::Separator,
+        destructive(disabled(
+            item(
+                "Remove workspace…",
+                Some(IconName::Trash),
+                MenuAction::RemoveProject {
+                    host_id: host_id.into(),
+                    repo: repo.into(),
+                },
+            ),
+            !connected,
+        )),
+    ]
+}
+
+/// What a worktree row's menu depends on besides the worktree.
+#[derive(Debug, Clone, Default)]
+pub struct WorktreeMenuCtx {
+    pub pr: Option<PullRequestInfo>,
+    pub archived: bool,
+    /// What "Clear label" hides; None: nothing to clear.
+    pub label: Option<ClearedLabel>,
+    pub life: Option<WorktreeLifecycle>,
+    pub lifecycle_supported: bool,
+    /// A git action runs there (Changes tab).
+    pub busy: bool,
+    pub default_branch: Option<String>,
+}
+
+/// `WorktreeMenu`: send prompt, its PR, clear label, archive, update from
+/// the default branch, clean up, remove.
+pub fn worktree_menu(host_id: &str, wt: &WorktreeInfo, c: &WorktreeMenuCtx) -> Vec<MenuEntry> {
+    let (h, w) = (host_id.to_owned(), wt.id.0.clone());
+    let mut m = vec![item(
+        "Send prompt…",
+        Some(IconName::Send),
+        MenuAction::SendPrompt(ws_key(host_id, &wt.id.0)),
+    )];
+    if let Some(pr) = &c.pr {
+        m.push(item(
+            format!("Open PR #{} on GitHub", pr.number),
+            Some(IconName::ExternalLink),
+            MenuAction::OpenPullRequest(pr.clone()),
+        ));
+    }
+    m.push(MenuEntry::Separator);
+    m.push(disabled(
+        item(
+            "Clear label",
+            Some(IconName::Eraser),
+            MenuAction::ClearLabel {
+                host_id: h.clone(),
+                worktree: w.clone(),
+                label: c.label.clone().unwrap_or_default(),
+            },
+        ),
+        c.label.is_none(),
+    ));
+    m.push(disabled(
+        item(
+            if c.archived { "Unarchive" } else { "Archive" },
+            Some(if c.archived {
+                IconName::ArchiveRestore
+            } else {
+                IconName::Archive
+            }),
+            MenuAction::SetArchived {
+                host_id: h.clone(),
+                worktree: w.clone(),
+                archived: !c.archived,
+            },
+        ),
+        wt.is_main,
+    ));
+    if c.lifecycle_supported {
+        let base = c
+            .life
+            .as_ref()
+            .and_then(|l| l.base.clone())
+            .or_else(|| c.default_branch.clone())
+            .unwrap_or_else(|| "main".into());
+        // Why not the main worktree: it is usually on the default branch
+        // (Pull updates that), and a feature branch there is rare.
+        let can_update = c.life.is_some()
+            && wt.branch.is_some()
+            && wt.branch != c.default_branch
+            && !wt.is_main
+            && !c.busy;
+        let behind = c.life.as_ref().map_or(0, |l| l.behind);
+        m.push(MenuEntry::Separator);
+        if can_update && behind == 0 {
+            m.push(disabled(
+                item(
+                    format!("Up to date with {base}"),
+                    Some(IconName::GitBranchPlus),
+                    MenuAction::Nothing,
+                ),
+                true,
+            ));
+        } else {
+            m.push(disabled(
+                item(
+                    format!("Rebase onto {base}"),
+                    Some(IconName::GitBranchPlus),
+                    MenuAction::UpdateFromMain {
+                        host_id: h.clone(),
+                        worktree: w.clone(),
+                        mode: UpdateMode::Rebase,
+                    },
+                ),
+                !can_update,
+            ));
+            m.push(disabled(
+                item(
+                    format!("Merge {base}"),
+                    Some(IconName::GitMerge),
+                    MenuAction::UpdateFromMain {
+                        host_id: h.clone(),
+                        worktree: w.clone(),
+                        mode: UpdateMode::Merge,
+                    },
+                ),
+                !can_update,
+            ));
+        }
+        m.push(item(
+            "Clean up worktrees…",
+            Some(IconName::Brush),
+            MenuAction::Cleanup {
+                host_id: h.clone(),
+                repo: wt.repo.0.clone(),
+            },
+        ));
+    }
+    m.push(MenuEntry::Separator);
+    m.push(destructive(disabled(
+        item(
+            "Remove worktree…",
+            Some(IconName::Trash),
+            MenuAction::RemoveWorktree {
+                host_id: h,
+                worktree: w,
+            },
+        ),
+        wt.is_main,
+    )));
+    m
+}
+
+/// Runs a menu action.
+pub fn run(action: &MenuAction, cx: &mut App) {
+    let Some(state) = AppState::try_global(cx).cloned() else {
+        return;
+    };
+    let (store, layout) = (state.store.clone(), state.layout.clone());
+    match action.clone() {
+        MenuAction::AddProject(h) => layout.update(cx, |l, cx| {
+            l.set_add_project(Some(AddProjectRequest { host_id: Some(h) }), cx)
+        }),
+        MenuAction::NewWorkspace(h) => state.floating.update(cx, |f, cx| f.open(Some(h), None, cx)),
+        MenuAction::ConnectHost => layout.update(cx, |l, cx| l.set_show_connect(true, cx)),
+        MenuAction::Reconnect(h) => store.update(cx, |s, cx| s.reconnect_host(&h, cx).detach()),
+        MenuAction::RestartDaemon(h) => store.update(cx, |s, cx| s.request_restart_daemon(&h, cx)),
+        MenuAction::Disconnect(h) => store.update(cx, |s, cx| s.disconnect_host(&h, cx).detach()),
+        MenuAction::RemoveProject { host_id, repo } => {
+            store.update(cx, |s, cx| s.request_remove_project(&host_id, &repo, cx))
+        }
+        MenuAction::EditRoots { host_id, repo } => state
+            .floating
+            .update(cx, |f, cx| f.open(Some(host_id), Some(repo), cx)),
+        MenuAction::SendPrompt(key) => stubs::open_send_prompt(vec![key], cx),
+        MenuAction::OpenPullRequest(pr) => store.update(cx, |s, cx| s.open_pull_request(&pr, cx)),
+        MenuAction::ClearLabel {
+            host_id,
+            worktree,
+            label,
+        } => store.update(cx, |s, cx| {
+            s.set_worktree_label_cleared(&host_id, &worktree, Some(label), cx)
+        }),
+        MenuAction::SetArchived {
+            host_id,
+            worktree,
+            archived,
+        } => store.update(cx, |s, cx| {
+            s.set_worktree_archived(&host_id, &worktree, archived, cx)
+        }),
+        MenuAction::UpdateFromMain {
+            host_id,
+            worktree,
+            mode,
+        } => stubs::update_from_main(&host_id, &worktree, mode, cx),
+        MenuAction::Cleanup { host_id, repo } => stubs::open_cleanup(&host_id, &repo, cx),
+        MenuAction::RemoveWorktree { host_id, worktree } => layout.update(cx, |l, cx| {
+            l.set_remove_worktree(Some(WorktreeRef { host_id, worktree }), cx)
+        }),
+        MenuAction::Nothing => {}
+    }
+}
+
+/// A menu row as the shadcn menus draw it: 28 px, a 16 px icon, 13 px text;
+/// destructive rows in the error colour.
+fn row(i: &MenuItem) -> PopupMenuItem {
+    let (label, glyph, bad) = (i.label.clone(), i.icon, i.destructive);
+    PopupMenuItem::element(move |_, cx| {
+        let p = cx.palette();
+        let color = if bad { p.destructive } else { p.body };
+        div()
+            .debug_selector({
+                let s = format!("menu:{label}");
+                move || s
+            })
+            .flex_1()
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(kit::theme::text::SM)
+            .line_height(kit::theme::text::SM_LINE)
+            .text_color(color)
+            .children(glyph.map(|g| icon(g, 16., if bad { p.destructive } else { p.quiet })))
+            .child(div().flex_1().whitespace_nowrap().child(label.clone()))
+    })
+}
+
+/// The entries as a `PopupMenu` of `width` px.
+pub fn build(
+    entries: &[MenuEntry],
+    width: f32,
+    menu: PopupMenu,
+    _window: &mut Window,
+    _cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let mut menu = menu.min_w(px(width));
+    for e in entries {
+        menu = match e {
+            MenuEntry::Separator => menu.separator(),
+            MenuEntry::Item(i) => {
+                let action = i.action.clone();
+                menu.item(
+                    row(i)
+                        .disabled(i.disabled)
+                        .on_click(move |_, _, cx| run(&action, cx)),
+                )
+            }
+        };
+    }
+    menu
+}

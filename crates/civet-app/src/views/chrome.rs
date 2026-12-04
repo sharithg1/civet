@@ -261,6 +261,38 @@ pub fn stats_indicator() -> Div {
     div()
 }
 
+/// chrome.tsx `ProjectTile`: a project's coloured square (its initial at 14
+/// / 16 px).
+pub fn project_tile(name: &str, size: f32, cx: &App) -> Div {
+    let tile = div()
+        .flex_none()
+        .size(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(if size >= 14. { px(5.) } else { px(3.) })
+        .bg(hex(crate::logic::worktree_view::tile_rgb(name)))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(cx.palette().background);
+    if size >= 14. {
+        let initial: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
+        tile.text_size(px(if size >= 16. { 10. } else { 9. }))
+            .child(initial)
+    } else {
+        tile
+    }
+}
+
+/// chrome.tsx `RingGlyph`: a 1.5 px ring in `faint`.
+pub fn ring_glyph(size: f32, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .border(px(1.5))
+        .border_color(cx.palette().faint)
+}
+
 /// Text with the tooltip `title` (HTML `title=`).
 pub fn titled(id: impl Into<gpui::ElementId>, title: impl Into<SharedString>) -> Stateful<Div> {
     div().id(id).tooltip(tooltip(title))

@@ -396,6 +396,39 @@ pub fn tile_hue(name: &str) -> u32 {
     TILE_HUES[(h % TILE_HUES.len() as u32) as usize]
 }
 
+/// `--tile-l` / `--tile-c`: the project tiles' lightness and chroma.
+pub const TILE_L: f64 = 0.76;
+pub const TILE_C: f64 = 0.09;
+
+/// CSS `oklch(l c h)` as `0xRRGGBB` (sRGB, clamped).
+pub fn oklch_rgb(l: f64, c: f64, hue_deg: f64) -> u32 {
+    let h = hue_deg.to_radians();
+    let (a, b) = (c * h.cos(), c * h.sin());
+    let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
+    let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
+    let s_ = l - 0.089_484_177_5 * a - 1.291_485_548 * b;
+    let (l3, m3, s3) = (l_.powi(3), m_.powi(3), s_.powi(3));
+    let lin = [
+        4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3,
+        -1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3,
+        -0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701 * s3,
+    ];
+    let to8 = |x: f64| {
+        let v = if x <= 0.003_130_8 {
+            12.92 * x
+        } else {
+            1.055 * x.powf(1. / 2.4) - 0.055
+        };
+        (v.clamp(0., 1.) * 255.).round() as u32
+    };
+    (to8(lin[0]) << 16) | (to8(lin[1]) << 8) | to8(lin[2])
+}
+
+/// `tileColor`: a project's tile colour as `0xRRGGBB`.
+pub fn tile_rgb(name: &str) -> u32 {
+    oklch_rgb(TILE_L, TILE_C, f64::from(tile_hue(name)))
+}
+
 // ── Fuzzy matching (worktree switcher) ─────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq)]
@@ -724,6 +757,20 @@ pub(crate) mod tests {
             task: None,
         };
         assert!(cleared_parts(Some(&cur), &other).stale);
+    }
+
+    #[test]
+    fn oklch_matches_css() {
+        assert_eq!(oklch_rgb(1., 0., 0.), 0xffffff);
+        assert_eq!(oklch_rgb(0., 0., 0.), 0x000000);
+        // oklch(0.76 0.09 300) is about #c0a8e0 (a light violet).
+        let c = oklch_rgb(0.76, 0.09, 300.);
+        let ch = |s: u32| ((c >> s) & 0xff) as i32;
+        assert!(ch(0) > ch(16) && ch(16) > ch(8), "{c:06x}");
+        assert!(
+            (ch(16) - 0xc0).abs() <= 8 && (ch(0) - 0xe0).abs() <= 8,
+            "{c:06x}"
+        );
     }
 
     #[test]

@@ -1,76 +1,14 @@
-//! Placeholders for the views later phases port (sidebar, settings), at
-//! their real sizes and with their real header rows, so the shell's layout,
-//! toggles, resizing and shortcuts work around them. Each is replaced
-//! wholesale by its phase's view (the right panel's: `views::right_panel`).
+//! Placeholders for the views later phases port (settings), at their real
+//! sizes and with their real header rows, so the shell's layout, toggles,
+//! resizing and shortcuts work around them. Each is replaced wholesale by
+//! its phase's view.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div, px};
+use gpui::{AnyElement, App, div, px};
 
-use super::chrome::{IconName, icon, icon_button, sidebar_toggle};
+use super::chrome::{IconName, icon};
 use crate::app_state::AppState;
 use crate::theme::ActivePalette as _;
-
-/// `SidebarTop`: the traffic-light inset, the toggle, the history arrows.
-pub fn sidebar_top(window: &Window, cx: &App) -> AnyElement {
-    let has_active = AppState::global(cx).store.read(cx).active.is_some();
-    let inset = kit::chrome::traffic_lights_inset(window);
-    let row = div()
-        .id("sidebar-top")
-        .flex_none()
-        .h(px(40.))
-        .flex()
-        .items_center()
-        .gap(px(2.))
-        .pr_2()
-        .pl(inset.max(px(8.)))
-        .child(sidebar_toggle(true, cx))
-        .child(div().flex_1().h_full())
-        .child(arrow(
-            "sidebar-prev",
-            IconName::ArrowLeft,
-            "Previous worktree (⌥↑)",
-            has_active,
-            -1,
-            cx,
-        ))
-        .child(arrow(
-            "sidebar-next",
-            IconName::ArrowRight,
-            "Next worktree (⌥↓)",
-            has_active,
-            1,
-            cx,
-        ));
-    kit::chrome::WindowDrag::new().apply(row).into_any_element()
-}
-
-fn arrow(
-    id: &'static str,
-    name: IconName,
-    label: &'static str,
-    enabled: bool,
-    step: i32,
-    cx: &App,
-) -> AnyElement {
-    let b = icon_button(id, name, 16., label, cx);
-    if enabled {
-        b.on_click(move |_, _, cx| {
-            if let Some(s) = AppState::try_store(cx) {
-                s.update(cx, |s, cx| s.cycle_worktree(step, cx));
-            }
-        })
-        .into_any_element()
-    } else {
-        b.opacity(0.5).into_any_element()
-    }
-}
-
-/// The sidebar's body until Phase 3: the host list goes here.
-// TODO(merge): views::sidebar (Phase 3) replaces this whole column.
-pub fn sidebar_body(cx: &App) -> AnyElement {
-    let _ = cx;
-    div().flex_1().min_h_0().into_any_element()
-}
 
 /// SettingsView.tsx's frame until Phase 6: the nav column (260 px) with
 /// Back, over the whole window.
