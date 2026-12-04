@@ -6,11 +6,15 @@
 //!   localStorage into those two files.
 //! - [`toasts`]: toasts over `kit::toasts` plus Civet's extras.
 //! - [`layout`]: panels, overlays and dialog requests (UI-only store state).
+//! - [`store`]: the daemon mirror and the workspaces (`store.ts`).
+//! - [`floating`]: floating workspaces (`floating.ts`).
 //!
-//! `AppState` (crate::app_state) holds one of each.
+//! [`AppState`](crate::app_state::AppState) holds one of each.
 
+pub mod floating;
 pub mod layout;
 pub mod local_storage;
 pub mod prefs;
 pub mod saved_hosts;
+pub mod store;
 pub mod toasts;

@@ -1,0 +1,612 @@
+//! store.test.ts ports: the state transitions, without a daemon (the
+//! client's connector always fails; the live flow is in `crate::shell_tests`).
+
+use std::sync::{Arc, OnceLock};
+
+use civet_client::error::CmdError;
+use civet_client::events::{
+    AgentAttentionEvent, DaemonEventPayload, DaemonUpgrade, HostState, HostStateEvent, HostTarget,
+    RepoKind, RepoView, TransportChoice,
+};
+use civet_client::hosts::{Connector, Established, ManagerConfig, Progress};
+use civet_proto::{
+    AgentStatus, AgentStatusEvent, AgentStatusSource, Event, PaneId, RepoId, RepoInfo, WorktreeId,
+    WorktreeInfo,
+};
+use futures::future::BoxFuture;
+use gpui::{AppContext as _, Entity, TestAppContext};
+
+use super::*;
+use crate::app_state::AppState;
+use crate::logic::worktree_view::tests::pane;
+use crate::models::prefs::{PrefValues, Prefs};
+use crate::models::saved_hosts::SavedHosts;
+
+/// A connector that never connects.
+pub(crate) struct NoConnector;
+
+impl Connector for NoConnector {
+    fn connect<'a>(
+        &'a self,
+        _target: &'a HostTarget,
+        _choice: TransportChoice,
+        _replace: bool,
+        _progress: Progress,
+    ) -> BoxFuture<'a, Result<Established, CmdError>> {
+        Box::pin(async { Err(CmdError::new("daemonBusy", "busy")) })
+    }
+}
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    })
+}
+
+/// The app state over in-memory prefs and a client that never connects.
+pub(crate) fn app(cx: &mut TestAppContext) -> AppState {
+    cx.update(|cx| {
+        let (client, _events) = Client::new(
+            runtime().handle().clone(),
+            Arc::new(NoConnector),
+            ManagerConfig::default(),
+        );
+        let prefs = cx.new(|_| Prefs::in_memory(PrefValues::default()));
+        let saved = cx.new(|_| SavedHosts::in_memory(Vec::new()));
+        AppState::with_models(
+            client,
+            std::path::Path::new("/nonexistent"),
+            prefs,
+            saved,
+            1280.,
+            cx,
+        )
+    })
+}
+
+pub(crate) fn host_event(state: HostState) -> HostStateEvent {
+    HostStateEvent {
+        host_id: "h".into(),
+        state,
+        transport: None,
+        rtt_ms: None,
+        message: None,
+        upgrade: None,
+        instance_id: None,
+    }
+}
+
+pub(crate) fn wt(id: &str, repo: &str, main: bool) -> WorktreeInfo {
+    WorktreeInfo {
+        id: WorktreeId(id.into()),
+        repo: RepoId(repo.into()),
+        path: format!("/{id}"),
+        branch: Some(id.into()),
+        head: None,
+        is_main: main,
+        locked: false,
+    }
+}
+
+pub(crate) fn repo(id: &str, kind: RepoKind) -> RepoView {
+    RepoView {
+        repo: RepoInfo {
+            id: RepoId(id.into()),
+            name: id.into(),
+            path: format!("/{id}"),
+            default_branch: Some("main".into()),
+        },
+        kind,
+        roots: None,
+    }
+}
+
+fn pane_in(id: u64, worktree: &str) -> Pane {
+    let mut p = pane(id);
+    p.info.worktree = Some(WorktreeId(worktree.into()));
+    p
+}
+
+/// A connected host `h` with repo `r` (worktrees `main`, `a`, `b`) and
+/// panes 1, 2 in `a`.
+fn seeded(cx: &mut TestAppContext) -> (AppState, Entity<Store>) {
+    let state = app(cx);
+    let store = state.store.clone();
+    store.update(cx, |s, cx| {
+        s.on_host_state(host_event(HostState::Connected), cx);
+        s.repos.insert("h".into(), vec![repo("r", RepoKind::Git)]);
+        s.worktrees.insert(
+            wt_key("h", "r"),
+            vec![
+                wt("main", "r", true),
+                wt("a", "r", false),
+                wt("b", "r", false),
+            ],
+        );
+        let panes = s.panes.entry("h".into()).or_default();
+        panes.insert(PaneId(2), pane_in(2, "a"));
+        panes.insert(PaneId(1), pane_in(1, "a"));
+    });
+    (state, store)
+}
+
+/// Lets the client's (failing) calls finish on the tokio runtime and their
+/// replies land. Tests that reach the client call `allow_parking` first.
+pub(crate) fn settle(cx: &mut TestAppContext) {
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+}
+
+fn tab_panes(s: &Store, worktree: &str) -> Vec<Vec<PaneId>> {
+    s.workspaces
+        .get(&ws_key("h", worktree))
+        .map(|w| w.tabs.iter().map(Tab::panes).collect())
+        .unwrap_or_default()
+}
+
+fn toast_titles(state: &AppState, cx: &mut TestAppContext) -> Vec<String> {
+    cx.read(|cx| {
+        state
+            .toaster
+            .toasts
+            .read(cx)
+            .toasts()
+            .iter()
+            .map(|t| t.title.to_string())
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn a_reply_snapshot_never_overwrites_a_newer_status_from_events(cx: &mut TestAppContext) {
+    let (_, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        let mut created = pane_in(5, "a").info;
+        created.status = AgentStatus::Unknown;
+        s.on_daemon_event(
+            DaemonEventPayload {
+                host_id: "h".into(),
+                event: Event::PaneCreated(created.clone()),
+            },
+            cx,
+        );
+        s.on_daemon_event(
+            DaemonEventPayload {
+                host_id: "h".into(),
+                event: Event::AgentStatus(AgentStatusEvent {
+                    pane: PaneId(5),
+                    status: AgentStatus::Running,
+                    previous: AgentStatus::Unknown,
+                    source: AgentStatusSource::Hook,
+                    message: Some("fix the flaky test".into()),
+                    at_ms: 0,
+                }),
+            },
+            cx,
+        );
+        s.add_pane_snapshot("h", created, cx);
+        let p = s.pane("h", PaneId(5)).unwrap();
+        assert_eq!(p.status, AgentStatus::Running);
+        // The first prompt labels the session.
+        assert_eq!(p.prompt.as_deref(), Some("fix the flaky test"));
+    });
+}
+
+#[gpui::test]
+fn shows_the_daemon_upgrade_once_and_offers_a_confirmed_restart(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    let upgrade = DaemonUpgrade {
+        running_version: "0.1.1".into(),
+        available_version: "0.1.2".into(),
+        live_panes: 3,
+    };
+    store.update(cx, |s, cx| {
+        for _ in 0..2 {
+            let mut e = host_event(HostState::Connected);
+            e.upgrade = Some(upgrade.clone());
+            s.on_host_state(e, cx);
+        }
+        assert_eq!(
+            s.upgrade_summary("h").as_deref(),
+            Some("civetd v0.1.1 running · v0.1.2 available · 2 live panes")
+        );
+        s.request_restart_daemon("h", cx);
+    });
+    assert_eq!(
+        toast_titles(&state, cx),
+        ["civetd v0.1.2 is available on h"]
+    );
+    let confirm = cx.read(|cx| state.layout.read(cx).confirm.clone()).unwrap();
+    assert_eq!(confirm.title, "Restart daemon on h?");
+    assert_eq!(
+        confirm.body,
+        "This replaces civetd v0.1.1 on h with v0.1.2. 2 live panes (agents and shells) will be closed and their processes stop. Worktrees and files are not touched."
+    );
+    assert_eq!(confirm.confirm_label, "Restart daemon (closes 2 panes)");
+    assert!(confirm.focus_cancel);
+}
+
+#[gpui::test]
+fn a_daemon_that_restarted_unseen_drops_its_panes(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        let mut e = host_event(HostState::Connected);
+        e.instance_id = Some("one".into());
+        s.on_host_state(e, cx);
+        s.select_worktree("h", "a", cx);
+        assert_eq!(tab_panes(s, "a"), [[PaneId(1)], [PaneId(2)]]);
+        let mut e = host_event(HostState::Connected);
+        e.instance_id = Some("two".into());
+        s.on_host_state(e, cx);
+        assert!(s.panes["h"].is_empty());
+        assert!(tab_panes(s, "a").is_empty());
+        // A new pane 1 of the new daemon gets a tab.
+        s.add_pane_snapshot("h", pane_in(1, "a").info, cx);
+        s.open_pane_in_tab("h", "a", PaneId(1), true, cx);
+        assert_eq!(tab_panes(s, "a"), [[PaneId(1)]]);
+    });
+    settle(cx);
+}
+
+#[gpui::test]
+fn reconnected_toasts_once_back_from_reconnecting(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (state, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        s.on_host_state(host_event(HostState::Reconnecting), cx);
+        s.on_host_state(host_event(HostState::Connected), cx);
+    });
+    settle(cx);
+    assert_eq!(
+        toast_titles(&state, cx)[0],
+        "Reconnected to h · sessions resumed"
+    );
+}
+
+#[gpui::test]
+fn a_busy_incompatible_daemon_is_remembered(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_, store) = seeded(cx);
+    let task = store.update(cx, |s, cx| {
+        s.connect_host(
+            HostTarget::Ssh {
+                destination: " devbox ".into(),
+                port: None,
+                extra_args: vec![],
+            },
+            TransportChoice::Auto,
+            cx,
+        )
+    });
+    settle(cx);
+    let err = cx.foreground_executor().block_test(task).unwrap_err();
+    assert_eq!(err.code, "daemonBusy");
+    store.read_with(cx, |s, _| {
+        let h = s.host("devbox").unwrap();
+        assert_eq!(h.state, HostState::Failed);
+        assert_eq!(h.error_code.as_deref(), Some("daemonBusy"));
+    });
+}
+
+#[gpui::test]
+fn selecting_a_worktree_opens_its_panes_and_tracks_mru(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    cx.update(|cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.collapsed_hosts.insert("h".into(), true);
+                v.collapsed_repos.insert(wt_key("h", "r"), true);
+            })
+        })
+    });
+    store.update(cx, |s, cx| {
+        s.unread.insert(ws_key("h", "a"), AgentStatus::Done);
+        s.select_worktree("h", "a", cx);
+        // First visit: a tab per running pane, by id; the first is active.
+        assert_eq!(tab_panes(s, "a"), [[PaneId(1)], [PaneId(2)]]);
+        let ws = &s.workspaces[&ws_key("h", "a")];
+        assert_eq!(ws.active_tab, Some(ws.tabs[0].id()));
+        assert!(s.unread.is_empty());
+        s.select_worktree("h", "b", cx);
+        s.select_worktree("h", "main", cx);
+        assert_eq!(
+            s.mru,
+            [ws_key("h", "main"), ws_key("h", "b"), ws_key("h", "a")]
+        );
+        s.select_previous_worktree(cx);
+        assert_eq!(s.active_key(), Some(ws_key("h", "b")));
+        s.cycle_worktree(1, cx);
+        assert_eq!(s.active_key(), Some(ws_key("h", "main")));
+        s.cycle_worktree(-1, cx);
+        assert_eq!(s.active_key(), Some(ws_key("h", "b")));
+    });
+    cx.read(|cx| {
+        let p = state.prefs.read(cx).get();
+        assert!(p.collapsed_hosts.is_empty());
+        assert!(p.collapsed_repos.is_empty());
+    });
+}
+
+#[gpui::test]
+fn move_tab_reorders_and_clamps(cx: &mut TestAppContext) {
+    let (_, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        s.select_worktree("h", "a", cx);
+        s.open_file_tab("h", "a", "README.md", false, cx);
+        let key = ws_key("h", "a");
+        let ids: Vec<TabId> = s.workspaces[&key].tabs.iter().map(Tab::id).collect();
+        s.move_tab(&key, ids[0], 99, cx);
+        let after: Vec<TabId> = s.workspaces[&key].tabs.iter().map(Tab::id).collect();
+        assert_eq!(after, [ids[1], ids[2], ids[0]]);
+        s.move_tab(&key, ids[0], 0, cx);
+        let after: Vec<TabId> = s.workspaces[&key].tabs.iter().map(Tab::id).collect();
+        assert_eq!(after, ids);
+    });
+}
+
+#[gpui::test]
+fn files_open_in_tabs_of_their_own_once_each(cx: &mut TestAppContext) {
+    let (_, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        s.select_worktree("h", "a", cx);
+        let key = ws_key("h", "a");
+        // Inserted after the active tab (the first pane tab).
+        s.open_file_tab("h", "a", "src/a.rs", false, cx);
+        s.open_file_tab("h", "a", "src/a.rs", false, cx);
+        let tabs = &s.workspaces[&key].tabs;
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[1].as_file().unwrap().path, "src/a.rs");
+        // A file and its diff are distinct tabs.
+        let diff = DiffTarget {
+            side: DiffSide::Unstaged,
+            old_path: None,
+        };
+        s.open_diff_tab("h", "a", "src/a.rs", diff, false, cx);
+        assert_eq!(s.workspaces[&key].tabs.len(), 4);
+        // Rename and delete follow the Files tab.
+        s.retarget_file_tabs("h", "a", "src", "lib", cx);
+        assert_eq!(
+            s.workspaces[&key].tabs[1].as_file().unwrap().path,
+            "lib/a.rs"
+        );
+        s.close_file_tabs("h", "a", &["lib".into()], cx);
+        let tabs = &s.workspaces[&key].tabs;
+        assert_eq!(tabs.len(), 3);
+        assert!(
+            tabs.iter()
+                .any(|t| t.as_file().is_some_and(|f| f.diff.is_some()))
+        );
+    });
+}
+
+#[gpui::test]
+fn preview_tabs_are_replaced_in_place_until_pinned(cx: &mut TestAppContext) {
+    let (_, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        let key = ws_key("h", "b");
+        s.open_file_tab("h", "b", "one", true, cx);
+        s.open_file_tab("h", "b", "two", true, cx);
+        let paths = |s: &Store| -> Vec<(String, bool)> {
+            s.workspaces[&key]
+                .tabs
+                .iter()
+                .filter_map(Tab::as_file)
+                .map(|f| (f.path.clone(), f.preview))
+                .collect()
+        };
+        assert_eq!(paths(s), [("two".into(), true)]);
+        // A double-click open pins the preview tab.
+        s.open_file_tab("h", "b", "two", false, cx);
+        assert_eq!(paths(s), [("two".into(), false)]);
+        s.open_file_tab("h", "b", "three", true, cx);
+        let id = s.workspaces[&key].active_tab.unwrap();
+        s.pin_tab(&key, id, cx);
+        s.open_file_tab("h", "b", "four", true, cx);
+        assert_eq!(
+            paths(s),
+            [
+                ("two".into(), false),
+                ("three".into(), false),
+                ("four".into(), true)
+            ]
+        );
+        // Closing the active tab activates its left neighbour.
+        let four = s.workspaces[&key].active_tab.unwrap();
+        s.close_tab(&key, four, cx);
+        let ws = &s.workspaces[&key];
+        assert_eq!(ws.active().unwrap().as_file().unwrap().path, "three");
+    });
+}
+
+#[gpui::test]
+fn a_worktree_removed_outside_civet_loses_its_tabs_and_the_selection(cx: &mut TestAppContext) {
+    let (_, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        s.select_worktree("h", "a", cx);
+        s.unread.insert(ws_key("h", "a"), AgentStatus::Done);
+        s.apply_worktree_list(
+            "h",
+            "r",
+            vec![wt("main", "r", true), wt("b", "r", false)],
+            cx,
+        );
+        assert!(!s.workspaces.contains_key(&ws_key("h", "a")));
+        assert!(s.unread.is_empty());
+        assert!(!s.mru.contains(&ws_key("h", "a")));
+        assert_eq!(s.active_key(), Some(ws_key("h", "main")));
+        // Its panes keep running on the host.
+        assert_eq!(s.panes_of_worktree("h", "a").len(), 2);
+    });
+}
+
+#[gpui::test]
+fn a_closed_pane_leaves_every_tab_and_splits_collapse(cx: &mut TestAppContext) {
+    let (_, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        s.select_worktree("h", "a", cx);
+        let key = ws_key("h", "a");
+        // Put pane 2 next to pane 1, then close pane 1.
+        let first = s.workspaces[&key].tabs[0].id();
+        s.update_workspace(
+            &key,
+            |w| {
+                w.tabs.truncate(1);
+                if let Tab::Panes(t) = &mut w.tabs[0] {
+                    t.root = crate::logic::pane_tree::split_leaf(
+                        &t.root,
+                        PaneId(1),
+                        PaneId(2),
+                        crate::logic::pane_tree::SplitDirection::Row,
+                    );
+                    t.focused = PaneId(1);
+                }
+            },
+            cx,
+        );
+        s.on_daemon_event(
+            DaemonEventPayload {
+                host_id: "h".into(),
+                event: Event::PaneClosed { pane: PaneId(1) },
+            },
+            cx,
+        );
+        let tab = s.workspaces[&key].tabs[0].as_panes().unwrap().clone();
+        assert_eq!(tab.id, first);
+        assert_eq!(tab.root.leaves(), [PaneId(2)]);
+        assert_eq!(tab.focused, PaneId(2));
+        assert!(s.pane("h", PaneId(1)).is_none());
+        s.forget_pane("h", PaneId(2), cx);
+        assert!(s.workspaces[&key].tabs.is_empty());
+        assert_eq!(s.workspaces[&key].active_tab, None);
+    });
+}
+
+#[gpui::test]
+fn closing_a_busy_agent_asks_first(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        let p = s.panes.get_mut("h").unwrap().get_mut(&PaneId(1)).unwrap();
+        p.info.status = AgentStatus::Running;
+        p.info.title = "claude".into();
+        s.close_panes("h", vec![PaneId(1), PaneId(2)], cx);
+    });
+    let confirm = cx.read(|cx| state.layout.read(cx).confirm.clone()).unwrap();
+    assert_eq!(confirm.title, "Stop running agent?");
+    assert_eq!(
+        confirm.body,
+        "claude is still working. Closing sends SIGHUP to it."
+    );
+    assert_eq!(confirm.confirm_label, "Close anyway");
+}
+
+#[gpui::test]
+fn attention_marks_unread_and_toasts(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        s.select_worktree("h", "main", cx);
+        s.on_agent_attention(
+            AgentAttentionEvent {
+                host_id: "h".into(),
+                pane: PaneId(7),
+                status: AgentStatus::Done,
+                previous: AgentStatus::Running,
+                title: String::new(),
+                worktree: Some("a".into()),
+                message: None,
+            },
+            cx,
+        );
+        assert_eq!(s.unread.get(&ws_key("h", "a")), Some(&AgentStatus::Done));
+    });
+    assert_eq!(toast_titles(&state, cx), ["Pane 7"]);
+    cx.read(|cx| {
+        let t = &state.toaster.toasts.read(cx).toasts()[0];
+        assert_eq!(t.body.as_deref(), Some("Agent finished"));
+        let extra = &state.toaster.extras.read(cx).map[&t.id];
+        assert_eq!(extra.attention, Some(AgentStatus::Done));
+        assert_eq!(extra.target.as_ref().unwrap().pane, PaneId(7));
+    });
+}
+
+#[gpui::test]
+fn archiving_the_selected_worktree_selects_the_main_one(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        s.select_worktree("h", "b", cx);
+        s.set_worktree_archived("h", "b", true, cx);
+        assert_eq!(s.active_key(), Some(ws_key("h", "main")));
+        // Archived worktrees are skipped by ⌥↑ / ⌥↓.
+        let visible: Vec<String> = s
+            .all_worktrees(true, cx)
+            .into_iter()
+            .map(|(_, w)| w.id.0)
+            .collect();
+        assert_eq!(visible, ["main", "a"]);
+    });
+    cx.read(|cx| {
+        assert!(
+            state
+                .prefs
+                .read(cx)
+                .get()
+                .archived_worktrees
+                .contains_key(&ws_key("h", "b"))
+        );
+    });
+}
+
+#[gpui::test]
+fn a_folder_project_has_no_worktrees(cx: &mut TestAppContext) {
+    let (_, store) = seeded(cx);
+    let task = store.update(cx, |s, cx| {
+        s.repos
+            .get_mut("h")
+            .unwrap()
+            .push(repo("f", RepoKind::Folder));
+        s.worktrees
+            .insert(wt_key("h", "f"), vec![wt("froot", "f", true)]);
+        assert!(s.is_folder_worktree("h", "froot"));
+        assert!(!s.is_folder_worktree("h", "a"));
+        s.create_worktree_with_steps(
+            CreateWorktree {
+                host_id: "h".into(),
+                repo: "f".into(),
+                branch: "x".into(),
+                base: None,
+                steps: vec![],
+                prompt: String::new(),
+                setup: false,
+                auto_branch: false,
+            },
+            cx,
+        )
+    });
+    let err = cx.foreground_executor().block_test(task).unwrap_err();
+    assert_eq!(err.message, "Folders and workspaces have no worktrees");
+}
+
+#[gpui::test]
+fn disconnect_forgets_the_host_and_shows_the_connect_screen(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (state, store) = seeded(cx);
+    let task = store.update(cx, |s, cx| {
+        s.select_worktree("h", "a", cx);
+        s.disconnect_host("h", cx)
+    });
+    settle(cx);
+    cx.foreground_executor().block_test(task);
+    settle(cx);
+    store.read_with(cx, |s, _| {
+        assert!(s.hosts.is_empty());
+        assert!(s.active.is_none());
+    });
+    assert!(cx.read(|cx| state.layout.read(cx).show_connect));
+}

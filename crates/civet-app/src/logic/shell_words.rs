@@ -76,9 +76,98 @@ pub fn split_shell_words(input: &str) -> Result<Vec<String>, ShellWordsError> {
     Ok(words)
 }
 
+/// A command line the user typed, parsed (store.ts `ParsedCommand`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCommand {
+    pub command: civet_proto::CommandSpec,
+    pub env: Vec<(String, String)>,
+}
+
+/// A `NAME=value` word (`^[A-Za-z_][A-Za-z0-9_]*=`).
+fn env_word(word: &str) -> Option<(String, String)> {
+    let (name, value) = word.split_once('=')?;
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    let ok = (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    ok.then(|| (name.to_owned(), value.to_owned()))
+}
+
+/// `parseCommand`: "claude --model opus". Leading `NAME=value` words become
+/// the pane's environment, as in a shell ("FOO=1 claude"): the daemon execs
+/// the program directly, so they would otherwise be taken as the program.
+/// None without a program (or with an unterminated quote).
+pub fn parse_command(line: &str) -> Option<ParsedCommand> {
+    let words = split_shell_words(line).ok()?;
+    let mut env = Vec::new();
+    let mut rest = words.into_iter().peekable();
+    while let Some(pair) = rest.peek().and_then(|w| env_word(w)) {
+        env.push(pair);
+        rest.next();
+    }
+    let program = rest.next()?;
+    Some(ParsedCommand {
+        command: civet_proto::CommandSpec {
+            program,
+            args: rest.collect(),
+        },
+        env,
+    })
+}
+
+/// The agent hint for a command (`agentOf`): its program name, or `kind`
+/// when the program is some other launcher (`npx @openai/codex`), so the tab
+/// still gets the agent's name and logo.
+pub fn agent_of(cmd: &civet_proto::CommandSpec, kind: Option<&str>) -> Option<String> {
+    let program = cmd
+        .program
+        .rsplit('/')
+        .next()
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned);
+    match kind {
+        Some(k) if !matches!(program.as_deref(), Some("claude" | "codex")) => Some(k.to_owned()),
+        _ => program,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leading_env_words_become_the_pane_env() {
+        let p = parse_command("CODE_MODE=1 MSG='a b' claude --model opus 'x=1 is wrong'").unwrap();
+        assert_eq!(
+            p.env,
+            vec![
+                ("CODE_MODE".to_owned(), "1".to_owned()),
+                ("MSG".to_owned(), "a b".to_owned())
+            ]
+        );
+        assert_eq!(p.command.program, "claude");
+        assert_eq!(p.command.args, ["--model", "opus", "x=1 is wrong"]);
+        assert_eq!(parse_command("FOO=1"), None);
+        assert_eq!(parse_command("   "), None);
+        assert_eq!(parse_command("1X=2 run").unwrap().command.program, "1X=2");
+    }
+
+    #[test]
+    fn agent_of_names_launchers_after_the_agent() {
+        let spec = |p: &str| civet_proto::CommandSpec {
+            program: p.into(),
+            args: vec![],
+        };
+        assert_eq!(
+            agent_of(&spec("/usr/bin/claude"), Some("codex")).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            agent_of(&spec("npx"), Some("codex")).as_deref(),
+            Some("codex")
+        );
+        assert_eq!(agent_of(&spec("aider"), None).as_deref(), Some("aider"));
+    }
 
     fn split(s: &str) -> Vec<String> {
         split_shell_words(s).unwrap()

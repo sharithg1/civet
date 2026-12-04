@@ -64,13 +64,8 @@ impl Toaster {
     }
 
     /// An info toast (no dot, plain title).
-    pub fn info(
-        &self,
-        cx: &mut App,
-        title: impl Into<gpui::SharedString>,
-        ttl: Duration,
-    ) -> ToastId {
-        self.push(cx, NewToast::info(title), Some(ttl))
+    pub fn info(&self, cx: &mut App, title: impl Into<gpui::SharedString>, ttl: Duration) {
+        self.push(cx, NewToast::info(title), Some(ttl));
     }
 
     /// `reportError(title, err)`: logged, then an error toast with the
@@ -80,14 +75,14 @@ impl Toaster {
         cx: &mut App,
         title: impl Into<gpui::SharedString>,
         err: &dyn std::fmt::Display,
-    ) -> ToastId {
+    ) {
         let title = title.into();
         tracing::error!("[civet] {title}: {err}");
         self.push(
             cx,
             NewToast::error(title).body(err.to_string()),
             Some(ERROR_TTL),
-        )
+        );
     }
 
     /// A toast with Civet's extras (attention status, target).

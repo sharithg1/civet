@@ -146,7 +146,9 @@ impl Client {
     pub fn call<T, F, Fut>(
         &self,
         f: F,
-    ) -> impl std::future::Future<Output = Result<T, civet_client::error::CmdError>> + 'static
+    ) -> impl std::future::Future<Output = Result<T, civet_client::error::CmdError>>
+    + 'static
+    + use<T, F, Fut>
     where
         F: FnOnce(HostManager) -> Fut,
         Fut:

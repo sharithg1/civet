@@ -1,0 +1,619 @@
+//! Selecting worktrees, their tabs (panes, files, diffs, previews), splits
+//! and closing panes.
+
+use std::rc::Rc;
+
+use civet_client::error::CmdError;
+use civet_proto::{AgentStatus, KillSignal, PaneId, PaneInfo, SpawnPaneRequest, WorktreeId};
+use gpui::{Context, Task};
+
+use super::{
+    DEFAULT_SPAWN_SIZE, DiffTarget, FileTab, PaneTab, Store, Tab, TabId, Workspace, gone, on_host,
+    surviving_active, ws_key, wt_key,
+};
+use crate::logic::pane_tree::{SplitDirection, leaf, split_leaf};
+use crate::models::layout::{ConfirmRequest, WorktreeRef};
+
+/// How many worktrees the MRU keeps.
+pub const MRU_MAX: usize = 50;
+
+/// `path` is `root` or inside it (worktree-relative paths).
+fn is_under(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_busy_agent(p: Option<&super::Pane>) -> bool {
+    p.is_some_and(|p| {
+        !p.exited && matches!(p.status, AgentStatus::Running | AgentStatus::NeedsInput)
+    })
+}
+
+impl Store {
+    /// `selectWorktree`: reveals it in the sidebar, clears its unread
+    /// badge, stamps `seen` (and the one left), moves it to the front of
+    /// the MRU, closes the switcher and the stats view. On a first visit a
+    /// tab opens for every pane already running there.
+    pub fn select_worktree(&mut self, host_id: &str, worktree: &str, cx: &mut Context<Self>) {
+        let key = ws_key(host_id, worktree);
+        self.reveal_worktree(host_id, worktree, cx);
+        self.unread.remove(&key);
+        let now = crate::logic::worktree_view::now_ms();
+        if let Some(prev) = self.active_key()
+            && prev != key
+        {
+            self.seen.insert(prev, now);
+        }
+        self.seen.insert(key.clone(), now);
+        self.mru.retain(|k| k != &key);
+        self.mru.insert(0, key.clone());
+        self.mru.truncate(MRU_MAX);
+        self.active = Some(WorktreeRef {
+            host_id: host_id.to_owned(),
+            worktree: worktree.to_owned(),
+        });
+        self.layout.update(cx, |l, cx| {
+            l.set_switcher_open(false, cx);
+            l.set_stats_open(false, cx);
+        });
+        cx.notify();
+
+        if self.workspaces.get(&key).is_none_or(|w| w.tabs.is_empty()) {
+            let panes: Vec<PaneId> = self
+                .panes_of_worktree(host_id, worktree)
+                .iter()
+                .map(|p| p.id)
+                .collect();
+            for p in panes {
+                self.open_pane_in_tab(host_id, worktree, p, false, cx);
+            }
+            let first = self
+                .workspaces
+                .get(&key)
+                .and_then(|w| w.tabs.first())
+                .map(Tab::id);
+            if let Some(first) = first {
+                self.update_workspace(&key, |w| w.active_tab = Some(first), cx);
+            }
+        }
+    }
+
+    /// Expands the sidebar host and project holding a worktree.
+    fn reveal_worktree(&mut self, host_id: &str, worktree: &str, cx: &mut Context<Self>) {
+        let repo = self
+            .worktree_info(host_id, worktree)
+            .map(|(r, _)| r.repo.id.0.clone());
+        let repo_key = repo.map(|r| wt_key(host_id, &r));
+        let p = self.prefs.read(cx).get();
+        let host_collapsed = p.collapsed_hosts.get(host_id).copied().unwrap_or(false);
+        let repo_collapsed = repo_key
+            .as_ref()
+            .is_some_and(|k| p.collapsed_repos.get(k).copied().unwrap_or(false));
+        if host_collapsed || repo_collapsed {
+            let host_id = host_id.to_owned();
+            self.prefs.update(cx, |p, cx| {
+                p.update(cx, |v| {
+                    v.collapsed_hosts.remove(&host_id);
+                    if let Some(k) = &repo_key {
+                        v.collapsed_repos.remove(k);
+                    }
+                })
+            });
+        }
+    }
+
+    /// `findTabOfPane`: (wsKey, tab) of the tab holding a pane.
+    pub fn find_tab_of_pane(&self, host_id: &str, pane: PaneId) -> Option<(String, &PaneTab)> {
+        self.workspaces
+            .iter()
+            .filter(|(k, _)| on_host(k, host_id))
+            .find_map(|(k, ws)| {
+                ws.tabs
+                    .iter()
+                    .filter_map(Tab::as_panes)
+                    .find(|t| t.root.contains(pane))
+                    .map(|t| (k.clone(), t))
+            })
+    }
+
+    /// `openPaneInTab`: activates the pane's tab (`activate`), else opens
+    /// a tab for it (active unless `activate` is false and one is).
+    pub fn open_pane_in_tab(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        pane: PaneId,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((key, tab)) = self.find_tab_of_pane(host_id, pane) {
+            if activate {
+                let id = tab.id;
+                self.update_workspace(&key, |w| w.active_tab = Some(id), cx);
+            }
+            return;
+        }
+        let id = self.next_tab_id();
+        self.update_workspace(
+            &ws_key(host_id, worktree),
+            |w| {
+                w.tabs.push(Tab::Panes(PaneTab {
+                    id,
+                    root: leaf(pane),
+                    focused: pane,
+                }));
+                if activate || w.active_tab.is_none() {
+                    w.active_tab = Some(id);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// `openViewTab`: a tab already showing it is activated (and pinned
+    /// unless `preview`); else a preview replaces the worktree's preview
+    /// tab, anything else is inserted right after the active tab.
+    fn open_view_tab(
+        &mut self,
+        key: &str,
+        matches: impl Fn(&FileTab) -> bool,
+        path: String,
+        diff: Option<DiffTarget>,
+        preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_tab_id();
+        self.update_workspace(
+            key,
+            |w| {
+                if let Some(existing) = w
+                    .tabs
+                    .iter_mut()
+                    .filter_map(|t| match t {
+                        Tab::File(f) if matches(f) => Some(f),
+                        _ => None,
+                    })
+                    .next()
+                {
+                    if !preview {
+                        existing.preview = false;
+                    }
+                    w.active_tab = Some(existing.id);
+                    return;
+                }
+                let opened = Tab::File(FileTab {
+                    id,
+                    path,
+                    diff,
+                    preview,
+                });
+                let old = preview
+                    .then(|| {
+                        w.tabs
+                            .iter()
+                            .position(|t| t.as_file().is_some_and(|f| f.preview))
+                    })
+                    .flatten();
+                match old {
+                    Some(i) => w.tabs[i] = opened,
+                    None => {
+                        let at = w
+                            .tabs
+                            .iter()
+                            .position(|t| Some(t.id()) == w.active_tab)
+                            .map_or(w.tabs.len(), |i| i + 1);
+                        w.tabs.insert(at, opened);
+                    }
+                }
+                w.active_tab = Some(id);
+            },
+            cx,
+        );
+    }
+
+    /// `openFileTab`.
+    pub fn open_file_tab(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        path: &str,
+        preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let p = path.to_owned();
+        self.open_view_tab(
+            &ws_key(host_id, worktree),
+            move |t| t.path == p && t.diff.is_none(),
+            path.to_owned(),
+            None,
+            preview,
+            cx,
+        );
+    }
+
+    /// `openDiffTab`: one per file and side.
+    pub fn open_diff_tab(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        path: &str,
+        diff: DiffTarget,
+        preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (p, side) = (path.to_owned(), diff.side);
+        self.open_view_tab(
+            &ws_key(host_id, worktree),
+            move |t| t.path == p && t.diff.as_ref().is_some_and(|d| d.side == side),
+            path.to_owned(),
+            Some(diff),
+            preview,
+            cx,
+        );
+    }
+
+    /// `pinTab`: the next single-click open no longer replaces it.
+    pub fn pin_tab(&mut self, key: &str, tab: TabId, cx: &mut Context<Self>) {
+        self.update_workspace(
+            key,
+            |w| {
+                for t in &mut w.tabs {
+                    if let Tab::File(f) = t
+                        && f.id == tab
+                    {
+                        f.preview = false;
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    /// `retargetFileTabs`: file tabs (not diffs) of `from` and anything
+    /// under it now show the file at `to` (a rename / move).
+    pub fn retarget_file_tabs(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        from: &str,
+        to: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ws_key(host_id, worktree);
+        if !self.workspaces.contains_key(&key) {
+            return;
+        }
+        self.update_workspace(
+            &key,
+            |w| {
+                for t in &mut w.tabs {
+                    if let Tab::File(f) = t
+                        && f.diff.is_none()
+                        && is_under(&f.path, from)
+                    {
+                        f.path = format!("{to}{}", &f.path[from.len()..]);
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    /// `closeFileTabs`: the file tabs (not diffs) of `paths` and anything
+    /// under them (deleted in the Files tab).
+    pub fn close_file_tabs(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        paths: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let key = ws_key(host_id, worktree);
+        let Some(ws) = self.workspaces.get(&key) else {
+            return;
+        };
+        let tabs: Vec<Tab> = ws
+            .tabs
+            .iter()
+            .filter(|t| {
+                !t.as_file()
+                    .is_some_and(|f| f.diff.is_none() && paths.iter().any(|p| is_under(&f.path, p)))
+            })
+            .cloned()
+            .collect();
+        if tabs.len() == ws.tabs.len() {
+            return;
+        }
+        let active = surviving_active(&ws.tabs, &tabs, ws.active_tab);
+        self.update_workspace(
+            &key,
+            |w| {
+                *w = Workspace {
+                    tabs,
+                    active_tab: active,
+                }
+            },
+            cx,
+        );
+    }
+
+    /// `revealPane`: jump to a pane from a toast / notification.
+    pub fn reveal_pane(
+        &mut self,
+        host_id: &str,
+        worktree: Option<&str>,
+        pane: PaneId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(worktree) = worktree else { return };
+        self.select_worktree(host_id, worktree, cx);
+        self.open_pane_in_tab(host_id, worktree, pane, true, cx);
+        self.focus_pane(host_id, pane, cx);
+    }
+
+    /// `activateTab` (closes the stats view).
+    pub fn activate_tab(&mut self, key: &str, tab: TabId, cx: &mut Context<Self>) {
+        self.layout.update(cx, |l, cx| l.set_stats_open(false, cx));
+        self.update_workspace(key, |w| w.active_tab = Some(tab), cx);
+    }
+
+    /// `moveTab`: reorders a tab (tab-strip drag); `to` is clamped.
+    pub fn move_tab(&mut self, key: &str, tab: TabId, to: usize, cx: &mut Context<Self>) {
+        self.update_workspace(
+            key,
+            |w| {
+                let Some(from) = w.tabs.iter().position(|t| t.id() == tab) else {
+                    return;
+                };
+                let to = to.min(w.tabs.len().saturating_sub(1));
+                if from != to {
+                    let t = w.tabs.remove(from);
+                    w.tabs.insert(to, t);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// `focusPane`: the focused leaf of the pane's tab.
+    pub fn focus_pane(&mut self, host_id: &str, pane: PaneId, cx: &mut Context<Self>) {
+        let Some((key, tab)) = self.find_tab_of_pane(host_id, pane) else {
+            return;
+        };
+        if tab.focused == pane {
+            return;
+        }
+        let id = tab.id;
+        self.update_workspace(
+            &key,
+            |w| {
+                for t in &mut w.tabs {
+                    if let Tab::Panes(pt) = t
+                        && pt.id == id
+                    {
+                        pt.focused = pane;
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    /// `activateTabIndex` (⌥1…⌥9): the n-th tab of the active worktree.
+    pub fn activate_tab_index(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(key) = self.active_key() else { return };
+        let tab = self
+            .workspaces
+            .get(&key)
+            .and_then(|w| w.tabs.get(i))
+            .map(Tab::id);
+        if let Some(tab) = tab {
+            self.activate_tab(&key, tab, cx);
+        }
+    }
+
+    /// `spawnShell`: a shell in the worktree (in `cwd`, else its root).
+    fn spawn_shell(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        cwd: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<PaneInfo, CmdError>> {
+        let cwd = cwd.or_else(|| self.worktree(host_id, worktree).map(|w| w.path.clone()));
+        let req = SpawnPaneRequest {
+            worktree: Some(WorktreeId::from(worktree)),
+            cwd,
+            command: None,
+            env: Vec::new(),
+            size: DEFAULT_SPAWN_SIZE,
+            title: None,
+            agent: None,
+        };
+        let h = host_id.to_owned();
+        let call = self
+            .client
+            .call(move |m| async move { m.spawn_pane(&h, req).await });
+        let host_id = host_id.to_owned();
+        cx.spawn(async move |this, cx| {
+            let pane = call.await?;
+            this.update(cx, |s, cx| s.add_pane_snapshot(&host_id, pane.clone(), cx))
+                .map_err(gone)?;
+            Ok(pane)
+        })
+    }
+
+    /// `newTerminalTab` (⌘T / ⌥T): a shell tab in the worktree.
+    pub fn new_terminal_tab(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        cwd: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        if self.is_removing(host_id, worktree) {
+            return Task::ready(());
+        }
+        let spawn = self.spawn_shell(host_id, worktree, cwd, cx);
+        let (host_id, worktree) = (host_id.to_owned(), worktree.to_owned());
+        cx.spawn(async move |this, cx| {
+            let result = spawn.await;
+            let _ = this.update(cx, |s, cx| match result {
+                Ok(pane) => s.open_pane_in_tab(&host_id, &worktree, pane.id, true, cx),
+                Err(err) => s.toaster.error(cx, "Could not open a terminal", &err),
+            });
+        })
+    }
+
+    /// `splitFocused` (⌘D / ⇧⌘D): a shell next to the focused pane; on a
+    /// file tab, a terminal tab.
+    pub fn split_focused(&mut self, dir: SplitDirection, cx: &mut Context<Self>) -> Task<()> {
+        let Some(active) = self.active.clone() else {
+            return Task::ready(());
+        };
+        if self.is_removing(&active.host_id, &active.worktree) {
+            return Task::ready(());
+        }
+        let key = ws_key(&active.host_id, &active.worktree);
+        let tab = self
+            .workspaces
+            .get(&key)
+            .and_then(Workspace::active)
+            .and_then(Tab::as_panes)
+            .map(|t| t.id);
+        let Some(tab) = tab else {
+            return self.new_terminal_tab(&active.host_id, &active.worktree, None, cx);
+        };
+        let spawn = self.spawn_shell(&active.host_id, &active.worktree, None, cx);
+        cx.spawn(async move |this, cx| {
+            let result = spawn.await;
+            let _ = this.update(cx, |s, cx| match result {
+                Ok(pane) => s.update_workspace(
+                    &key,
+                    |w| {
+                        for t in &mut w.tabs {
+                            if let Tab::Panes(pt) = t
+                                && pt.id == tab
+                            {
+                                pt.root = split_leaf(&pt.root, pt.focused, pane.id, dir);
+                                pt.focused = pane.id;
+                            }
+                        }
+                    },
+                    cx,
+                ),
+                Err(err) => s.toaster.error(cx, "Could not split the pane", &err),
+            });
+        })
+    }
+
+    /// `closePanes`: kills panes (hangup), asking first when one is an
+    /// agent still working (unless the prefs say not to).
+    pub fn close_panes(&mut self, host_id: &str, panes: Vec<PaneId>, cx: &mut Context<Self>) {
+        let busy: Vec<PaneId> = panes
+            .iter()
+            .copied()
+            .filter(|p| is_busy_agent(self.pane(host_id, *p)))
+            .collect();
+        if busy.is_empty() || !self.prefs.read(cx).get().confirm_close_running {
+            self.kill_panes(host_id, &panes, cx);
+            return;
+        }
+        let titles: Vec<String> = busy
+            .iter()
+            .map(|p| {
+                self.pane(host_id, *p)
+                    .map(|i| i.title.clone())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| format!("pane {}", p.0))
+            })
+            .collect();
+        let host = host_id.to_owned();
+        let req = ConfirmRequest {
+            title: "Stop running agent?".into(),
+            body: format!(
+                "{} is still working. Closing sends SIGHUP to it.",
+                titles.join(", ")
+            ),
+            confirm_label: "Close anyway".into(),
+            on_confirm: Rc::new(move |_, cx| {
+                if let Some(store) = crate::app_state::AppState::try_store(cx) {
+                    store.update(cx, |s, cx| s.kill_panes(&host, &panes, cx));
+                }
+            }),
+            focus_cancel: false,
+            safe: false,
+        };
+        self.layout.update(cx, |l, cx| l.set_confirm(Some(req), cx));
+    }
+
+    /// Kills panes and drops them (a pane already gone on the daemon is
+    /// dropped too).
+    pub fn kill_panes(&mut self, host_id: &str, panes: &[PaneId], cx: &mut Context<Self>) {
+        for &pane in panes {
+            let h = host_id.to_owned();
+            let call = self.client.call(move |m| async move {
+                m.kill_pane(&h, pane, Some(KillSignal::Hangup)).await
+            });
+            let host_id = host_id.to_owned();
+            cx.spawn(async move |this, cx| {
+                let result = call.await;
+                let _ = this.update(cx, |s, cx| match result {
+                    Ok(()) => s.remove_pane_everywhere(&host_id, pane, cx),
+                    Err(e) if e.code == "notFound" => s.remove_pane_everywhere(&host_id, pane, cx),
+                    Err(e) => s.toaster.error(cx, "Could not close the pane", &e),
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// `closeTab`: a pane tab closes its panes; a file tab just closes.
+    pub fn close_tab(&mut self, key: &str, tab: TabId, cx: &mut Context<Self>) {
+        let host_id = super::split_key(key).0.to_owned();
+        let Some(t) = self.workspaces.get(key).and_then(|w| w.tab(tab)) else {
+            return;
+        };
+        if let Tab::Panes(pt) = t {
+            let leaves = pt.root.leaves();
+            self.close_panes(&host_id, leaves, cx);
+            return;
+        }
+        self.update_workspace(
+            key,
+            |w| {
+                let before = std::mem::take(&mut w.tabs);
+                let after: Vec<Tab> = before.iter().filter(|t| t.id() != tab).cloned().collect();
+                w.active_tab = surviving_active(&before, &after, w.active_tab);
+                w.tabs = after;
+            },
+            cx,
+        );
+    }
+
+    /// ⌘W: the focused pane of the active tab, or the file tab.
+    pub fn close_focused(&mut self, cx: &mut Context<Self>) {
+        let Some(a) = self.active.clone() else { return };
+        let key = ws_key(&a.host_id, &a.worktree);
+        let Some(tab) = self.workspaces.get(&key).and_then(Workspace::active) else {
+            return;
+        };
+        match tab {
+            Tab::Panes(pt) => {
+                let p = pt.focused;
+                self.close_panes(&a.host_id, vec![p], cx);
+            }
+            Tab::File(f) => {
+                let id = f.id;
+                self.close_tab(&key, id, cx);
+            }
+        }
+    }
+
+    /// Removes a pane locally (tests and the pane view's exit handling).
+    pub fn forget_pane(&mut self, host_id: &str, pane: PaneId, cx: &mut Context<Self>) {
+        self.remove_pane_everywhere(host_id, pane, cx);
+    }
+}

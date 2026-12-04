@@ -17,6 +17,8 @@ anyhow.workspace = true
 civet-client.workspace = true
 civet-proto.workspace = true
 civet-term.workspace = true
+# TransportKind (the link a host uses), not re-exported by civet-client.
+civet-transport.workspace = true
 civetd.workspace = true
 futures.workspace = true
 gpui.workspace = true
@@ -49,7 +51,6 @@ gpui = { workspace = true, features = ["test-support"] }
 kit = { git = "https://github.com/sharithg1/kit", rev = "185ba5d8936c7ed2fd15b71f738fa7c5457c8088" }
 # The in-process daemon for the live-pane tests.
 civetd = { workspace = true, features = ["server"] }
-civet-transport.workspace = true
 tempfile.workspace = true
 
 [lints]

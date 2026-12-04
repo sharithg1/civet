@@ -14,6 +14,7 @@
 
 pub mod actions;
 pub mod app;
+pub mod app_state;
 pub mod assets;
 #[cfg(feature = "screenshot")]
 pub mod bench;
