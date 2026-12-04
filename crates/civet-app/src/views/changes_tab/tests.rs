@@ -838,6 +838,42 @@ fn update_from_main_shows_while_behind_and_recommends(cx: &mut TestAppContext) {
     cx.update(|cx| assert_eq!(update_menu("h", "/m", cx), None));
 }
 
+/// The sidebar reads lifecycle and busy state through its stubs.
+#[gpui::test]
+fn the_sidebar_reads_the_lifecycle_and_busy_state(cx: &mut TestAppContext) {
+    use crate::views::sidebar::stubs;
+    let (_state, models, _fake, _st) = world(cx);
+    cx.update(|cx| {
+        assert_eq!(stubs::worktree_lifecycle("h", "r", "/w", cx), None);
+        assert!(!stubs::changes_busy(&ws_key("h", "/w"), cx));
+        models.lifecycle.update(cx, |life, _| {
+            life.by_repo.insert(
+                wt_key("h", "r"),
+                repo_life(vec![with(life_of("/w"), |l| {
+                    l.ahead = 2;
+                    l.behind = 1;
+                })]),
+            );
+        });
+        models.changes.update(cx, |c, _| {
+            c.busy.insert(ws_key("h", "/w"), "Pushing…".into());
+        });
+        assert_eq!(
+            stubs::worktree_lifecycle("h", "r", "/w", cx),
+            Some(stubs::WorktreeLifecycle {
+                base: Some("origin/main".into()),
+                ahead: 2,
+                behind: 1,
+            })
+        );
+        assert!(stubs::changes_busy(&ws_key("h", "/w"), cx));
+        assert_eq!(
+            stubs::ahead_behind_title(2, 1, "origin/main"),
+            "2 ahead of, 1 behind origin/main"
+        );
+    });
+}
+
 fn life_of(w: &str) -> civet_proto::WorktreeLifecycle {
     life(w)
 }

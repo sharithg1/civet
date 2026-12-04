@@ -3,8 +3,11 @@
 //! reports "nothing to show") until its owner's model is merged; the views
 //! call these and nothing else, so wiring one up is a change here only.
 
-use civet_proto::{PaneId, PromptTrigger};
+use civet_proto::{PaneId, PromptTrigger, UpdateStrategy};
 use gpui::App;
+
+use crate::models::changes::try_git_models;
+use crate::models::lifecycle;
 
 // ── Prompts (Phase 6: state/prompts.ts → models::prompts) ──────────────────
 
@@ -88,66 +91,52 @@ pub fn worktree_spend(host_id: &str, worktree: &str, cx: &App) -> Option<String>
 pub struct WorktreeLifecycle {
     /// The branch it is compared with (`life.base`).
     pub base: Option<String>,
-    pub ahead: u32,
-    pub behind: u32,
+    pub ahead: u64,
+    pub behind: u64,
 }
 
 /// `useLifecycleSupported`: the daemon reports worktree lifecycles.
-// TODO(merge): Phase 5/6 — `models::lifecycle::supported(host, cx)`.
 pub fn lifecycle_supported(host_id: &str, cx: &App) -> bool {
-    let _ = (host_id, cx);
-    false
+    lifecycle::supported(host_id, cx)
 }
 
 /// `useWorktreeLifecycle`.
-// TODO(merge): Phase 5/6 — `lifecycle.read(cx).worktree(host, repo, wt)`;
-// polling starts with `useRepoLifecycle` (see `watch_repo_lifecycle`).
+// Polling starts with `useRepoLifecycle` (see `watch_repo_lifecycle`).
 pub fn worktree_lifecycle(
     host_id: &str,
     repo: &str,
     worktree: &str,
     cx: &App,
 ) -> Option<WorktreeLifecycle> {
-    let _ = (host_id, repo, worktree, cx);
-    None
+    lifecycle::position(host_id, repo, worktree, cx).map(|p| WorktreeLifecycle {
+        base: p.base,
+        ahead: p.ahead,
+        behind: p.behind,
+    })
 }
 
 /// `useRepoLifecycle(host, repo, connected)`: poll ahead / behind while the
 /// project shows.
-// TODO(merge): Phase 5/6 — `models::lifecycle::watch_repo(host, repo, cx)`.
+// Why `connected` is unused: the shared watch polls only while connected.
 pub fn watch_repo_lifecycle(host_id: &str, repo: &str, connected: bool, cx: &mut App) {
-    let _ = (host_id, repo, connected, cx);
+    let _ = connected;
+    lifecycle::watch_repo(host_id, repo, cx);
 }
 
 /// `useStaleCount`: worktrees of a project that look stale (merged, remote
 /// branch gone, PR merged / closed); the project's Clean up button.
-// TODO(merge): Phase 5/6 — `models::lifecycle::stale_count(host, repo, cx)`.
 pub fn stale_count(host_id: &str, repo: &str, cx: &App) -> usize {
-    let _ = (host_id, repo, cx);
-    0
+    lifecycle::stale_count(host_id, repo, cx)
 }
 
 /// `aheadBehindTitle`: "3 ahead of, 1 behind main".
-// TODO(merge): Phase 5/6 — `models::lifecycle::ahead_behind_title` (same text).
-pub fn ahead_behind_title(ahead: u32, behind: u32, base: &str) -> String {
-    if ahead == 0 && behind == 0 {
-        return format!("Even with {base}");
-    }
-    let mut parts = Vec::new();
-    if ahead > 0 {
-        parts.push(format!("{ahead} ahead of"));
-    }
-    if behind > 0 {
-        parts.push(format!("{behind} behind"));
-    }
-    format!("{} {base}", parts.join(", "))
+pub fn ahead_behind_title(ahead: u64, behind: u64, base: &str) -> String {
+    lifecycle::ahead_behind_title(ahead, behind, base)
 }
 
 /// "Clean up worktrees…" (`useLifecycle.setState({ cleanup })`).
-// TODO(merge): Phase 6 — `views::cleanup_worktrees_dialog` /
-// `lifecycle.update(cx, |l, cx| l.open_cleanup(host, repo, cx))`.
 pub fn open_cleanup(host_id: &str, repo: &str, cx: &mut App) {
-    let _ = (host_id, repo, cx);
+    lifecycle::open_cleanup(host_id, repo, cx);
 }
 
 /// How "Update from main" updates (`updateFromMain`'s mode).
@@ -158,18 +147,19 @@ pub enum UpdateMode {
 }
 
 /// "Rebase onto main" / "Merge main".
-// TODO(merge): Phase 6 — `models::lifecycle::update_from_main(host, wt, mode, cx)`.
 pub fn update_from_main(host_id: &str, worktree: &str, mode: UpdateMode, cx: &mut App) {
-    let _ = (host_id, worktree, mode, cx);
+    let strategy = match mode {
+        UpdateMode::Rebase => UpdateStrategy::Rebase,
+        UpdateMode::Merge => UpdateStrategy::Merge,
+    };
+    lifecycle::update_from_main(host_id, worktree, strategy, cx).detach();
 }
 
 // ── Changes (Phase 5: state/changes.ts → models::changes) ──────────────────
 
 /// A git action is running in the worktree (`useChanges(c => c.busy[key])`).
-// TODO(merge): Phase 5 — `changes.read(cx).busy.contains_key(key)`.
 pub fn changes_busy(key: &str, cx: &App) -> bool {
-    let _ = (key, cx);
-    false
+    try_git_models(cx).is_some_and(|m| m.changes.read(cx).busy.contains_key(key))
 }
 
 // ── Templates (Phase 6: state/templates.ts → models::templates) ────────────
