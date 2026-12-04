@@ -8,6 +8,7 @@
 //! - [`terminal`]: the terminal (records → civet-term mirror → GPUI element).
 //! - [`actions`] / [`keymap`]: every action and key binding.
 //! - [`theme`] / [`assets`]: colours, type scale, fonts, icons.
+//! - [`logic`] / [`views`]: the ported `lib/*.ts` logic and content views.
 //! - [`spike`]: the Phase 0 window (one live pane), replaced in Phase 1.
 //! - [`updater`] / [`models::updates`]: in-app updates on `kit::updater`;
 //!   [`notifications`]: native notifications; [`bundle`]: the `.app`
@@ -21,12 +22,14 @@ pub mod bench;
 pub mod bundle;
 pub mod client;
 pub mod keymap;
+pub mod logic;
 pub mod models;
 pub mod notifications;
 pub mod spike;
 pub mod terminal;
 pub mod theme;
 pub mod updater;
+pub mod views;
 
 #[cfg(test)]
 mod tests;
