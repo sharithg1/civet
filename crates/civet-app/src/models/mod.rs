@@ -8,13 +8,19 @@
 //! - [`layout`]: panels, overlays and dialog requests (UI-only store state).
 //! - [`store`]: the daemon mirror and the workspaces (`store.ts`).
 //! - [`floating`]: floating workspaces (`floating.ts`).
+//! - [`files`] / [`fileops`]: the Files tab's tree, previews and file ops
+//!   (`files.ts`, `fileops.ts`).
+//! - [`ports`]: listening ports and forwards (`ports.ts`).
 //! - [`updates`]: in-app updates (`kit::updater`; see `crate::updater`).
 //!
 //! [`AppState`](crate::app_state::AppState) holds one of each.
 
+pub mod fileops;
+pub mod files;
 pub mod floating;
 pub mod layout;
 pub mod local_storage;
+pub mod ports;
 pub mod prefs;
 pub mod saved_hosts;
 pub mod store;
