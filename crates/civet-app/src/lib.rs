@@ -8,6 +8,8 @@
 //! - [`terminal`]: the terminal (records → civet-term mirror → GPUI element).
 //! - [`actions`] / [`keymap`]: every action and key binding.
 //! - [`theme`] / [`assets`]: colours, type scale, fonts, icons.
+//! - [`logic`]: pure functions ported from the TS (`ui/src/lib`).
+//! - [`models`]: the app's state entities (`ui/src/state`).
 //! - [`spike`]: the Phase 0 window (one live pane), replaced in Phase 1.
 
 pub mod actions;
@@ -17,6 +19,8 @@ pub mod assets;
 pub mod bench;
 pub mod client;
 pub mod keymap;
+pub mod logic;
+pub mod models;
 pub mod spike;
 pub mod terminal;
 pub mod theme;

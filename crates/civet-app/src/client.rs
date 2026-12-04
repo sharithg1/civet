@@ -134,6 +134,36 @@ impl Client {
         connector
     }
 
+    /// Runs `f(hosts)` (a `HostManager` call) on the client runtime and
+    /// returns its result as a future any executor can await (GPUI's
+    /// `cx.spawn`). A panicked or cancelled call becomes an `internal` error.
+    ///
+    /// ```ignore
+    /// let host = host_id.to_owned();
+    /// let list = client.call(move |h| async move { h.list_repos(&host).await });
+    /// cx.spawn(async move |this, cx| { let repos = list.await; /* … */ })
+    /// ```
+    pub fn call<T, F, Fut>(
+        &self,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T, civet_client::error::CmdError>> + 'static
+    where
+        F: FnOnce(HostManager) -> Fut,
+        Fut:
+            std::future::Future<Output = Result<T, civet_client::error::CmdError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let handle = self.rt.spawn(f(self.hosts.clone()));
+        async move {
+            handle.await.unwrap_or_else(|e| {
+                Err(civet_client::error::CmdError::new(
+                    "internal",
+                    e.to_string(),
+                ))
+            })
+        }
+    }
+
     /// Attach `pane` on `host`: the returned receiver gets its channel
     /// messages (the first is a Full).
     pub async fn attach(
