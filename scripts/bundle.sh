@@ -163,7 +163,16 @@ if [ -z "${CIVET_UPDATER_PUBKEY:-}" ]; then
     # A release build trusts the production updater key (updater::PRODUCTION_PUBKEY).
     pubkey=$(sed -n 's/^pub const PRODUCTION_PUBKEY: &str = "\([A-Za-z0-9+\/=]*\)";$/\1/p' crates/civet-app/src/updater/mod.rs)
     [ -n "$pubkey" ] || die "PRODUCTION_PUBKEY not found in crates/civet-app/src/updater/mod.rs"
-    grep -aqF "$pubkey" "$exe" || die "$exe does not carry the production updater key"
+    if grep -aqF " (updater)" "$exe"; then
+        grep -aqF "$pubkey" "$exe" || die "$exe does not carry the production updater key"
+    elif [ "${CIVET_ALLOW_NO_UPDATER:-0}" = 1 ]; then
+        echo "warning: $exe has no updater linked in (updater::init is not called):" \
+            "this build could never update itself" >&2
+    else
+        # Shipping it would strand every install on this version.
+        die "$exe has no updater linked in (is updater::init called at launch?);" \
+            "CIVET_ALLOW_NO_UPDATER=1 builds it anyway, for local tests only"
+    fi
 fi
 
 if [ -n "$staged" ]; then
