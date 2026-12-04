@@ -133,6 +133,8 @@ pub struct RecordingIo {
     pub write_error: RefCell<Option<String>>,
     /// Make `upload_file` fail with this.
     pub upload_error: RefCell<Option<String>>,
+    /// Make `resize` fail with this.
+    pub resize_error: RefCell<Option<String>>,
     pub writes_failed: Cell<usize>,
 }
 
@@ -164,7 +166,11 @@ impl PaneIo for RecordingIo {
 
     fn resize(&self, size: TermSize) -> IoFuture<()> {
         self.resizes.borrow_mut().push(size);
-        async { Ok(()) }.boxed_local()
+        let r = match self.resize_error.borrow().clone() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
+        async move { r }.boxed_local()
     }
 
     fn fetch_scrollback(&self, query: ScrollbackQuery) -> IoFuture<ScrollbackPageView> {

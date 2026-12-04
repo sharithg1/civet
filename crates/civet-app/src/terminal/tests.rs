@@ -346,6 +346,39 @@ fn input_errors_toast_once_per_interval(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn resize_errors_are_reported_only_while_connected(cx: &mut TestAppContext) {
+    let h = open_pane(cx);
+    *h.io.resize_error.borrow_mut() = Some("connection lost before response".into());
+    let t = h.vcx.update(|_, cx| h.pane.read(cx).terminal().clone());
+    let toasts = |h: &Harness<'_>| -> Vec<String> {
+        h.events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                TerminalEvent::Toast(t) => t.body.clone(),
+                _ => None,
+            })
+            .collect()
+    };
+    // Sent on a stalled link (reconnecting): its failure is not news.
+    let before = h.io.resizes.borrow().len();
+    h.vcx.update(|_, cx| {
+        t.update(cx, |t, cx| {
+            t.set_host_connected(false, cx);
+            t.refit(cx);
+        })
+    });
+    h.vcx.run_until_parked();
+    assert!(h.io.resizes.borrow().len() > before, "a resize was sent");
+    assert!(toasts(&h).is_empty(), "{:?}", toasts(&h));
+    // Connected again: the refit's failure is reported.
+    h.vcx
+        .update(|_, cx| t.update(cx, |t, cx| t.set_host_connected(true, cx)));
+    h.vcx.run_until_parked();
+    assert_eq!(toasts(&h), ["resize: connection lost before response"]);
+}
+
+#[gpui::test]
 fn focus_reports_when_the_program_asks(cx: &mut TestAppContext) {
     let mut h = open_pane(cx);
     h.show(b"\x1b[?1004h");

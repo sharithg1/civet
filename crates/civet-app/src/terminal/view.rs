@@ -1336,11 +1336,17 @@ impl TerminalView {
         }
         self.requested = Some(fit);
         let resize = io.resize(fit);
+        // A resize sent on a stalled link fails when the link is replaced,
+        // after the host is connected again; reconnecting refits anyway, so
+        // only report failures of resizes sent and failed while connected.
+        let sent_connected = self.report_input_errors;
         cx.spawn(async move |this, cx| {
             if let Err(e) = resize.await {
                 let _ = this.update(cx, |view, cx| {
                     view.requested = None;
-                    cx.emit(ViewEvent::Error(format!("resize: {e}")));
+                    if sent_connected && view.report_input_errors {
+                        cx.emit(ViewEvent::Error(format!("resize: {e}")));
+                    }
                 });
             }
         })
