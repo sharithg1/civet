@@ -5,6 +5,7 @@ pub mod change_selection;
 pub mod diff;
 pub mod folder_complete;
 pub mod fuzzy;
+pub mod highlight;
 pub mod markdown;
 pub mod prompts;
 pub mod reorder;
