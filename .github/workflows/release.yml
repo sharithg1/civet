@@ -64,8 +64,9 @@ jobs:
           echo "signing=$signing" >> "$GITHUB_OUTPUT"
           echo "Civet $version (signing: $signing)" >> "$GITHUB_STEP_SUMMARY"
 
-  # The release commit is pushed with GITHUB_TOKEN (Cut release) or as a tag,
-  # neither of which runs CI on it: run it here and publish only if it passes.
+  # CI on the release commit runs here, and publish needs it to pass. The push
+  # of the same commit to main skips CI's macOS job (see ci.yml), so the scarce
+  # macOS runners test the commit once.
   ci:
     name: CI
     if: github.ref_type == 'tag'

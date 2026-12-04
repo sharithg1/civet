@@ -5,7 +5,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-  # The Release workflow runs CI on the release commit before publishing.
+  # Release runs it on the release commit (through its tag) and publishes only
+  # if it passes; the push of that commit to main skips the macOS job.
   workflow_call:
 
 concurrency:
@@ -33,9 +34,18 @@ jobs:
       - run: cargo fmt --all --check
 
   # The whole workspace, including the Tauri desktop crate (macOS-only app)
-  # and the civet-e2e hardening harness.
+  # and the civet-e2e hardening harness. The one macOS job: GitHub's hosted
+  # macOS runners are scarce, and a job that waits too long for one is
+  # cancelled, so CI asks for a single runner.
+  #
+  # Skipped for the "Release vX.Y.Z" commit pushed to main by Cut release (or
+  # scripts/release.sh + push): Release runs this workflow on the same commit
+  # through its tag and publishes only if it passes.
   rust-macos:
     name: clippy + test (macOS, all crates)
+    if: >-
+      !(github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+        startsWith(github.event.head_commit.message, 'Release v'))
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
