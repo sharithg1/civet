@@ -1141,6 +1141,7 @@ dependencies = [
  "civet-transport",
  "civetd",
  "futures",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",
