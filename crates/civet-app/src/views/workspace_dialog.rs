@@ -6,6 +6,7 @@
 //! workspace row's menu (roots only: the name and host are fixed once
 //! created).
 
+use crate::theme::ButtonDisabledExt as _;
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -435,16 +436,16 @@ impl Render for WorkspaceDialog {
                                 )
                                 .child(
                                     Button::new("workspace-submit")
-                                        .primary()
+                                        .primary_disabled(
+                                            busy || !supported
+                                                || (self.editing.is_none() && name_empty),
+                                            cx,
+                                        )
                                         .label(if self.editing.is_some() {
                                             "Save roots"
                                         } else {
                                             "Create workspace"
                                         })
-                                        .disabled(
-                                            busy || !supported
-                                                || (self.editing.is_none() && name_empty),
-                                        )
                                         .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
                                 ),
                         ),

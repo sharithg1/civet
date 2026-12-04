@@ -224,7 +224,8 @@ pub fn host_meta(h: &HostView) -> String {
     }
 }
 
-/// `HostStateDot`: 6 px; a ring when disconnected.
+/// `HostStateDot`: 6 px; a dashed ring when disconnected
+/// (`border-[1.5px] border-dashed border-dim`; kit's ring is solid).
 pub fn host_state_dot(h: &HostView, cx: &App) -> Div {
     let kind = match h.state {
         HostState::Connected => DotKind::Ok,
@@ -232,7 +233,7 @@ pub fn host_state_dot(h: &HostView, cx: &App) -> Div {
         HostState::Failed => DotKind::Err,
         HostState::Disconnected => DotKind::Disc,
     };
-    status_dot(kind, 6., cx)
+    status_dot(kind, 6., cx).when(matches!(kind, DotKind::Disc), |d| d.border_dashed())
 }
 
 /// `SidebarToggle`: ⌥B.
@@ -729,5 +730,33 @@ mod tests {
         // Above it at the window's bottom, inside at its right.
         let p = place_at_pointer(point(px(1390.), px(890.)), size(px(100.), px(30.)), VIEW);
         assert_eq!(p.bubble.origin, point(px(1300.), px(856.)));
+    }
+
+    #[gpui::test]
+    fn only_a_disconnected_host_dot_is_dashed(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            let host = |state| HostView {
+                host_id: "h".into(),
+                label: "h".into(),
+                state,
+                transport: None,
+                daemon_version: None,
+                instance_id: None,
+                upgrade: None,
+                rtt_ms: None,
+                message: None,
+                bootstrap: None,
+                error_code: None,
+            };
+            let style = |state| host_state_dot(&host(state), cx).style().border_style;
+            assert_eq!(
+                style(HostState::Disconnected),
+                Some(gpui::BorderStyle::Dashed)
+            );
+            assert_ne!(style(HostState::Failed), Some(gpui::BorderStyle::Dashed));
+            assert_ne!(style(HostState::Connected), Some(gpui::BorderStyle::Dashed));
+        });
     }
 }

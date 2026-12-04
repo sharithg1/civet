@@ -3,6 +3,7 @@
 //! ("Connect to a host"), closable with Escape / Cancel unless a connection
 //! attempt is in flight. Bootstrap progress shows under the form.
 
+use crate::theme::ButtonDisabledExt as _;
 use civet_client::events::{HostTarget, ProgressStep, TransportChoice};
 use gpui::prelude::*;
 use gpui::{
@@ -280,10 +281,9 @@ impl ConnectScreen {
                     .gap_2()
                     .child(
                         Button::new("connect-ssh")
-                            .primary()
+                            .primary_disabled(busy || empty, cx)
                             .icon(IconName::Server)
                             .label("Connect")
-                            .disabled(busy || empty)
                             .on_click(cx.listener(|this, _, window, cx| this.connect_ssh(window, cx))),
                     )
                     .child(

@@ -2,6 +2,7 @@
 //! Updates…), 400×330, not resizable: the icon, version, release date, the
 //! update button and "Copy version info" (Return copies, as the ↵ says).
 
+use crate::theme::ButtonDisabledExt as _;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -159,8 +160,7 @@ impl Render for AboutView {
         let updates = self.updates.clone();
         let update_button = if ready {
             Button::new("about-update")
-                .primary()
-                .disabled(installing)
+                .primary_disabled(installing, cx)
                 .children(spinner(installing, p.background))
                 .child(updater::about_button_label(status.as_ref()))
                 .on_click(move |_, _, cx| {

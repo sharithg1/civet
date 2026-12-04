@@ -161,6 +161,46 @@ pub fn apply_overrides(theme: &mut gpui_component::Theme) {
     theme.focus_ring = false;
 }
 
+/// button.tsx's `disabled:opacity-50`: a disabled button keeps its own
+/// colours and fades to half. gpui-component draws every disabled
+/// primary / danger button as a 15 % tint with muted text instead, and
+/// its theme has no colour for that, so the button carries its own:
+/// `.primary_disabled(off, cx)` in place of `.primary().disabled(off)`.
+pub trait ButtonDisabledExt: Sized {
+    fn primary_disabled(self, disabled: bool, cx: &App) -> Self;
+    fn danger_disabled(self, disabled: bool, cx: &App) -> Self;
+}
+
+impl ButtonDisabledExt for gpui_component::button::Button {
+    fn primary_disabled(self, disabled: bool, cx: &App) -> Self {
+        use gpui_component::{Disableable as _, button::ButtonVariants as _};
+        let t = gpui_component::ActiveTheme::theme(cx);
+        let (bg, fg) = (t.tokens.button_primary.color, t.button_primary_foreground);
+        faded(self.primary().disabled(disabled), disabled, bg, fg)
+    }
+
+    fn danger_disabled(self, disabled: bool, cx: &App) -> Self {
+        use gpui_component::{Disableable as _, button::ButtonVariants as _};
+        let t = gpui_component::ActiveTheme::theme(cx);
+        let (bg, fg) = (t.tokens.button_danger.color, t.button_danger_foreground);
+        faded(self.danger().disabled(disabled), disabled, bg, fg)
+    }
+}
+
+/// gpui-component replays the caller's own style over its disabled state,
+/// so these win over the tint.
+fn faded(
+    b: gpui_component::button::Button,
+    disabled: bool,
+    bg: Hsla,
+    fg: Hsla,
+) -> gpui_component::button::Button {
+    use gpui::{Styled as _, prelude::FluentBuilder as _};
+    b.when(disabled, |b| {
+        b.bg(bg).text_color(fg).border_color(bg).opacity(0.5)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +238,37 @@ mod tests {
             // input.tsx: focus-visible:border-ring, no outer ring.
             assert!(!t.focus_ring);
             assert_eq!(t.ring, hex(0x599de7));
+        });
+    }
+
+    #[gpui::test]
+    fn disabled_buttons_keep_their_colours_at_half_opacity(cx: &mut gpui::TestAppContext) {
+        use gpui::Styled as _;
+        use gpui_component::ActiveTheme as _;
+        use gpui_component::button::Button;
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            init(cx);
+            let t = cx.theme().clone();
+            // button.tsx: `bg-primary text-primary-foreground` and
+            // `disabled:opacity-50`.
+            let mut b = Button::new("p").primary_disabled(true, cx);
+            let s = b.style();
+            assert_eq!(s.opacity, Some(0.5));
+            assert_eq!(s.background, Some(t.tokens.button_primary.color.into()));
+            // White on the dark theme, so a disabled one is white at 50 %.
+            assert!(t.tokens.button_primary.color.l > 0.9);
+            assert_eq!(s.text.color, Some(t.button_primary_foreground));
+            let mut b = Button::new("d").danger_disabled(true, cx);
+            assert_eq!(
+                b.style().background,
+                Some(t.tokens.button_danger.color.into())
+            );
+            assert_eq!(b.style().opacity, Some(0.5));
+            // Enabled ones are left to the variant.
+            let mut b = Button::new("e").primary_disabled(false, cx);
+            assert_eq!(b.style().opacity, None);
+            assert_eq!(b.style().background, None);
         });
     }
 }
