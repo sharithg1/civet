@@ -1175,3 +1175,31 @@ fn live_modify_stage_and_commit(cx: &mut TestAppContext) {
     });
     crate::models::store::tests::settle(cx);
 }
+
+#[gpui::test]
+fn the_panels_keep_their_views_per_worktree(cx: &mut TestAppContext) {
+    let (_state, _models, _fake, _st) = world(cx);
+    let (_view, vcx) = cx.add_window_view(|_, _| gpui::Empty);
+    vcx.update(|window, cx| {
+        let mut panels = GitPanels::default();
+        let count = panels.count_for("h", "/w", cx);
+        let tab = panels.changes_for("h", "/w", window, cx);
+        let branch = panels.branch_for("h", "/w", cx);
+        // Asked again for the same worktree: the same views.
+        assert_eq!(panels.count_for("h", "/w", cx), count);
+        assert_eq!(panels.changes_for("h", "/w", window, cx), tab);
+        assert_eq!(panels.branch_for("h", "/w", cx), branch);
+        assert_eq!(panels.changes_tab(), Some(&tab));
+        // Another worktree: new ones.
+        assert_ne!(panels.count_for("h", "/m", cx), count);
+        assert_ne!(panels.changes_for("h", "/m", window, cx), tab);
+        let shown =
+            |p: &GitPanels, cx: &App| p.changes_tab().map(|t| t.read(cx).worktree().to_owned());
+        assert_eq!(shown(&panels, cx), Some("/m".into()));
+        // `sync` follows the active worktree (`/w`).
+        panels.sync(window, cx);
+        assert_eq!(shown(&panels, cx), Some("/w".into()));
+        assert!(panels.body(RightTab::Changes).is_some());
+        assert!(panels.body(RightTab::Files).is_none());
+    });
+}

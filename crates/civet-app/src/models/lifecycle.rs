@@ -13,13 +13,14 @@
 //! refuses a dirty worktree and the sessions there are closed only after it
 //! succeeded.
 //!
-//! The sidebar's API (Phase 3):
-//! - counts: [`RepoLifecycleWatch::new`] per shown repo, then
-//!   [`Lifecycle::worktree`] (ahead / behind, base) and
-//!   [`ahead_behind_title`]; [`Lifecycle::stale_count`] for the project
-//!   row; [`Lifecycle::supported`] to show the lifecycle menu items;
+//! The sidebar's API (Phase 3, `views/sidebar/stubs.rs`):
+//! - counts: [`watch_repo`] per shown repo (idempotent; or hold a
+//!   [`RepoLifecycleWatch`]), then [`position`] / [`Lifecycle::worktree`]
+//!   (ahead / behind, base) and [`ahead_behind_title`]; [`stale_count`]
+//!   for the project row; [`supported`] to show the lifecycle menu items;
 //! - "Rebase onto / Merge": [`update_from_main`];
-//! - "Clean up worktrees…": [`Lifecycle::open_cleanup`];
+//! - "Clean up worktrees…": [`open_cleanup`] (the dialog is
+//!   `views::cleanup_worktrees_dialog`, mounted by the root view);
 //! - archive / remove: `Store::set_worktree_archived` /
 //!   `Store::remove_worktree` (unchanged).
 
@@ -35,7 +36,7 @@ use futures::channel::oneshot;
 use gpui::{App, AppContext as _, Context, Entity, Subscription, Task};
 use kit::toasts::{NewToast, ToastKind};
 
-use super::changes::{GitApi, git_models};
+use super::changes::{GitApi, git_models, try_git_models};
 use super::git_actions::{DONE_TOAST, FAILED_TOAST, WAIT_TOAST, git_error_message};
 use super::prefs::RightTab;
 use super::store::{Pane, Store, ws_key, wt_key};
@@ -71,6 +72,8 @@ pub struct Lifecycle {
     /// The Clean up dialog's repository, while it is open.
     pub cleanup: Option<CleanupRequest>,
     running: HashMap<String, Running>,
+    /// [`watch_repo`]'s watches, by wtKey(host, repo).
+    watches: HashMap<String, RepoLifecycleWatch>,
 }
 
 impl std::fmt::Debug for Lifecycle {
@@ -91,6 +94,7 @@ impl Lifecycle {
             unsupported: HashMap::new(),
             cleanup: None,
             running: HashMap::new(),
+            watches: HashMap::new(),
         }
     }
 
@@ -655,6 +659,77 @@ pub fn review_repo(host: &str, repo: &str, cx: &mut App) -> Task<Result<RepoLife
         .api()
         .lifecycle(host, repo, true, true);
     cx.spawn(async move |_| call.await.map_err(|e| e.message))
+}
+
+// ── The sidebar's entry points (`views/sidebar/stubs.rs`) ──────────────
+
+/// `useLifecycleSupported` for a host: [`Lifecycle::supported`] (true
+/// until a daemon answered `unsupported`).
+pub fn supported(host: &str, cx: &App) -> bool {
+    try_git_models(cx).is_none_or(|m| m.lifecycle.read(cx).supported(host, cx))
+}
+
+/// A worktree's position against its project's default branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Position {
+    /// The branch it is compared with (`life.base`).
+    pub base: Option<String>,
+    pub ahead: u64,
+    pub behind: u64,
+}
+
+/// `useWorktreeLifecycle` as the sidebar shows it (None until the repo's
+/// lifecycle came, see [`watch_repo`]).
+pub fn position(host: &str, repo: &str, worktree: &str, cx: &App) -> Option<Position> {
+    let models = try_git_models(cx)?;
+    let life = models.lifecycle.read(cx);
+    let (base, info) = life.worktree(host, repo, worktree)?;
+    Some(Position {
+        base: base.map(str::to_owned),
+        ahead: info.ahead,
+        behind: info.behind,
+    })
+}
+
+/// `useRepoLifecycle`: keeps a repo's lifecycle fresh (see
+/// [`RepoLifecycleWatch`]; it polls only while the host is connected).
+/// Idempotent: call it while the repo shows; [`unwatch_repo`] stops it.
+pub fn watch_repo(host: &str, repo: &str, cx: &mut App) {
+    let lifecycle = git_models(cx).lifecycle;
+    let k = wt_key(host, repo);
+    if lifecycle.read(cx).watches.contains_key(&k) {
+        return;
+    }
+    let watch = RepoLifecycleWatch::new(host, repo, cx);
+    lifecycle.update(cx, |l, _| {
+        l.watches.insert(k, watch);
+    });
+}
+
+/// Stops [`watch_repo`]'s polling of a repo (it no longer shows).
+pub fn unwatch_repo(host: &str, repo: &str, cx: &mut App) {
+    if let Some(m) = try_git_models(cx) {
+        m.lifecycle.update(cx, |l, _| {
+            l.watches.remove(&wt_key(host, repo));
+        });
+    }
+}
+
+/// `useStaleCount`: [`Lifecycle::stale_count`] (0 before any lifecycle).
+pub fn stale_count(host: &str, repo: &str, cx: &App) -> usize {
+    let (Some(m), Some(state)) = (try_git_models(cx), AppState::try_global(cx)) else {
+        return 0;
+    };
+    m.lifecycle
+        .read(cx)
+        .stale_count(host, repo, state.store.read(cx))
+}
+
+/// "Clean up worktrees…": opens the Clean up dialog on a repo.
+pub fn open_cleanup(host: &str, repo: &str, cx: &mut App) {
+    git_models(cx)
+        .lifecycle
+        .update(cx, |l, cx| l.open_cleanup(host, repo, cx));
 }
 
 /// The lifecycle entity (created on first use).

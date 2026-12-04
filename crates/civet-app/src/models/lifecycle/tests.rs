@@ -494,3 +494,49 @@ fn counts_stale_worktrees_by_lifecycle_or_pr_state(cx: &mut TestAppContext) {
         assert_eq!(n, 2);
     });
 }
+
+#[gpui::test]
+fn the_sidebar_entry_points_watch_once_and_read_positions(cx: &mut TestAppContext) {
+    let (_state, m, fake) = setup(cx);
+    let answer = RepoLifecycle {
+        base: Some("origin/main".into()),
+        worktrees: vec![with(life("/a"), |l| {
+            l.ahead = 2;
+            l.behind = 5;
+        })],
+        fetch_error: None,
+        pull_requests_error: None,
+    };
+    let a = answer.clone();
+    fake.on_lifecycle(move |_, _| ok(a.clone()));
+    cx.update(|cx| assert!(supported("h", cx)));
+    cx.update(|cx| assert_eq!(position("h", "r", "/a", cx), None));
+    // Watching twice keeps one watch: one refresh.
+    cx.update(|cx| {
+        watch_repo("h", "r", cx);
+        watch_repo("h", "r", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(fake.count("lifecycle"), 1);
+    cx.update(|cx| {
+        assert_eq!(
+            position("h", "r", "/a", cx),
+            Some(Position {
+                base: Some("origin/main".into()),
+                ahead: 2,
+                behind: 5,
+            })
+        );
+        assert_eq!(stale_count("h", "r", cx), 0);
+        open_cleanup("h", "r", cx);
+        assert_eq!(
+            m.lifecycle.read(cx).cleanup,
+            Some(CleanupRequest {
+                host_id: "h".into(),
+                repo: "r".into(),
+            })
+        );
+        unwatch_repo("h", "r", cx);
+        assert!(m.lifecycle.read(cx).watches.is_empty());
+    });
+}

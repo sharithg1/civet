@@ -50,7 +50,7 @@ use crate::models::git_actions::{
     discard_changes, files, run_git_action, stage_changes,
 };
 use crate::models::layout::ConfirmRequest;
-use crate::models::lifecycle::RepoLifecycleWatch;
+use crate::models::lifecycle::watch_repo;
 use crate::models::prefs::RightTab;
 use crate::models::store::{Store, Tab, ws_key};
 use crate::theme::{ActivePalette as _, MONO_FONT, radius, text};
@@ -659,18 +659,30 @@ pub(crate) fn note(textual: impl Into<SharedString>, cx: &App) -> Div {
         .child(textual.into())
 }
 
-/// A menu's red row ("Discard all changes…", "Delete").
-fn destructive_item(label: String, name: IconName) -> PopupMenuItem {
+/// A menu row as the TS draws it: a 16 px icon, then the label (rows
+/// about 26 px tall with the menu's padding); red for "Discard all changes…" / "Delete", dimmed
+/// while disabled.
+fn icon_item(label: String, name: IconName, destructive: bool, disabled: bool) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
         let p = cx.palette();
+        let (fg, icon_fg) = if destructive {
+            (p.destructive, p.destructive)
+        } else {
+            (p.body, p.quiet)
+        };
         div()
+            .flex_1()
+            .h(px(24.))
             .flex()
             .items_center()
-            .gap_2()
-            .text_color(p.destructive)
-            .child(icon(name, 14., p.destructive))
-            .child(label.clone())
+            .gap(px(10.))
+            .text_size(text::SM)
+            .text_color(fg)
+            .when(disabled, |d| d.opacity(0.5))
+            .child(icon(name, 16., icon_fg))
+            .child(div().flex_1().whitespace_nowrap().child(label.clone()))
     })
+    .disabled(disabled)
 }
 
 /// Adds `items` to a menu, each running `run(act)`.
@@ -683,15 +695,8 @@ fn entry_menu(
     for it in items {
         let run = run.clone();
         let act = it.act;
-        let item = if it.destructive {
-            destructive_item(it.label, it.icon)
-        } else {
-            PopupMenuItem::new(it.label).icon(it.icon)
-        };
-        menu = menu.item(
-            item.disabled(disabled)
-                .on_click(move |_, _, cx| run(act, cx)),
-        );
+        let item = icon_item(it.label, it.icon, it.destructive, disabled);
+        menu = menu.item(item.on_click(move |_, _, cx| run(act, cx)));
     }
     menu
 }
@@ -1171,13 +1176,9 @@ impl ChangesTab {
                     };
                     let (h, w, b, s, act) =
                         (host.clone(), wt.clone(), b.clone(), status.clone(), it.act);
-                    let item = if it.destructive {
-                        destructive_item(it.label.clone(), it.icon)
-                    } else {
-                        PopupMenuItem::new(it.label.clone()).icon(it.icon)
-                    };
+                    let item = icon_item(it.label.clone(), it.icon, it.destructive, it.disabled);
                     menu =
-                        menu.item(item.disabled(it.disabled).on_click(move |_, _, cx| {
+                        menu.item(item.on_click(move |_, _, cx| {
                             run_git_menu(&h, &w, &b, s.as_ref(), act, cx)
                         }));
                 }
@@ -1695,33 +1696,42 @@ impl Render for ChangesCount {
 
 // ── The plug-in for the right panel ─────────────────────────────────────
 
-/// The git views of the right panel for the active worktree: the Changes
-/// tab, its label's count and the Branch tab, each made again when the
-/// active worktree changes (the React components are keyed by it). The
-/// right panel (Phase 5a) holds one and asks for the view of its tab:
+/// The git views of the right panel: the Changes tab, its label's count
+/// and the Branch tab of one worktree, each made again when asked for
+/// another worktree (the React components are keyed by it). The right
+/// panel (Phase 5a) holds one and asks for the part it draws:
 ///
 /// ```ignore
-/// self.git.sync(window, cx);            // in render, before using them
-/// self.git.count()                      // next to the "Changes" label
-/// self.git.changes_tab() / self.git.branch_tab()   // the body
+/// // RightPanel::changes_count(host, wt, showing, cx)
+/// Some(self.git.count_for(host, wt, cx).into_any_element())
+/// // RightPanel::changes_body(host, wt, connected, window, cx)
+/// self.git.changes_for(host, wt, window, cx).into_any_element()
+/// // RightPanel::branch_body(host, wt, connected, window, cx)
+/// self.git.branch_for(host, wt, cx).into_any_element()
 /// ```
+///
+/// The count must render while the panel is open (it polls status, every
+/// 2.5 s while the Changes tab shows, else 15 s). Not for folder
+/// worktrees (no git). [`GitPanels::sync`] does all three for the active
+/// worktree.
 #[derive(Default)]
 pub struct GitPanels {
-    key: Option<(String, String)>,
-    changes: Option<Entity<ChangesTab>>,
-    count: Option<Entity<ChangesCount>>,
-    branch: Option<Entity<super::branch_tab::BranchTab>>,
-    /// Keeps the active worktree's repo lifecycle fresh for "Update from
-    /// main".
-    // TODO(merge): the sidebar (Phase 3) watches every shown repo; this
-    // one is then redundant (harmless: refreshes coalesce).
-    watch: Option<RepoLifecycleWatch>,
+    changes: Option<(WtKey, Entity<ChangesTab>)>,
+    count: Option<(WtKey, Entity<ChangesCount>)>,
+    branch: Option<(WtKey, Entity<super::branch_tab::BranchTab>)>,
+}
+
+/// A worktree: (host, worktree path).
+type WtKey = (String, String);
+
+fn wt_key_of(host: &str, worktree: &str) -> WtKey {
+    (host.to_owned(), worktree.to_owned())
 }
 
 impl std::fmt::Debug for GitPanels {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GitPanels")
-            .field("key", &self.key)
+            .field("key", &self.count.as_ref().map(|(k, _)| k))
             .finish_non_exhaustive()
     }
 }
@@ -1736,43 +1746,93 @@ impl GitPanels {
                 .filter(|a| !s.is_folder_worktree(&a.host_id, &a.worktree))
                 .map(|a| (a.host_id.clone(), a.worktree.clone()))
         };
-        if key == self.key {
+        let Some((h, w)) = key else {
+            *self = Self::default();
             return;
+        };
+        self.count_for(&h, &w, cx);
+        self.changes_for(&h, &w, window, cx);
+        self.branch_for(&h, &w, cx);
+    }
+
+    /// The "Changes" label's count for the worktree (and a lifecycle watch
+    /// of its repo).
+    pub fn count_for(&mut self, host: &str, worktree: &str, cx: &mut App) -> Entity<ChangesCount> {
+        let key = wt_key_of(host, worktree);
+        if let Some((k, e)) = &self.count
+            && *k == key
+        {
+            return e.clone();
         }
-        self.key = key.clone();
-        self.changes = None;
-        self.count = None;
-        self.branch = None;
-        self.watch = None;
-        let Some((h, w)) = key else { return };
-        self.changes = Some(cx.new(|cx| ChangesTab::new(&h, &w, window, cx)));
-        self.count = Some(cx.new(|cx| ChangesCount::new(&h, &w, cx)));
-        self.branch = Some(cx.new(|cx| super::branch_tab::BranchTab::new(&h, &w, cx)));
+        let e = cx.new(|cx| ChangesCount::new(host, worktree, cx));
+        self.count = Some((key, e.clone()));
+        // "Update from main" needs the repo's lifecycle (the sidebar
+        // watches shown repos too; watches are shared).
         let repo = AppState::global(cx)
             .store
             .read(cx)
-            .worktree_info(&h, &w)
+            .worktree_info(host, worktree)
             .map(|(r, _)| r.repo.id.0.clone());
-        self.watch = repo.map(|r| RepoLifecycleWatch::new(&h, &r, cx));
+        if let Some(r) = repo {
+            watch_repo(host, &r, cx);
+        }
+        e
+    }
+
+    /// The Changes tab of the worktree.
+    pub fn changes_for(
+        &mut self,
+        host: &str,
+        worktree: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<ChangesTab> {
+        let key = wt_key_of(host, worktree);
+        if let Some((k, e)) = &self.changes
+            && *k == key
+        {
+            return e.clone();
+        }
+        let e = cx.new(|cx| ChangesTab::new(host, worktree, window, cx));
+        self.changes = Some((key, e.clone()));
+        e
+    }
+
+    /// The Branch tab of the worktree.
+    pub fn branch_for(
+        &mut self,
+        host: &str,
+        worktree: &str,
+        cx: &mut App,
+    ) -> Entity<super::branch_tab::BranchTab> {
+        let key = wt_key_of(host, worktree);
+        if let Some((k, e)) = &self.branch
+            && *k == key
+        {
+            return e.clone();
+        }
+        let e = cx.new(|cx| super::branch_tab::BranchTab::new(host, worktree, cx));
+        self.branch = Some((key, e.clone()));
+        e
     }
 
     pub fn changes_tab(&self) -> Option<&Entity<ChangesTab>> {
-        self.changes.as_ref()
+        self.changes.as_ref().map(|(_, e)| e)
     }
 
     pub fn count(&self) -> Option<&Entity<ChangesCount>> {
-        self.count.as_ref()
+        self.count.as_ref().map(|(_, e)| e)
     }
 
     pub fn branch_tab(&self) -> Option<&Entity<super::branch_tab::BranchTab>> {
-        self.branch.as_ref()
+        self.branch.as_ref().map(|(_, e)| e)
     }
 
     /// The body for `tab`, if it is a git one.
     pub fn body(&self, tab: RightTab) -> Option<AnyElement> {
         match tab {
-            RightTab::Changes => self.changes.clone().map(|v| v.into_any_element()),
-            RightTab::Branch => self.branch.clone().map(|v| v.into_any_element()),
+            RightTab::Changes => self.changes_tab().map(|v| v.clone().into_any_element()),
+            RightTab::Branch => self.branch_tab().map(|v| v.clone().into_any_element()),
             _ => None,
         }
     }

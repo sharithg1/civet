@@ -70,8 +70,16 @@ impl RootView {
         let state = AppState::global(cx).clone();
         let toaster = state.toaster.clone();
         let subs = vec![
-            cx.observe(&state.layout, |_, _, cx| cx.notify()),
-            cx.observe(&state.store, |_, _, cx| cx.notify()),
+            // Why: the git panels follow the active worktree from the
+            // observers too, since a hidden window draws no frames.
+            cx.observe_in(&state.layout, window, |this, _, window, cx| {
+                this.sync_git(window, cx);
+                cx.notify();
+            }),
+            cx.observe_in(&state.store, window, |this, _, window, cx| {
+                this.sync_git(window, cx);
+                cx.notify();
+            }),
             cx.observe(&state.prefs, |_, _, cx| cx.notify()),
             // Native notifications only while no window is focused; back in
             // focus, catch up on what changed (store.ts's focus listener).
@@ -387,7 +395,17 @@ impl RootView {
             .into_any_element()
     }
 
-    fn right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The Changes / Branch tabs and the Changes count while the right
+    /// panel is open (they poll the active worktree), nothing otherwise.
+    fn sync_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.layout.read(cx).right_panel_open {
+            self.git.sync(window, cx);
+        } else {
+            self.git = GitPanels::default();
+        }
+    }
+
+    fn right_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.palette().clone();
         let width = self.panel_width(Edge::Left, cx);
         let folder = {
@@ -397,7 +415,6 @@ impl RootView {
                 .is_some_and(|a| s.is_folder_worktree(&a.host_id, &a.worktree))
         };
         // TODO(merge): views::right_panel (Phase 5a) takes `GitPanels` over.
-        self.git.sync(window, cx);
         let tab = placeholders::shown_right_tab(self.state.layout.read(cx).right_tab, folder);
         let body = self
             .git
@@ -604,10 +621,8 @@ impl Render for RootView {
                 .into_any_element();
         }
 
-        if !right_open {
-            self.git = GitPanels::default();
-        }
-        let right = right_open.then(|| self.right_panel(window, cx));
+        self.sync_git(window, cx);
+        let right = right_open.then(|| self.right_panel(cx));
         root.flex()
             .when(sidebar_open, |d| d.child(self.sidebar(window, cx)))
             .child(

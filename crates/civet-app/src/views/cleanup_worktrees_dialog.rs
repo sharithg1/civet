@@ -20,7 +20,7 @@ use gpui::{
 };
 use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::spinner::Spinner;
 
@@ -386,6 +386,10 @@ impl CleanupWorktreesDialog {
         let this = cx.entity().downgrade();
         let cancel = Button::new("cleanup-cancel")
             .outline()
+            // The TS `size="md"` dialog button: 30 px, SM text.
+            .h(px(30.))
+            .px(px(14.))
+            .text_size(text::SM)
             .label(if candidates.is_empty() {
                 "Close"
             } else {
@@ -396,16 +400,12 @@ impl CleanupWorktreesDialog {
             });
         let this = cx.entity().downgrade();
         let remove = (!candidates.is_empty()).then(|| {
-            Button::new("cleanup-remove")
-                .danger()
-                .label(format!(
-                    "Remove {n} worktree{}",
-                    if n == 1 { "" } else { "s" }
-                ))
-                .disabled(n == 0)
-                .on_click(move |_, _, cx| {
+            let label = format!("Remove {n} worktree{}", if n == 1 { "" } else { "s" });
+            destructive_button("cleanup-remove", label, n == 0, cx).on_click(move |_, _, cx| {
+                if n > 0 {
                     let _ = this.update(cx, |d, cx| d.run(cx));
-                })
+                }
+            })
         });
         div()
             .id("cleanup-dialog")
@@ -462,6 +462,62 @@ impl CleanupWorktreesDialog {
             )
             .into_any_element()
     }
+}
+
+/// The TS `variant="destructive" size="md"` button: solid red, white
+/// text (gpui-component's `danger()` takes kit's soft danger tokens).
+fn destructive_button(
+    id: &'static str,
+    label: String,
+    disabled: bool,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let p = cx.palette();
+    let (bg, hover) = (p.destructive, p.destructive.opacity(0.9));
+    div()
+        .id(id)
+        .h(px(30.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .rounded(px(5.))
+        .bg(bg)
+        .text_size(text::SM)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(gpui::white())
+        .whitespace_nowrap()
+        .when(disabled, |d| d.opacity(0.5))
+        .when(!disabled, |d| {
+            d.cursor_pointer().hover(move |s| s.bg(hover))
+        })
+        .child(label)
+}
+
+/// `CIVET_DEV_CLEANUP=1` (feature `dev-hooks`): opens the dialog for the
+/// active worktree's repo once there is one, for review shots (the
+/// sidebar's "Clean up worktrees…" item comes with Phase 3).
+#[cfg(feature = "dev-hooks")]
+pub fn dev_open_on_start(cx: &mut gpui::App) {
+    let store = AppState::global(cx).store.clone();
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    cx.observe(&store, move |store, cx| {
+        if done.get() {
+            return;
+        }
+        let target = {
+            let s = store.read(cx);
+            s.active.as_ref().and_then(|a| {
+                s.worktree_info(&a.host_id, &a.worktree)
+                    .map(|(r, _)| (a.host_id.clone(), r.repo.id.0.clone()))
+            })
+        };
+        let Some((host, repo)) = target else { return };
+        done.set(true);
+        git_models(cx)
+            .lifecycle
+            .update(cx, |l, cx| l.open_cleanup(&host, &repo, cx));
+    })
+    .detach();
 }
 
 impl Focusable for CleanupWorktreesDialog {

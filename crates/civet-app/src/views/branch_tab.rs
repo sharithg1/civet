@@ -272,6 +272,7 @@ impl Render for BranchTab {
                                 .py(px(6.))
                                 .font_family(MONO_FONT)
                                 .text_size(text::XS)
+                                .line_height(text::XS_LINE)
                                 .text_color(p.soft)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover))
