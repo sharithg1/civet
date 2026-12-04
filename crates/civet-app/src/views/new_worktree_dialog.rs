@@ -9,12 +9,13 @@
 //! row runs it first and its agent command and prompt are the defaults
 //! (`stubs::worktree_template`, Phase 6).
 
+use crate::theme::ButtonDisabledExt as _;
 use std::collections::HashSet;
 
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, FontWeight, SharedString, Subscription, Window, div, px, rgba};
 use gpui_component::Disableable as _;
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::Button;
 use gpui_component::input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState};
 
 use super::dialogs::{scrim, surface, title};
@@ -1077,14 +1078,13 @@ impl Render for NewWorktreeDialog {
                                 .child(
                                     Button::new("nw-create")
                                         .map(md_button)
-                                        .primary()
+                                        .primary_disabled(!can_submit, cx)
                                         .loading(busy)
                                         .label(if use_main {
                                             "Open in main checkout"
                                         } else {
                                             "Create"
                                         })
-                                        .disabled(!can_submit)
                                         .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
                                 ),
                         ),

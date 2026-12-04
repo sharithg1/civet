@@ -11,6 +11,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 
+use super::dialogs::md_button;
 use crate::app_state::AppState;
 use crate::models::layout::{ConfirmRequest, Layout};
 use crate::theme::ActivePalette as _;
@@ -64,6 +65,7 @@ impl ConfirmView {
         let l2 = layout.clone();
         let r = req.clone();
         let confirm = Button::new("confirm-action")
+            .map(md_button)
             .label(req.confirm_label.clone())
             .on_click(move |_, window, cx| Self::confirm(&l2, &r, window, cx));
         let confirm = if req.safe {
@@ -78,7 +80,7 @@ impl ConfirmView {
             .max_w(px(512.))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(12.))
             .rounded(kit::theme::radius::XL)
             .border_1()
             .border_color(p.border)
@@ -112,9 +114,10 @@ impl ConfirmView {
                 div()
                     .flex()
                     .justify_end()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(
                         Button::new("confirm-cancel")
+                            .map(md_button)
                             .outline()
                             .label("Cancel")
                             .on_click(move |_, _, cx| Self::close(&layout, cx)),

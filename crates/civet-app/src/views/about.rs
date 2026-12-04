@@ -2,6 +2,7 @@
 //! Updates…), 400×330, not resizable: the icon, version, release date, the
 //! update button and "Copy version info" (Return copies, as the ↵ says).
 
+use crate::theme::ButtonDisabledExt as _;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -15,6 +16,7 @@ use gpui_component::spinner::Spinner;
 use gpui_component::{Disableable as _, Root, Sizable as _};
 
 use super::chrome::{IconName, icon};
+use super::dialogs::md_button;
 use crate::logic::worktree_view::now_ms;
 use crate::models::updates::{Updates, is_ready};
 use crate::theme::ActivePalette as _;
@@ -159,8 +161,8 @@ impl Render for AboutView {
         let updates = self.updates.clone();
         let update_button = if ready {
             Button::new("about-update")
-                .primary()
-                .disabled(installing)
+                .map(md_button)
+                .primary_disabled(installing, cx)
                 .children(spinner(installing, p.background))
                 .child(updater::about_button_label(status.as_ref()))
                 .on_click(move |_, _, cx| {
@@ -170,6 +172,7 @@ impl Render for AboutView {
                 })
         } else {
             Button::new("about-check")
+                .map(md_button)
                 .outline()
                 .disabled(busy)
                 .children(spinner(busy, p.quiet))
@@ -191,6 +194,7 @@ impl Render for AboutView {
             IconName::CornerDownLeft
         };
         let copy = Button::new("about-copy")
+            .map(md_button)
             .gap(px(6.))
             .child(copy_label)
             .child(icon(
@@ -237,7 +241,7 @@ impl Render for AboutView {
             .child(img("civet-icon.png").size(px(64.)))
             .child(
                 div()
-                    .mt_3()
+                    .mt(px(12.))
                     .text_size(kit::theme::text::XL)
                     .line_height(kit::theme::text::XL_LINE)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -246,7 +250,7 @@ impl Render for AboutView {
             )
             .child(
                 div()
-                    .mt_1()
+                    .mt(px(4.))
                     .text_size(kit::theme::text::BASE)
                     .line_height(kit::theme::text::BASE_LINE)
                     .text_color(p.soft)
@@ -254,7 +258,7 @@ impl Render for AboutView {
             )
             .child(
                 div()
-                    .mt_1()
+                    .mt(px(4.))
                     .min_h(kit::theme::text::XS_LINE)
                     .text_size(kit::theme::text::XS)
                     .line_height(kit::theme::text::XS_LINE)
@@ -265,13 +269,13 @@ impl Render for AboutView {
                 div()
                     .mt(px(20.))
                     .flex()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(update_button)
                     .child(copy),
             )
             .child(
                 div()
-                    .mt_3()
+                    .mt(px(12.))
                     .min_h(px(36.))
                     .max_w_full()
                     .text_center()

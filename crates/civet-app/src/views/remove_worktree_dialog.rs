@@ -7,11 +7,11 @@
 //! worktree can only be removed with force, so it starts there. Enter and
 //! Escape cancel (Radix's alert dialog focuses Cancel).
 
+use crate::theme::ButtonDisabledExt as _;
 use civet_proto::AgentStatus;
 use gpui::prelude::*;
 use gpui::{App, Context, FocusHandle, Focusable, KeyDownEvent, Subscription, Window, div, px};
-use gpui_component::Disableable as _;
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::Button;
 
 use super::dialogs::{scrim, surface, title};
 use crate::actions::Dismiss;
@@ -240,13 +240,12 @@ impl Render for RemoveWorktreeDialog {
                             .child(
                                 Button::new("remove-worktree-confirm")
                                     .map(md_button)
-                                    .danger()
+                                    .danger_disabled(removing, cx)
                                     .label(if plan.anyway {
                                         "Remove anyway"
                                     } else {
                                         "Remove worktree"
                                     })
-                                    .disabled(removing)
                                     .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
                             ),
                     ),

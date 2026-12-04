@@ -94,6 +94,32 @@ fn the_switcher_and_send_prompt_need_a_host(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn shortcuts_work_after_the_focused_popup_goes_away(cx: &mut TestAppContext) {
+    init(cx);
+    let state = app(cx);
+    // As the app opens it: inside gpui-component's Root, whose node (not
+    // the Workspace one) gets keys when nothing drawn has the focus.
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| RootView::new(window, cx));
+        gpui_component::Root::new(view, window, cx)
+    });
+    let vcx = &mut VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+    add_host(&state, vcx, true);
+    // A menu takes the focus, then closes: its handle lives on, but nothing
+    // drawn has it any more.
+    let menu = vcx.update(|window, cx| {
+        let h = cx.focus_handle();
+        window.focus(&h, cx);
+        h
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("cmd-o");
+    vcx.update(|_, cx| assert!(state.layout.read(cx).add_project.is_some()));
+    drop(menu);
+}
+
+#[gpui::test]
 fn cmd_comma_toggles_settings_and_escape_leaves_them(cx: &mut TestAppContext) {
     init(cx);
     let state = app(cx);

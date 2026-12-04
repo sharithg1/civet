@@ -5,12 +5,12 @@
 
 use std::ops::Range;
 
+use crate::views::chrome::{IconName, TooltipExt as _, icon};
 use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton, SharedString,
     Subscription, Window, div, px,
 };
-use kit::chrome::{IconName, icon, tooltip};
 
 use super::element::Padding;
 use super::scrollback::{HistoryLine, ScrollbackPager, history_to_vt, to_lines};
@@ -244,7 +244,7 @@ impl Render for HistoryView {
                 let label: SharedString = format!("{} skipped lines", g.end - g.start).into();
                 actions = actions.child(
                     Self::header_action(format!("history-gap-{i}").into(), label, cx)
-                        .tooltip(tooltip("Output skipped while the view was catching up"))
+                        .tip("Output skipped while the view was catching up")
                         .on_click(cx.listener(move |this, _, _, cx| this.show_gap(g.clone(), cx))),
                 );
             }
@@ -270,7 +270,7 @@ impl Render for HistoryView {
                 .cursor_pointer()
                 .text_color(p.quiet)
                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                .tooltip(tooltip("Close history"))
+                .tip("Close history")
                 .child(icon(IconName::X, 14., p.quiet))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(HistoryEvent::Close))),

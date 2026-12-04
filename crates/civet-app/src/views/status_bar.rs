@@ -201,7 +201,7 @@ impl StatusBar {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .px_2()
+                .px(px(8.))
                 .rounded(kit::theme::radius::MD)
                 .bg(primary)
                 .text_color(p.background)
@@ -288,7 +288,7 @@ fn host_popover_content(host_id: &str, popover: Entity<PopoverState>, cx: &App) 
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(8.))
         .w(px(280.))
         // The bar is `whitespace-nowrap`; the popover renders inside it.
         .whitespace_normal()
@@ -316,14 +316,14 @@ fn host_popover_content(host_id: &str, popover: Entity<PopoverState>, cx: &App) 
                     .border_1()
                     .border_color(p.border)
                     .px(px(10.))
-                    .py_2()
+                    .py(px(8.))
                     .child(
                         div()
                             .font_family(kit::theme::MONO_FONT)
                             .text_color(p.status_wait)
                             .child(store.upgrade_summary(host_id).unwrap_or_default()),
                     )
-                    .child(div().mt_1().text_color(p.quiet).child(
+                    .child(div().mt(px(4.)).text_color(p.quiet).child(
                         "The older daemon keeps running so your sessions survive. Restarting upgrades it and closes them.",
                     ))
                     .child(
@@ -335,7 +335,7 @@ fn host_popover_content(host_id: &str, popover: Entity<PopoverState>, cx: &App) 
                             )
                             .into(),
                         )
-                        .mt_2()
+                        .mt(px(8.))
                         .w_full()
                         .on_click(move |_, _, cx| {
                             c1(cx);
@@ -417,10 +417,10 @@ impl Render for StatusBar {
             .h(px(32.))
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(4.))
             .overflow_hidden()
             .bg(p.background)
-            .px_2()
+            .px(px(8.))
             .text_size(kit::theme::text::SM)
             .whitespace_nowrap()
             .text_color(p.quiet)

@@ -8,6 +8,7 @@
 //! px-18 py-16, gap-12, max-w-lg), the title and description, a field
 //! label, a "Location" select.
 
+use crate::theme::ButtonDisabledExt as _;
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -15,7 +16,7 @@ use gpui::{
     AnyElement, App, Context, Entity, FontWeight, MouseButton, PathPromptOptions, SharedString,
     Stateful, Subscription, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::Button;
 use gpui_component::input::Escape;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::spinner::Spinner;
@@ -537,9 +538,8 @@ impl Render for AddProjectDialog {
                                     Button::new("add-project-submit")
                                         .map(md_button)
                                         .debug_selector(|| "add-project-submit".into())
-                                        .primary()
+                                        .primary_disabled(busy || empty, cx)
                                         .label("Add project")
-                                        .disabled(busy || empty)
                                         .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
                                 ),
                         ),

@@ -93,6 +93,16 @@ impl RootView {
                 let focused = window.is_window_active();
                 AppState::global(cx).clone().set_window_focused(focused, cx);
             }),
+            // A menu or popover that closes can leave the focus on an
+            // element no longer drawn; keys then reach no binding (the TS's
+            // window keydown always does). Give it back to the pane, as the
+            // TS's `onCloseAutoFocus={restoreTerminalFocus}` does.
+            // Dialogs and settings keep their own focus.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if !this.overlay(cx) && this.state.layout.read(cx).settings.is_none() {
+                    this.restore_focus(window, cx);
+                }
+            }),
         ];
         state.client.focused.store(
             window.is_window_active(),
@@ -372,11 +382,6 @@ impl RootView {
         } else {
             "right-panel-resize"
         };
-        let label = if edge == Edge::Right {
-            "Resize sidebar"
-        } else {
-            "Resize right panel"
-        };
         let h = panel_resize::handle(
             id,
             edge,
@@ -388,7 +393,11 @@ impl RootView {
         )
         .top_0()
         .bottom_0()
-        .tooltip(super::chrome::tooltip(label));
+        // PanelResizeHandle.tsx: `aria-label={label}`, `title="Drag to
+        // resize, double-click to reset"`.
+        .tooltip(super::chrome::tooltip(
+            "Drag to resize, double-click to reset",
+        ));
         let half = panel_resize::HANDLE / 2.;
         if edge == Edge::Right {
             h.right(-half).into_any_element()
@@ -668,10 +677,16 @@ impl RootView {
         self.settings_was_open = settings;
         self.dialog_was_open = dialog;
         if closed && !settings && !dialog {
-            match self.workspace.read(cx).focused_pane_handle(cx) {
-                Some(h) => window.focus(&h, cx),
-                None => window.focus(&self.focus, cx),
-            }
+            self.restore_focus(window, cx);
+        }
+    }
+
+    /// `restoreTerminalFocus`: the focused pane, else the root (whose
+    /// key context holds the global shortcuts).
+    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.workspace.read(cx).focused_pane_handle(cx) {
+            Some(h) => window.focus(&h, cx),
+            None => window.focus(&self.focus, cx),
         }
     }
 

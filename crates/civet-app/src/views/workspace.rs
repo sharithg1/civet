@@ -32,7 +32,7 @@ use kit::toasts::NewToast;
 use crate::app_state::AppState;
 use crate::logic::pane_tree::SplitDirection;
 use crate::models::prefs::RightTab;
-use crate::models::store::{DiffTarget, FileTab, Store, Tab, TabId, ws_key};
+use crate::models::store::{FileTab, Store, Tab, TabId, ws_key};
 use crate::terminal::TerminalPane;
 use crate::terminal::events::{
     OpenFileIn, TerminalEvent, ToastKind as TerminalToastKind, paste_as_file_tip,
@@ -121,6 +121,7 @@ impl WorkspaceView {
     /// otherwise; focus follows the store's focused pane.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_file_view(window, cx);
+        self.sync_diff_tab(cx);
         let store = self.store.read(cx);
         let Some(active) = store.active.clone() else {
             self.panes.clear();
@@ -344,7 +345,7 @@ impl WorkspaceView {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(title.to_owned())
                     .child(hint)
                     .children(extra),
@@ -352,25 +353,40 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// The diff tab's view for `path` (made again for another file).
-    fn diff_tab_view(
-        &mut self,
-        host: &str,
-        worktree: &str,
-        path: &str,
-        target: DiffTarget,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// Mounts the active diff tab's [`DiffTab`] (made again for another
+    /// file), drops it otherwise (which stops its polling). From the store
+    /// and layout observers, not render: a hidden window draws no frame, so
+    /// a view made in render would load only once one is drawn.
+    fn sync_diff_tab(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let stats = AppState::global(cx).layout.read(cx).stats_open;
+        let want = store.active.as_ref().and_then(|a| {
+            let ws = store.workspaces.get(&ws_key(&a.host_id, &a.worktree))?;
+            match ws.active()? {
+                Tab::File(FileTab {
+                    path,
+                    diff: Some(target),
+                    ..
+                }) if !stats => Some((
+                    a.host_id.clone(),
+                    a.worktree.clone(),
+                    path.clone(),
+                    target.clone(),
+                )),
+                _ => None,
+            }
+        });
+        let Some((host, worktree, path, target)) = want else {
+            self.diff_tab = None;
+            return;
+        };
         let same = self
             .diff_tab
             .as_ref()
-            .is_some_and(|t| t.read(cx).shows(host, worktree, path, &target));
+            .is_some_and(|t| t.read(cx).shows(&host, &worktree, &path, &target));
         if !same {
-            self.diff_tab = Some(cx.new(|cx| DiffTab::new(host, worktree, path, target, cx)));
+            self.diff_tab = Some(cx.new(|cx| DiffTab::new(&host, &worktree, &path, target, cx)));
         }
-        self.diff_tab
-            .clone()
-            .map_or_else(|| div().into_any_element(), |t| t.into_any_element())
     }
 
     /// The diff tab showing, if any (tests).
@@ -383,10 +399,6 @@ impl WorkspaceView {
         let p = cx.palette().clone();
         let ws = store.workspaces.get(store_key);
         let tab = ws.and_then(|w| w.active()).cloned();
-        if !matches!(&tab, Some(Tab::File(f)) if f.diff.is_some()) {
-            // Not a diff tab: stop polling for the last one.
-            self.diff_tab = None;
-        }
         let folder = store
             .active
             .as_ref()
@@ -431,19 +443,11 @@ impl WorkspaceView {
                 Some((_, view)) => view.clone().into_any_element(),
                 None => div().size_full().into_any_element(),
             },
-            Some(Tab::File(FileTab {
-                path,
-                diff: Some(target),
-                ..
-            })) => {
-                let worktree = self
-                    .store
-                    .read(cx)
-                    .active
-                    .as_ref()
-                    .map(|a| a.worktree.clone())
-                    .unwrap_or_default();
-                self.diff_tab_view(host, &worktree, &path, target, cx)
+            Some(Tab::File(FileTab { diff: Some(_), .. })) => {
+                // Mounted by `sync_diff_tab`.
+                self.diff_tab
+                    .clone()
+                    .map_or_else(|| div().into_any_element(), |t| t.into_any_element())
             }
             None => {
                 let hint = div()
@@ -589,7 +593,7 @@ impl Render for WorkspaceView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .gap_2()
+                                .gap(px(8.))
                                 .bg(p.background.opacity(0.7))
                                 .text_size(kit::theme::text::SM)
                                 .text_color(p.faint)

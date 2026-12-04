@@ -10,6 +10,7 @@
 //! ⇧⌘B, the sidebar's "Send prompt…") and [`Prompts::open_dialog`] with
 //! [`PromptDialogRequest::Edit`] (a queued prompt's sidebar row).
 
+use crate::theme::ButtonDisabledExt as _;
 use std::collections::{HashMap, HashSet};
 
 use civet_proto::{PaneId, PaneInfo, PromptTrigger, QueuedPrompt};
@@ -18,7 +19,7 @@ use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent,
     MouseButton, Subscription, Task, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::Button;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::{Disableable as _, Sizable as _};
 
@@ -818,10 +819,9 @@ impl PromptDialogView {
             .children(buttons)
             .child(
                 md(Button::new("prompt-submit"))
-                    .primary()
+                    .primary_disabled(!ok, cx)
                     .label(label)
                     .loading(busy)
-                    .disabled(!ok)
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             )
             .into_any_element()

@@ -193,7 +193,7 @@ impl TitleBar {
         } else if let Some(f) = &t.file {
             file_icon(f)
         } else {
-            IconName::SquareTerminal
+            IconName::Terminal
         };
         icon(glyph, 14., p.quiet).into_any_element()
     }
@@ -232,7 +232,7 @@ impl TitleBar {
                 .gap(px(6.))
                 .h(px(28.))
                 .pl(px(10.))
-                .pr_1()
+                .pr(px(4.))
                 .rounded(kit::theme::radius::MD)
                 .text_size(kit::theme::text::BASE)
                 .when(is_active, |d| d.bg(p.card).text_color(p.body))
@@ -281,7 +281,6 @@ impl TitleBar {
                 .when(!is_active, |d| {
                     d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
                 })
-                .tooltip(chrome::tooltip(format!("Close tab {}", t.label)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -314,11 +313,13 @@ impl TitleBar {
             self.scroll.scroll_to_item(i);
         }
         let (host, wt) = (a.host_id.clone(), a.worktree.clone());
+        // `text-quiet`, `hover:text-foreground` (gpui-component's ghost
+        // button draws its icon in the body colour).
         let new_tab = Button::new("title-new-tab")
             .ghost()
             .with_size(px(24.))
             .icon(IconName::Plus)
-            .tooltip("New tab")
+            .text_color(p.quiet)
             .ml(px(2.))
             .disabled(!connected || removing)
             .dropdown_menu(move |menu, _, _| {
@@ -357,7 +358,7 @@ impl TitleBar {
             .child(
                 div()
                     .id("title-tabs")
-                    .ml_2()
+                    .ml(px(8.))
                     .min_w_0()
                     .flex()
                     .items_center()
@@ -367,12 +368,20 @@ impl TitleBar {
                     .when(removing, |d| d.opacity(0.5))
                     .children(strip),
             )
-            .child(new_tab)
+            // `title="New tab"`: the native tooltip, at the pointer.
+            .child(
+                div()
+                    .id("title-new-tab-tip")
+                    .flex_none()
+                    .tooltip(chrome::tooltip("New tab"))
+                    .child(new_tab),
+            )
             .into_any_element()
     }
 
     /// `WorktreeActions`: the "…" menu.
-    fn worktree_actions(store: &Store, a: &WorktreeRef, _cx: &App) -> Option<AnyElement> {
+    fn worktree_actions(store: &Store, a: &WorktreeRef, cx: &App) -> Option<AnyElement> {
+        let quiet = cx.palette().quiet;
         let (repo, info) = store.worktree_info(&a.host_id, &a.worktree)?;
         let folder = is_folder_repo(Some(repo));
         let remote = format!("{}:{}", store.host_label(&a.host_id), info.path);
@@ -386,7 +395,8 @@ impl TitleBar {
                 .ghost()
                 .with_size(px(24.))
                 .icon(IconName::Ellipsis)
-                .tooltip("Worktree actions")
+                // `text-muted-foreground`.
+                .text_color(quiet)
                 // `align="end"`: the menu's right edge under the button.
                 .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                     let (path, remote) = (path.clone(), remote.clone());
@@ -492,14 +502,19 @@ impl Render for TitleBar {
             .h(px(40.))
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(4.))
             .bg(p.background)
-            .pr_2()
+            .pr(px(8.))
             .pl(if sidebar_open { px(12.) } else { inset });
         self.drag
             .apply(row)
             .when(!sidebar_open, |d| {
-                d.child(div().mr_1().flex_none().child(sidebar_toggle(false, cx)))
+                d.child(
+                    div()
+                        .mr(px(4.))
+                        .flex_none()
+                        .child(sidebar_toggle(false, cx)),
+                )
             })
             .children(
                 active

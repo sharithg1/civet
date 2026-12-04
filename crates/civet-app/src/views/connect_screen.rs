@@ -3,6 +3,7 @@
 //! ("Connect to a host"), closable with Escape / Cancel unless a connection
 //! attempt is in flight. Bootstrap progress shows under the form.
 
+use crate::theme::ButtonDisabledExt as _;
 use civet_client::events::{HostTarget, ProgressStep, TransportChoice};
 use gpui::prelude::*;
 use gpui::{
@@ -15,7 +16,7 @@ use gpui_component::spinner::Spinner;
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Sizable as _};
 
-use super::chrome::IconName;
+use super::chrome::{IconName, button_icon, ts_button, ts_input};
 use crate::app_state::AppState;
 use crate::models::store::target_host_id;
 use crate::theme::ActivePalette as _;
@@ -194,7 +195,7 @@ impl ConnectScreen {
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(8.))
                 .text_size(kit::theme::text::XS)
                 .text_color(p.quiet)
                 .child(Spinner::new().xsmall().color(p.quiet))
@@ -208,7 +209,7 @@ impl ConnectScreen {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(4.))
                     .child(
                         div()
                             .text_size(kit::theme::text::LG)
@@ -229,14 +230,14 @@ impl ConnectScreen {
                             .text_color(p.quiet)
                             .child("SSH destination"),
                     )
-                    .child(Input::new(&self.input).disabled(busy)),
+                    .child(ts_input(Input::new(&self.input).disabled(busy))),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap(px(12.))
                     .child(
                         div()
                             .flex()
@@ -277,29 +278,34 @@ impl ConnectScreen {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(
-                        Button::new("connect-ssh")
-                            .primary()
-                            .icon(IconName::Server)
-                            .label("Connect")
-                            .disabled(busy || empty)
+                        ts_button(Button::new("connect-ssh"), true)
+                            .primary_disabled(busy || empty, cx)
+                            .child(button_icon(IconName::Server))
+                            .child("Connect")
                             .on_click(cx.listener(|this, _, window, cx| this.connect_ssh(window, cx))),
                     )
                     .child(
-                        Button::new("connect-local")
-                            .outline()
-                            .icon(IconName::Laptop)
-                            .label("This Mac")
-                            .tooltip("Run civetd on this machine")
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.connect(HostTarget::Local, window, cx)
-                            })),
+                        // `title=`: the native tooltip, at the pointer.
+                        div()
+                            .id("connect-local-tip")
+                            .flex_none()
+                            .tooltip(crate::views::chrome::tooltip("Run civetd on this machine"))
+                            .child(
+                                ts_button(Button::new("connect-local"), true)
+                                    .outline()
+                                    .child(button_icon(IconName::Laptop))
+                                    .child("This Mac")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.connect(HostTarget::Local, window, cx)
+                                    })),
+                            ),
                     )
                     .when(dialog, |d| {
                         d.child(div().flex_1()).child(
-                            Button::new("connect-cancel")
+                            ts_button(Button::new("connect-cancel"), false)
                                 .ghost()
                                 .label("Cancel")
                                 .disabled(busy)

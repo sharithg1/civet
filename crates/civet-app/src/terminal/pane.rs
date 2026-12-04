@@ -18,6 +18,8 @@
 //!   (the Edit menu) — ⇧⌘V in the pane works on its own;
 //! - `cx.subscribe(&pane, …)` for [`TerminalEvent`].
 
+use crate::views::chrome::status_dot;
+use crate::views::chrome::{TipSide, TooltipExt as _};
 use civet_client::hosts::HostFile;
 use civet_proto::{AgentStatus, PaneId, PaneInfo, TermSize};
 use gpui::prelude::*;
@@ -27,7 +29,7 @@ use gpui::{
     relative,
 };
 use gpui_component::menu::PopupMenu;
-use kit::chrome::{DotKind, IconName, icon, menu_row, status_dot, tooltip};
+use kit::chrome::{DotKind, IconName, icon, menu_row};
 
 use super::element::Padding;
 use super::events::{OpenFileIn, TerminalEvent, Toast, pane_error_title};
@@ -502,7 +504,7 @@ impl TerminalPane {
             .cursor_pointer()
             .text_color(p.quiet)
             .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-            .tooltip(tooltip(label))
+            .tip_side(label, TipSide::Bottom)
             // Keep the click from refocusing the pane (and its terminal).
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| f(this, window, cx)))
