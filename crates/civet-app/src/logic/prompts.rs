@@ -7,6 +7,9 @@ use std::collections::HashMap;
 
 use civet_proto::{PaneId, PaneInfo, PromptTrigger, WorktreeInfo};
 
+pub use super::worktree_view::agent_name;
+use super::worktree_view::agent_title_of;
+
 /// One agent pane a prompt can go to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PaneRef {
@@ -75,44 +78,10 @@ pub fn agent_panes_of<'a>(
     out
 }
 
-/// Strip leading spinner / status glyphs agents put in terminal titles
-/// ("✳ Fix …"), worktree-view.ts `cleanTitle`.
-fn clean_title(title: &str) -> &str {
-    title
-        .trim_start_matches(|c: char| !c.is_alphanumeric())
-        .trim()
-}
-
 /// An agent pane's own title, or None while it is only a placeholder
 /// ("✳ Claude Code") or the command line (worktree-view.ts `agentTitle`).
 pub fn agent_title(p: &PaneInfo) -> Option<&str> {
-    let t = clean_title(&p.title);
-    let low = t.to_lowercase();
-    if t.is_empty() || ["claude code", "claude", "codex"].contains(&low.as_str()) {
-        return None;
-    }
-    if low == p.agent.as_deref().unwrap_or("").to_lowercase()
-        || low == p.command.join(" ").to_lowercase()
-    {
-        return None;
-    }
-    Some(t)
-}
-
-/// "claude" → "Claude"; custom commands use their program name
-/// (worktree-view.ts `agentName`).
-pub fn agent_name(p: &PaneInfo) -> String {
-    let raw = p
-        .agent
-        .as_deref()
-        .or(p.command.first().map(String::as_str))
-        .unwrap_or("agent");
-    let base = raw.rsplit('/').next().unwrap_or(raw);
-    let mut chars = base.chars();
-    match chars.next() {
-        Some(c) => c.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
+    agent_title_of(&p.title, p.agent.as_deref(), &p.command)
 }
 
 /// "Claude · Fix the flaky test" for a target row; `prompt` is the pane's

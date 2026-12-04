@@ -10,6 +10,8 @@
 //!
 //! Hit indexes are char indexes (the TS counts UTF-16 units).
 
+use super::worktree_view::{FieldsMatch, basename, match_fields, split_branch};
+
 /// One worktree the switcher can show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitcherEntry {
@@ -66,80 +68,6 @@ pub struct SwitcherOpts<'a> {
     pub mru: &'a [String],
     pub current_key: Option<&'a str>,
     pub recent_count: usize,
-}
-
-/// Lowercase, one char per char (indexes line up with the text's).
-fn lower_chars(s: &str) -> Vec<char> {
-    s.chars()
-        .map(|c| {
-            let mut l = c.to_lowercase();
-            match (l.next(), l.next()) {
-                (Some(x), None) => x,
-                _ => c,
-            }
-        })
-        .collect()
-}
-
-/// Subsequence match; consecutive and word-start characters score higher
-/// (worktree-view.ts `fuzzy`).
-fn fuzzy(q: &str, text: &str) -> Option<(f64, Vec<usize>)> {
-    let t = lower_chars(text);
-    let mut i = 0;
-    let mut score = 0.0;
-    let mut last: isize = -2;
-    let mut idxs = Vec::new();
-    for ch in q.chars() {
-        let j = (i..t.len()).find(|&k| t[k] == ch)?;
-        let mut sc = 1.0;
-        if j as isize == last + 1 {
-            sc += 3.0;
-        }
-        if j == 0 || matches!(t[j - 1], '/' | '-' | '_' | '.') || t[j - 1].is_whitespace() {
-            sc += 2.0;
-        }
-        score += sc;
-        idxs.push(j);
-        last = j as isize;
-        i = j + 1;
-    }
-    Some((score - t.len() as f64 * 0.01, idxs))
-}
-
-/// Every token must match one of the fields; each token goes to its best
-/// field. The first field (the primary label) gets a bonus
-/// (worktree-view.ts `matchFields`).
-fn match_fields(tokens: &[String], fields: &[&str]) -> Option<(f64, Vec<Vec<usize>>)> {
-    let mut total = 0.0;
-    let mut hits = vec![Vec::new(); fields.len()];
-    for tk in tokens {
-        let mut best: Option<(f64, Vec<usize>, usize)> = None;
-        for (i, f) in fields.iter().enumerate() {
-            let Some((score, idxs)) = fuzzy(tk, f) else {
-                continue;
-            };
-            let sc = score + if i == 0 { 0.5 } else { 0.0 };
-            if best.as_ref().is_none_or(|b| sc > b.0) {
-                best = Some((sc, idxs, i));
-            }
-        }
-        let (sc, idxs, bi) = best?;
-        total += sc;
-        hits[bi].extend(idxs);
-    }
-    Some((total, hits))
-}
-
-/// The branch's last segment (`team/tabs` → `tabs`).
-fn short_name(branch: &str) -> &str {
-    branch.rsplit('/').next().unwrap_or(branch)
-}
-
-fn basename(path: &str) -> &str {
-    path.trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or(path)
 }
 
 pub fn switcher_groups(entries: &[SwitcherEntry], opts: SwitcherOpts<'_>) -> Vec<SwitcherGroup> {
@@ -220,14 +148,14 @@ pub fn switcher_groups(entries: &[SwitcherEntry], opts: SwitcherOpts<'_>) -> Vec
     let mut rows: Vec<SwitcherRow> = Vec::new();
     for e in entries {
         let dir = basename(&e.path);
-        let Some((base, hits)) = match_fields(
+        let Some(FieldsMatch { score: base, hits }) = match_fields(
             &tokens,
             &[&e.name, &e.project, e.task.as_deref().unwrap_or(""), dir],
         ) else {
             continue;
         };
         let name = e.name.to_lowercase();
-        let short = short_name(&e.name).to_lowercase();
+        let short = split_branch(&e.name).1.to_lowercase();
         let mut score = base;
         if name == q || short == q || dir.to_lowercase() == q {
             score += 20.0;

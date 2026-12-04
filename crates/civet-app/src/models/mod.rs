@@ -1,3 +1,22 @@
-//! The app's models (GPUI entities). See docs/GPUI-PORT.md "Layout".
+//! The app's state as GPUI entities, ported from `ui/src/state`.
+//!
+//! - [`prefs`]: preferences (`prefs.ts`), saved to `<state>/desktop/prefs.json`.
+//! - [`saved_hosts`]: hosts reconnected at launch (`saved-hosts.ts`).
+//! - [`local_storage`]: the one-time import of the Tauri app's WebKit
+//!   localStorage into those two files.
+//! - [`toasts`]: toasts over `kit::toasts` plus Civet's extras.
+//! - [`layout`]: panels, overlays and dialog requests (UI-only store state).
+//! - [`store`]: the daemon mirror and the workspaces (`store.ts`).
+//! - [`floating`]: floating workspaces (`floating.ts`).
+//! - [`updates`]: in-app updates (`kit::updater`; see `crate::updater`).
+//!
+//! [`AppState`](crate::app_state::AppState) holds one of each.
 
+pub mod floating;
+pub mod layout;
+pub mod local_storage;
+pub mod prefs;
+pub mod saved_hosts;
+pub mod store;
+pub mod toasts;
 pub mod updates;

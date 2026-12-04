@@ -393,7 +393,7 @@ mod shots {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
         gpui_platform::application()
-            .with_assets(civet_app::assets::Assets::default())
+            .with_assets(civet_app::assets::Assets)
             .run(move |cx: &mut App| {
                 civet_app::app::init(cx);
                 cx.set_activation_policy(ActivationPolicy::Accessory);

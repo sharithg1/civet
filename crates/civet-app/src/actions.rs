@@ -1,16 +1,62 @@
-//! App-wide actions (namespace `civet`). The terminal's own actions are in
-//! [`crate::terminal::view`] (namespace `terminal`). Bindings: [`crate::keymap`].
+//! Every app-level action. The terminal's own (Copy, Paste, SelectAll,
+//! ClearScrollback) live in `terminal::view`.
+//!
+//! Global shortcuts (App.tsx `useShortcuts`) are bound in the `Workspace`
+//! key context (the root view) by `keymap`, and handled by
+//! `views::root::RootView`.
 
 use gpui::actions;
 
 actions!(
     civet,
     [
-        /// ⌘Q: quit.
         Quit,
-        /// Edit → Paste as File (⇧⌘V): the clipboard text saved as a file on
-        /// the focused pane's host, its path typed into the pane
-        /// (paste-as-file.ts). Handled by the terminal.
+        /// ⇧⌘V: paste the clipboard as a file in the worktree (Edit menu).
         PasteAsFile,
+        /// App menu "About Civet".
+        About,
+        /// App menu "Check for Updates…".
+        CheckForUpdates,
+        /// ⌘, : Settings (toggles).
+        OpenSettings,
+        /// ⌘K / ⌘P: the worktree switcher (toggles).
+        ToggleSwitcher,
+        /// ⇧⌘B: send a prompt to agents.
+        SendPrompt,
+        /// ⌘O: Add project.
+        AddProject,
+        /// ⌘T: a terminal tab in the active worktree.
+        NewTerminal,
+        /// ⌘D: split the focused pane to the right.
+        SplitRight,
+        /// ⇧⌘D: split the focused pane down.
+        SplitDown,
+        /// ⌘W: close the focused pane or the file tab.
+        CloseFocused,
+        /// ⌥` : the previously selected worktree.
+        PreviousWorktree,
+        /// ⌥↓: the next worktree in the sidebar.
+        NextWorktreeInList,
+        /// ⌥↑: the previous worktree in the sidebar.
+        PrevWorktreeInList,
+        /// ⌥B: the sidebar.
+        ToggleSidebar,
+        /// ⌥E: the right panel.
+        ToggleRightPanel,
+        /// ⌥N: New worktree in the active project.
+        NewWorktree,
+        /// ⌥T: a terminal tab (connected only).
+        OptionTerminal,
+        /// ⌥C: a Claude Code tab.
+        NewClaudeTab,
+        /// ⌥X: a Codex tab.
+        NewCodexTab,
+        /// Escape: closes the topmost overlay (switcher, settings).
+        Dismiss,
     ]
 );
+
+/// ⌥1…⌥9: the n-th tab (0-based) of the active worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, gpui::Action)]
+#[action(namespace = civet, no_json)]
+pub struct ActivateTab(pub usize);
