@@ -144,7 +144,7 @@ fn open(
 fn main() {
     let out = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| ".".into()));
     gpui_platform::application()
-        .with_assets(Assets::default())
+        .with_assets(Assets)
         .run(move |cx: &mut App| {
             cx.set_activation_policy(ActivationPolicy::Accessory);
             gpui_component::init(cx);

@@ -30,6 +30,26 @@ pub const TRAFFIC_LIGHTS: (f32, f32) = (14., 16.);
 /// The variable for [`background`].
 pub const BACKGROUND_ENV: &str = "CIVET_DEV_BACKGROUND";
 
+/// The main window's size: [`WINDOW_SIZE`], or `CIVET_DEV_WINDOW_SIZE=WxH`
+/// (feature `dev-hooks`; the review shots are 1400×900 and 1000×700).
+pub fn window_size() -> (f32, f32) {
+    #[cfg(feature = "dev-hooks")]
+    if let Some(size) = std::env::var("CIVET_DEV_WINDOW_SIZE")
+        .ok()
+        .and_then(|v| parse_size(&v))
+    {
+        return size;
+    }
+    WINDOW_SIZE
+}
+
+/// `"1400x900"` → (1400, 900).
+pub fn parse_size(v: &str) -> Option<(f32, f32)> {
+    let (w, h) = v.trim().split_once('x')?;
+    let (w, h) = (w.parse::<f32>().ok()?, h.parse::<f32>().ok()?);
+    (w >= WINDOW_MIN_SIZE.0 && h >= WINDOW_MIN_SIZE.1).then_some((w, h))
+}
+
 /// `CIVET_DEV_BACKGROUND=1` (feature `dev-hooks`): the app stays off the
 /// screen of whoever uses this Mac: an accessory app (no Dock icon, no menu
 /// bar) that never activates and opens its windows hidden. Drive it with
@@ -103,7 +123,7 @@ pub fn run() {
     let handle = rt.handle().clone();
 
     gpui_platform::application()
-        .with_assets(Assets::default())
+        .with_assets(Assets)
         .run(move |cx: &mut App| {
             init(cx);
             crate::notifications::init(cx);
@@ -120,7 +140,7 @@ pub fn run() {
             ));
             let (client, events) = Client::new(handle.clone(), connector, Default::default());
             watch_platform(&client, cx);
-            let state = AppState::init(client.clone(), &state_dir, WINDOW_SIZE.0, cx);
+            let state = AppState::init(client.clone(), &state_dir, window_size().0, cx);
             let init_store = state.store.update(cx, |s, cx| s.init_app(cx));
             init_store.detach();
             let window = match open_main_window(cx) {
@@ -165,6 +185,10 @@ pub fn run() {
             }
             if std::env::var_os("CIVET_DEV_STATS").is_some() {
                 dev::log_stats(window, cx);
+            }
+            #[cfg(feature = "screenshot")]
+            if let Some(path) = std::env::var_os("CIVET_DEV_ABOUT_SHOT") {
+                screenshot::about(path.into(), cx);
             }
             #[cfg(feature = "screenshot")]
             if let Some(path) = std::env::var_os("CIVET_SCREENSHOT") {
@@ -270,7 +294,7 @@ fn spawn_event_loop(
 /// title bar with the traffic lights at Tauri's place; the app draws the
 /// title row and moves the window from it (`kit::chrome::WindowDrag`).
 pub fn main_window_options(cx: &App) -> WindowOptions {
-    let (w, h) = WINDOW_SIZE;
+    let (w, h) = window_size();
     let (min_w, min_h) = WINDOW_MIN_SIZE;
     let (lx, ly) = TRAFFIC_LIGHTS;
     WindowOptions {
@@ -422,6 +446,29 @@ mod screenshot {
                 Err(err) => tracing::error!("window gone: {err:#}"),
             }
             cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
+    /// `CIVET_DEV_ABOUT_SHOT=path`: opens the About window and, a second
+    /// later, writes its frame to `path` (the app keeps running).
+    pub fn about(path: PathBuf, cx: &mut App) {
+        crate::views::about::open(cx);
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1000))
+                .await;
+            let Some(window) = cx.update(|cx| crate::views::about::window(cx)) else {
+                return tracing::error!("about shot: no About window");
+            };
+            let result = cx.update_window(window.into(), |_, window, cx| {
+                kit::dev::save_frame(window, cx, &path)
+            });
+            match result {
+                Ok(Ok(())) => tracing::info!("about shot written to {}", path.display()),
+                Ok(Err(err)) => tracing::error!("about shot: {err:#}"),
+                Err(err) => tracing::error!("about window gone: {err:#}"),
+            }
         })
         .detach();
     }
