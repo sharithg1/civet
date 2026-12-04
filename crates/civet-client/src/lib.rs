@@ -1,5 +1,5 @@
-//! Civet's desktop client core, shared by the Tauri app (`civet-desktop`)
-//! and the GPUI app (`civet-app`); no UI toolkit (docs/INTERFACES.md §6).
+//! Civet's desktop client core, used by the desktop app (`civet-app`); no UI
+//! toolkit (docs/INTERFACES.md §6).
 //!
 //! * [`hosts`]: `HostManager`, one `ClientSession` per host, the per-host
 //!   event task, and the logic behind every UI command.

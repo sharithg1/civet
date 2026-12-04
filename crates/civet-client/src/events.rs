@@ -439,7 +439,7 @@ pub struct LaunchedAgent {
     pub pane: civet_proto::PaneInfo,
 }
 
-/// Where the core reports to the UI (the Tauri app emits events and shows
+/// Where the core reports to the UI (the app updates its models and shows
 /// native notifications; tests record).
 pub trait UiEvents: Send + Sync + 'static {
     /// `civet://host-state`

@@ -11,7 +11,6 @@ use gpui::{
     AnyElement, App, Context, DismissEvent, Entity, SharedString, Subscription, Window, div, px,
     relative,
 };
-use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::popover::{Popover, PopoverState};
 
@@ -153,7 +152,10 @@ impl StatusBar {
                     .gap(px(6.))
                     .child(icon(IconName::Server, 14., p.quiet))
                     .child(host.label.clone())
-                    .child(host_state_dot(&host, cx))
+                    .child(
+                        host_state_dot(&host, cx)
+                            .when(host.state == HostState::Disconnected, |d| d.border_dashed()),
+                    )
                     .child(
                         div()
                             .text_size(kit::theme::text::XS)
@@ -173,6 +175,8 @@ impl StatusBar {
         Some(
             Popover::new("host-popover")
                 .anchor(Anchor::BottomLeft)
+                // `sideOffset={6}`.
+                .offset(px(6.))
                 // `w-[280px] px-3.5 py-3` live on the body; the panel adds no padding.
                 .w(px(280.))
                 .p_0()
@@ -257,13 +261,25 @@ fn host_popover_content(host_id: &str, popover: Entity<PopoverState>, cx: &App) 
         s(shells)
     );
     let close = move |cx: &mut App| popover.update(cx, |_, cx| cx.emit(DismissEvent));
+    // `btn`: h-7 rounded-md border-input bg-card text-sm text-soft,
+    // hover:bg-hover-strong hover:text-foreground.
+    let (hover, body) = (p.hover_strong, p.body);
     let btn = |id: &'static str, label: SharedString| {
-        Button::new(id)
-            .outline()
-            .small()
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
             .h(px(28.))
+            .cursor_pointer()
+            .rounded(kit::theme::radius::MD)
+            .border_1()
+            .border_color(p.input)
+            .bg(p.card)
             .text_size(kit::theme::text::SM)
-            .label(label)
+            .text_color(p.soft)
+            .hover(move |s| s.bg(hover).text_color(body))
+            .child(label)
     };
     let id = host_id.to_owned();
     let (c1, c2, c3, c4) = (close.clone(), close.clone(), close.clone(), close);
@@ -287,6 +303,8 @@ fn host_popover_content(host_id: &str, popover: Entity<PopoverState>, cx: &App) 
         )
         .child(
             div()
+                // `leading-normal`.
+                .line_height(px(18.))
                 .text_color(p.quiet)
                 .child(details)
                 .child(div().child(running)),

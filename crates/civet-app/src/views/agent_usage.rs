@@ -410,23 +410,30 @@ impl AgentUsagePanel {
                 Some(w) => wt_name(&w.0),
                 None => s.cwd.clone(),
             };
+            // One run of text, so a long model name ends in "…" (`truncate`
+            // on a flex row clips it instead); the " +N" in text-dim.
+            let mut label = s
+                .models
+                .first()
+                .map_or_else(|| "–".to_owned(), |m| model_label(m));
+            let first = label.len();
+            if s.models.len() > 1 {
+                label.push_str(&format!(" +{}", s.models.len() - 1));
+            }
+            let more = (first < label.len()).then(|| {
+                (
+                    first..label.len(),
+                    gpui::HighlightStyle {
+                        color: Some(p.dim),
+                        ..Default::default()
+                    },
+                )
+            });
             let model = div()
-                .flex()
                 .min_w_0()
                 .truncate()
                 .text_color(p.quiet)
-                .child(
-                    s.models
-                        .first()
-                        .map_or_else(|| "–".to_owned(), |m| model_label(m)),
-                )
-                .when(s.models.len() > 1, |d| {
-                    d.child(
-                        div()
-                            .text_color(p.dim)
-                            .child(format!(" +{}", s.models.len() - 1)),
-                    )
-                })
+                .child(gpui::StyledText::new(label).with_highlights(more))
                 .into_any_element();
             let spend = if s.unpriced_tokens > 0 && s.cost_micros == 0 {
                 titled(("usage-unpriced", i), "No price for this model")

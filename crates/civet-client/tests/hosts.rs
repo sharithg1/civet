@@ -1,4 +1,4 @@
-//! Drives the command layer (`HostManager`, which every Tauri command wraps)
+//! Drives the command layer (`HostManager`, behind every UI command)
 //! against a real in-process `civetd` daemon (QUIC and the unix-socket stream
 //! link), with recording UI and channel sinks.
 

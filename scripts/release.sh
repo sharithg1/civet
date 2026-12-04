@@ -8,8 +8,8 @@
 #   scripts/release.sh 0.1.5 --allow-branch   # release from a branch other than main
 #
 # Updates: root Cargo.toml ([workspace.package] version, inherited by every
-# crate; scripts/bundle.sh writes it into Civet.app's Info.plist), Cargo.lock,
-# and crates/civet-desktop/tauri.conf.json ("version") while it exists.
+# crate; scripts/bundle.sh writes it into Civet.app's Info.plist) and
+# Cargo.lock.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -75,19 +75,9 @@ awk -v v="$version" '
     in_pkg && !done && /^version[ \t]*=/ { print "version = \"" v "\""; done = 1; next }
     { print }
 ' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
-# The files carrying the version: Cargo.toml, Cargo.lock, and the Tauri
-# app's tauri.conf.json while it still exists (the GPUI app's Info.plist gets
-# it from scripts/bundle.sh).
+# The files carrying the version: Cargo.toml and Cargo.lock (the app's
+# Info.plist gets it from scripts/bundle.sh).
 versioned=(Cargo.toml Cargo.lock)
-tauri_conf=crates/civet-desktop/tauri.conf.json
-if [ -f "$tauri_conf" ]; then
-    versioned+=("$tauri_conf")
-    # The top-level "version" key (two-space indent), first match only.
-    awk -v v="$version" '
-        !done && /^  "version": *"[^"]*"/ { sub(/"version": *"[^"]*"/, "\"version\": \"" v "\""); done = 1 }
-        { print }
-    ' "$tauri_conf" > "$tauri_conf.tmp" && mv "$tauri_conf.tmp" "$tauri_conf"
-fi
 # Cargo.lock: rewrite the workspace members' versions only (no dependency updates).
 cargo update --workspace --offline -q 2>/dev/null || cargo update --workspace -q
 

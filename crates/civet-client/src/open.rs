@@ -2,7 +2,6 @@
 //! default app), forwarded ports, pull requests and Markdown links (in the
 //! default browser). Every URL is checked before `open` sees it, so nothing
 //! the daemon or a document supplies can launch anything else locally.
-//! Shared by the Tauri commands and the GPUI app.
 
 use std::path::Path;
 

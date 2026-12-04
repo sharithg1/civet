@@ -15,7 +15,7 @@ pub const FLUSH_DELAY: Duration = Duration::from_millis(4);
 /// Flush as soon as the buffer exceeds this many bytes.
 pub const FLUSH_BYTES: usize = 256 * 1024;
 
-/// Where a pane's channel messages go (a Tauri `Channel` in the app, an mpsc
+/// Where a pane's channel messages go (the pane's view in the app, an mpsc
 /// in tests).
 pub trait RecordSink: Send + Sync + 'static {
     /// Deliver one message (one or more records). False if the receiver is

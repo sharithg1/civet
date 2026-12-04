@@ -18,13 +18,24 @@ use gpui::{
     SharedString, Stateful, TextRun, Window, canvas, div, point, px, size, svg,
 };
 use gpui_component::Icon;
-pub use kit::chrome::{DotKind, IconName, WindowDrag, icon, kbd, status_dot, vsep};
+pub use kit::chrome::{DotKind, IconName, WindowDrag, icon, kbd, vsep};
 
 use crate::app_state::AppState;
 use crate::logic::worktree_view::{Pane, PaneWhat, pane_what, tab_labels};
 use crate::models::store::{DiffSide, DiffTarget, HostView, Store, Tab, TabId, ws_key};
 use crate::theme::ActivePalette as _;
 use kit::theme::hex;
+
+/// `StatusDot`: kit's dot, with the dashed ring StatusDot.tsx draws while
+/// the host is unreachable (`disc`: `border-dashed`); kit draws it solid.
+pub fn status_dot(kind: DotKind, size: f32, cx: &App) -> Div {
+    let d = kit::chrome::status_dot(kind, size, cx);
+    if kind == DotKind::Disc {
+        d.border_dashed()
+    } else {
+        d
+    }
+}
 
 /// Claude's brand colour (ClaudeLogo.tsx `#D97757`).
 pub const CLAUDE_ORANGE: u32 = 0xd97757;
@@ -233,7 +244,7 @@ pub fn host_state_dot(h: &HostView, cx: &App) -> Div {
         HostState::Failed => DotKind::Err,
         HostState::Disconnected => DotKind::Disc,
     };
-    status_dot(kind, 6., cx).when(matches!(kind, DotKind::Disc), |d| d.border_dashed())
+    status_dot(kind, 6., cx)
 }
 
 /// `SidebarToggle`: ⌥B.
@@ -310,36 +321,6 @@ pub fn ring_glyph(size: f32, cx: &App) -> Div {
         .rounded_full()
         .border(px(1.5))
         .border_color(cx.palette().faint)
-}
-
-/// dropdown-menu.tsx `DropdownMenuItem`: 26 px tall, a 16 px icon in
-/// `muted-foreground`, a 13 px label, 8 px apart; `variant="destructive"`
-/// turns both red. gpui-component's own icon items are ~21 px with 13 px
-/// icons.
-pub fn menu_icon_row(
-    name: IconName,
-    label: impl Into<SharedString>,
-    destructive: bool,
-) -> gpui_component::menu::PopupMenuItem {
-    let label: SharedString = label.into();
-    gpui_component::menu::PopupMenuItem::element(move |_, cx| {
-        let p = cx.palette();
-        let (fg, icon_fg) = if destructive {
-            (p.destructive, p.destructive)
-        } else {
-            (p.body, p.quiet)
-        };
-        div()
-            .flex_1()
-            .h(px(26.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .text_size(kit::theme::text::SM)
-            .text_color(fg)
-            .child(icon(name, 16., icon_fg))
-            .child(div().whitespace_nowrap().child(label.clone()))
-    })
 }
 
 /// button.tsx `size="default"`: `h-9` (36 px), `px-4` (`px-3` beside an

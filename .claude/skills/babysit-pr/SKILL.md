@@ -101,10 +101,9 @@ the command from `.github/workflows/ci.yml`:
 | --- | --- |
 | rustfmt + version check | `cargo fmt --all --check`, `scripts/check-version.sh` |
 | clippy (macOS, all crates) | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` |
-| clippy (Linux, daemon crates) | same with `--exclude civet-desktop` (Linux-only `cfg` code: read the log carefully, it may not reproduce on macOS) |
+| clippy (Linux, daemon crates) | same with `--exclude civet-app` (Linux-only `cfg` code: read the log carefully, it may not reproduce on macOS) |
 | test | `cargo nextest run --workspace --all-features --locked` (`cargo test` if nextest is missing) |
 | doctests | `cargo test --doc --workspace --all-features --locked` |
-| desktop UI | in `crates/civet-desktop/ui`: `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint`, `pnpm test` |
 
 Fix the cause, not the symptom: no `#[ignore]`, `allow(...)`, skipped
 tests or loosened lints unless the user agrees. A test that fails on CI but

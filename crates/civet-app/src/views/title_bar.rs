@@ -14,6 +14,8 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+
+use crate::views::sidebar::menus::menu_row;
 use gpui_component::{Disableable as _, Icon, Sizable as _};
 
 use super::chrome::{
@@ -399,7 +401,7 @@ impl TitleBar {
                 .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                     let (path, remote) = (path.clone(), remote.clone());
                     let mut menu = menu.min_w(px(224.)).item(
-                        chrome::menu_icon_row(IconName::Copy, "Copy remote path", false).on_click(
+                        menu_row("Copy remote path", Some(IconName::Copy), false, false).on_click(
                             move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
                                 if let Some(s) = AppState::try_global(cx).cloned() {
@@ -414,7 +416,7 @@ impl TitleBar {
                     );
                     if !folder {
                         menu = menu.item(
-                            chrome::menu_icon_row(IconName::GitBranch, "Branch details", false)
+                            menu_row("Branch details", Some(IconName::GitBranch), false, false)
                                 .on_click(|_, _, cx| {
                                     if let Some(s) = AppState::try_global(cx).cloned() {
                                         s.layout.update(cx, |l, cx| {
@@ -426,9 +428,10 @@ impl TitleBar {
                     }
                     if let Some(pr) = pr.clone() {
                         menu = menu.item(
-                            chrome::menu_icon_row(
-                                IconName::ExternalLink,
+                            menu_row(
                                 format!("Open PR #{} on GitHub", pr.number),
+                                Some(IconName::ExternalLink),
+                                false,
                                 false,
                             )
                             .on_click(move |_, _, cx| {
@@ -440,7 +443,7 @@ impl TitleBar {
                     if !is_main {
                         let t = target.clone();
                         menu = menu.separator().item(
-                            chrome::menu_icon_row(IconName::Trash, "Remove worktree…", true)
+                            menu_row("Remove worktree…", Some(IconName::Trash), true, !connected)
                                 .disabled(!connected)
                                 .on_click(move |_, _, cx| {
                                     if let Some(s) = AppState::try_global(cx).cloned() {

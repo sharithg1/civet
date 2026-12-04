@@ -14,13 +14,11 @@ pub const DAEMON_JSON: &str = "daemon.json";
 pub const SOCKET_FILE: &str = "civetd.sock";
 /// Persisted client id (hex), client side.
 pub const CLIENT_ID_FILE: &str = "client-id";
-/// Persisted client id of civet-desktop. Each client app needs its own id:
-/// the daemon keeps one live connection per id and closes the older one
-/// (REPLACED) when another connects with the same id.
+/// Persisted client id of the desktop app (civet-app; the Tauri app before
+/// it, under the same name). Each client app needs its own id: the daemon
+/// keeps one live connection per id and closes the older one (REPLACED)
+/// when another connects with the same id.
 pub const DESKTOP_CLIENT_ID_FILE: &str = "client-id-desktop";
-/// Persisted client id of the GPUI desktop app (civet-app), so it can run
-/// next to civet-desktop while it is being ported.
-pub const GPUI_CLIENT_ID_FILE: &str = "client-id-gpui";
 
 /// The state directory: `$CIVET_STATE_DIR` if set and non-empty, else
 /// `~/.civet` (else `./.civet` when the home directory is unknown).

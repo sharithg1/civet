@@ -67,9 +67,8 @@ pub fn current_version() -> &'static str {
 
 // ── The key ───────────────────────────────────────────────────────────────
 
-/// The Tauri app's updater public key (`plugins.updater.pubkey` in
-/// `crates/civet-desktop/tauri.conf.json`, minisign key id
-/// 44AE40B86E006ADB). Installed apps, Tauri and GPUI alike, accept only
+/// The Tauri app's updater public key (`plugins.updater.pubkey` in its
+/// tauri.conf.json, minisign key id 44AE40B86E006ADB). Installed apps, Tauri and GPUI alike, accept only
 /// updates signed with its private key (`TAURI_SIGNING_PRIVATE_KEY`).
 pub const PRODUCTION_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ0QUU0MEI4NkUwMDZBREIKUldUYmFnQnV1RUN1Uk9DZThNT09WbUNmc0JmbFhmSmpmOGt2VnZnM2Roa1VkMTJPR2hPdElNZWsK";
 

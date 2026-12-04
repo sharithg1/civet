@@ -16,6 +16,7 @@ use super::chrome::{IconName, icon, right_panel_toggle, tooltip};
 use super::files_tab::FilesTab;
 use super::ports_tab::PortsTab;
 use crate::app_state::AppState;
+use crate::models::changes::WindowShown;
 use crate::models::prefs::RightTab;
 use crate::theme::{ActivePalette as _, MONO_FONT, text};
 
@@ -61,6 +62,13 @@ impl std::fmt::Debug for RightPanel {
     }
 }
 
+/// Whether `window` counts as on screen for polling: always in background
+/// mode ([`crate::app::background`]), whose hidden window is driven and
+/// shot as if shown.
+fn shown(window: &Window) -> bool {
+    window.is_visible() || crate::app::background()
+}
+
 impl RightPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = AppState::global(cx).clone();
@@ -69,14 +77,21 @@ impl RightPanel {
         let subs = vec![
             cx.observe_in(&state.layout, window, |this, _, window, cx| {
                 this.sync_git(window, cx);
+                this.sync_files(cx);
                 cx.notify();
             }),
             cx.observe_in(&state.store, window, |this, _, window, cx| {
                 this.sync_git(window, cx);
+                this.sync_files(cx);
                 cx.notify();
             }),
             cx.observe(&state.prefs, |_, _, cx| cx.notify()),
+            // `document.visibilityState` for the git pollers.
+            cx.observe_window_visibility(window, |_, _, window, cx| {
+                cx.set_global(WindowShown(shown(window)));
+            }),
         ];
+        cx.set_global(WindowShown(shown(window)));
         Self {
             files: cx.new(|cx| FilesTab::new(window, cx)),
             ports: cx.new(|cx| PortsTab::new("", "", false, cx)),
@@ -98,6 +113,45 @@ impl RightPanel {
         } else {
             self.git = GitPanels::default();
         }
+    }
+
+    /// Points the Files tab at the active worktree while it is the tab
+    /// shown (FilesTab mounting, which loads the listing). Why from the
+    /// observers and not only while drawing: a hidden or occluded window
+    /// draws no frames, so the first listing would not even be asked for
+    /// until the window is next drawn.
+    pub fn sync_files(&mut self, cx: &mut Context<Self>) {
+        let state = AppState::global(cx).clone();
+        if !state.layout.read(cx).right_panel_open {
+            return;
+        }
+        let target = {
+            let s = state.store.read(cx);
+            s.active.as_ref().and_then(|a| {
+                let folder = s.is_folder_worktree(&a.host_id, &a.worktree);
+                let (repo, info) = s.worktree_info(&a.host_id, &a.worktree)?;
+                // A workspace's roots may be repositories: it keeps the
+                // ignored toggle.
+                let kind_folder = repo.kind == civet_client::events::RepoKind::Folder;
+                Some((
+                    a.host_id.clone(),
+                    a.worktree.clone(),
+                    info.path.clone(),
+                    s.is_connected(&a.host_id),
+                    folder,
+                    kind_folder,
+                ))
+            })
+        };
+        let Some((host, wt, root, connected, folder, kind_folder)) = target else {
+            return;
+        };
+        if shown_right_tab(state.layout.read(cx).right_tab, folder) != RightTab::Files {
+            return;
+        }
+        self.files.update(cx, |f, cx| {
+            f.set_target(&host, &wt, &root, connected, kind_folder, cx)
+        });
     }
 
     /// The Files tab's view.
@@ -193,7 +247,7 @@ impl RightPanel {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(4.))
                     .rounded(kit::theme::radius::MD)
                     .px(px(6.))
                     .text_size(text::BASE)
@@ -223,7 +277,7 @@ impl RightPanel {
             .flex()
             .items_center()
             .gap(px(2.))
-            .px_2()
+            .px(px(8.))
             .child(
                 div()
                     .flex()
@@ -246,7 +300,7 @@ impl RightPanel {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap_3()
+            .gap(px(12.))
             .px(px(32.))
             .pb(px(64.))
             .text_size(text::SM)
@@ -263,25 +317,16 @@ impl RightPanel {
             return Self::empty(cx);
         };
         let (host, wt) = (active.host_id, active.worktree);
-        let (info, connected) = {
+        let (known, connected) = {
             let s = state.store.read(cx);
-            (
-                s.worktree_info(&host, &wt)
-                    .map(|(repo, info)| (info.path.clone(), repo.kind)),
-                s.is_connected(&host),
-            )
+            (s.worktree_info(&host, &wt).is_some(), s.is_connected(&host))
         };
-        let Some((root, kind)) = info else {
+        if !known {
             return div().flex_1().into_any_element();
-        };
+        }
         match tab {
             RightTab::Files => {
-                // A workspace's roots may be repositories: it keeps the
-                // ignored toggle.
-                let folder = kind == civet_client::events::RepoKind::Folder;
-                self.files.update(cx, |f, cx| {
-                    f.set_target(&host, &wt, &root, connected, folder, cx)
-                });
+                self.sync_files(cx);
                 self.files.clone().into_any_element()
             }
             RightTab::Changes => self.changes_body(&host, &wt, connected, window, cx),

@@ -321,8 +321,23 @@ fn markdown_style(p: &Palette) -> TextViewStyle {
                 .border_color(p.border_strong)
                 .pl(px(BODY_SIZE)),
         )
+        // `ul { padding-left: 2em }` with the marker outside, in the item's
+        // colour (gpui-base's default is a 1.4em column in the muted colour).
+        .with_list_style(
+            StyleRefinement::default()
+                .text_color(p.body)
+                .min_w(px(BODY_SIZE * 2.))
+                .pr(px(BODY_SIZE * 0.75)),
+        )
+        // Rows on the page's background, the header unfilled (`th` has no
+        // background; the TS's every-other-row stripe has no hook here).
+        .with_table(StyleRefinement::default().bg(p.background))
         .with_table_cell(StyleRefinement::default().px(px(13.)).py(px(6.)))
-        .with_table_head(StyleRefinement::default().font_weight(FontWeight::SEMIBOLD))
+        .with_table_head(
+            StyleRefinement::default()
+                .bg(p.background)
+                .font_weight(FontWeight::SEMIBOLD),
+        )
 }
 
 /// Fenced code in `github-dark-default` colours (plain for an unknown

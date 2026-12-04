@@ -945,15 +945,10 @@ impl StatsView {
                 .min_w_0()
                 .items_center()
                 .gap(px(6.))
-                .child(icon(
-                    if open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    },
-                    12.,
-                    p.dim,
-                ))
+                // `ChevronRight … open && 'rotate-90'`: one icon, turned.
+                .child(icon(IconName::ChevronRight, 12., p.dim).when(open, |i| {
+                    i.rotate(gpui::radians(std::f32::consts::FRAC_PI_2))
+                }))
                 .child(
                     div()
                         .truncate()
@@ -1158,6 +1153,13 @@ impl Render for StatsView {
             panels.push(self.gpu_panel(&s, cx));
         }
         let processes = self.processes_panel(&host_id, &worktree, &s.processes, cx);
+        // `CIVET_DEV_STATS_SCROLL=bottom` (feature `dev-hooks`): keeps the
+        // view scrolled to the end, for review shots of the agent usage
+        // (kit's input driver has no scroll command).
+        #[cfg(feature = "dev-hooks")]
+        if std::env::var("CIVET_DEV_STATS_SCROLL").is_ok_and(|v| v == "bottom") {
+            self.scroll.scroll_to_bottom();
+        }
         div()
             .id("stats-view")
             .size_full()

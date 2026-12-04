@@ -30,6 +30,14 @@ pub(crate) fn init(cx: &mut TestAppContext) {
         gpui_component::init(cx);
         crate::theme::init(cx);
         crate::keymap::init(cx);
+        // Git through a fake that answers nothing (`unsupported`), never the
+        // real client: the sidebar's lifecycle watches would otherwise call
+        // the client on its tokio threads, which the test scheduler rejects
+        // as non-determinism. Tests that need git install their own fake
+        // (`models::changes::tests::setup`) or the client (live tests).
+        let git: Rc<dyn crate::models::changes::GitApi> =
+            Rc::new(crate::models::changes::tests::FakeGit::default());
+        crate::models::changes::install_git_models(git, cx);
     });
 }
 

@@ -1083,6 +1083,12 @@ fn live_modify_stage_and_commit(cx: &mut TestAppContext) {
         let saved = cx.new(|_| SavedHosts::in_memory(Vec::new()));
         AppState::with_models(client.clone(), &state_dir, prefs, saved, 1400., cx)
     });
+    // Real git through the client (`tests::init` installed a fake).
+    cx.update(|cx| {
+        let api: Rc<dyn crate::models::changes::GitApi> =
+            Rc::new(crate::models::changes::ClientGit(client.clone()));
+        crate::models::changes::install_git_models(api, cx);
+    });
     let s = state.clone();
     cx.update(|cx| {
         cx.spawn(async move |cx| {

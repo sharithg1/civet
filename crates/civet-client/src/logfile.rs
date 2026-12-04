@@ -1,4 +1,4 @@
-//! The app's own log file, `<state>/logs/civet-desktop.log`.
+//! The desktop app's own log file, `<state>/logs/civet-desktop.log`.
 //!
 //! An app launched from Finder has stderr on `/dev/null`, so without a file
 //! nothing it logs (link stalls, failovers, reconnects) can be read

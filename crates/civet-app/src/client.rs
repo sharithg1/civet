@@ -116,11 +116,12 @@ impl Client {
     }
 
     /// The production connector (ssh bootstrap, QUIC / stdio tunnel, local
-    /// civetd), as the Tauri app builds it.
+    /// civetd), with the desktop client id the Tauri app persisted
+    /// (`client-id-desktop`), so the daemons see the same client.
     pub fn ssh_connector(state_dir: &Path, resource_dir: Option<&Path>) -> SshConnector {
         let client_id = civetd::paths::load_or_create_client_id_file(
             state_dir,
-            civetd::paths::GPUI_CLIENT_ID_FILE,
+            civetd::paths::DESKTOP_CLIENT_ID_FILE,
         )
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "client id not persisted; using an ephemeral one");

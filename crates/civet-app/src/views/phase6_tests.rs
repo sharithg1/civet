@@ -1038,3 +1038,65 @@ fn the_effective_template_loads_on_first_ask_and_notifies_the_store(cx: &mut Tes
     let old = vcx.update(|_, cx| crate::models::templates::effective("h", "r", cx));
     assert_eq!(old, None);
 }
+
+#[gpui::test]
+fn a_template_that_lands_after_new_worktree_opens_fills_its_steps_and_task(
+    cx: &mut TestAppContext,
+) {
+    let (state, root, vcx) = open(cx);
+    let fake = Rc::new(TemplatesFake {
+        info: RefCell::new(WorktreeTemplateInfo {
+            repo: RepoId("r".into()),
+            host: crate::models::templates::EMPTY_TEMPLATE,
+            file_path: "/r/.civet/worktree.toml".into(),
+            file: None,
+            file_error: None,
+            effective: WorktreeTemplate {
+                setup: Some("pnpm install".into()),
+                copy: None,
+                agent: Some("codex --full-auto".into()),
+                prompt: Some("Read CONTRIBUTING.md".into()),
+            },
+        }),
+        fail: Cell::new(false),
+        sets: Cell::new(0),
+    });
+    vcx.update(|_, cx| state.templates.update(cx, |t, _| t.set_api(fake.clone())));
+    seed(&state, "9.9.9", Vec::new(), vcx);
+    // Opened before the template is loaded: the first ask starts the load.
+    vcx.update(|_, cx| {
+        state.layout.update(cx, |l, cx| {
+            l.set_new_worktree(
+                Some(crate::models::layout::NewWorktreeRequest {
+                    host_id: "h".into(),
+                    repo: Some("r".into()),
+                }),
+                cx,
+            )
+        })
+    });
+    redraw(vcx);
+    let d = vcx.update(|_, cx| {
+        root.read(cx)
+            .dialogs()
+            .read(cx)
+            .new_worktree()
+            .cloned()
+            .expect("the dialog is open")
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    vcx.update(|_, cx| {
+        let d = d.read(cx);
+        let steps = d.steps();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].cmd, "codex --full-auto", "the template's agent");
+        assert_eq!(
+            d.prompt_input().read(cx).value().to_string(),
+            "Read CONTRIBUTING.md",
+            "the template's task"
+        );
+        // The prefilled task names no branch.
+        assert_eq!(d.branch(cx).0, "");
+    });
+}

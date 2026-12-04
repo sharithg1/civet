@@ -8,10 +8,10 @@ Remote" / `orcad-rs`; renamed to Civet / `civetd`)._
 
 A remote-first workspace for coding agents. A daemon, `civetd`, runs on the
 remote Linux host. It owns repos, git worktrees, PTYs and the terminal screen
-of every pane. A Tauri desktop app on the laptop shows those panes in
-xterm.js. The one requirement that shapes everything: **when the laptop wakes
-up or changes networks, the session is back immediately, with nothing on
-screen suggesting it was ever gone.**
+of every pane. A desktop app on the laptop (`civet-app`, pure Rust on GPUI)
+shows those panes. The one requirement that shapes everything: **when the
+laptop wakes up or changes networks, the session is back immediately, with
+nothing on screen suggesting it was ever gone.**
 
 Orca, the Electron app this replaces for the remote workflow, reaches its
 daemon over a WebSocket inside an SSH port forward. After sleep the TCP
@@ -23,15 +23,15 @@ fix is not a faster language but a different transport model: mosh's.
 ```
  Laptop                                                   Remote host
  ┌──────────────────────────────────────────┐            ┌────────────────────────────────────────┐
- │ civet-desktop (Tauri)                    │            │ civetd                                 │
- │  React UI + xterm.js (WebGL)             │            │  QuicServer ── per-client state        │
- │    ▲ binary Channel (VT records)         │   QUIC     │   (resume token, subscriptions)        │
- │    │ invoke / events (JSON)              │◄══════════►│        │                               │
- │  Rust core:                              │   UDP      │  SessionManager                        │
- │   HostManager → ClientSession (resume,   │            │   repos/worktrees (git CLI)            │
- │   input seq, stall detection)            │            │   panes: PTY ─► PaneTerminal           │
- │   wake detector, notifications,          │            │          (alacritty_terminal,          │
- │   predictor (phase 2)                    │            │           snapshots, diff→VT,          │
+ │ civet-app (GPUI)                         │            │ civetd                                 │
+ │  views + terminal element (a civet-term  │            │  QuicServer ── per-client state        │
+ │  mirror per pane), notifications         │   QUIC     │   (resume token, subscriptions)        │
+ │    ▲ channel records (VT)                │◄══════════►│        │                               │
+ │    │ HostManager calls / UiEvents        │   UDP      │  SessionManager                        │
+ │  civet-client:                           │            │   repos/worktrees (git CLI)            │
+ │   HostManager → ClientSession (resume,   │            │   panes: PTY ─► PaneTerminal           │
+ │   input seq, stall detection)            │            │          (alacritty_terminal,          │
+ │   wake detector, predictor (phase 2)     │            │           snapshots, diff→VT,          │
  └──────────────┬───────────────────────────┘            │           scrollback store)            │
                 │ ssh (bootstrap only; fallback tunnel)   │   agent status (hooks, OSC, heuristics)│
                 └────────────────────────────────────────►│  unix socket (stdio-tunnel, local)     │
@@ -44,10 +44,11 @@ fix is not a faster language but a different transport model: mosh's.
 |---|---|
 | `civet-proto` | Every wire type (postcard + length-prefix framing; JSON for the UI), bootstrap line, handshake, constants. No I/O. |
 | `civet-transport` | QUIC (quinn) with a pinned self-signed cert, session-key hello, stream mux, connection migration, and the same API over any byte stream. Client-side `ClientSession`: reconnect, resume, input retransmission, stall detection. |
-| `civet-term` | Server-side terminal emulator per pane, immutable snapshots, snapshot→VT diff encoder, absolute-numbered scrollback store. Also used client-side as a mirror for prediction. |
+| `civet-term` | Server-side terminal emulator per pane, immutable snapshots, snapshot→VT diff encoder, absolute-numbered scrollback store. Also used client-side: the predictor's mirror and the desktop app's screen per pane. |
 | `civet-session` | PTYs (portable-pty), repos/worktrees (git CLI), input dedup, per-client subscriptions with flow control, agent status detection. |
 | `civetd` | Daemon binary (`serve`, `bootstrap`, `stdio-tunnel`, `version`), client bootstrap library (ssh, install, parse), `civet-cli` test client. |
-| `civet-desktop` | Tauri app: commands, binary channels, events, notifications, wake detection, prediction. React UI in `ui/`. |
+| `civet-client` | The desktop app's client core, no UI toolkit: `HostManager` (hosts, every daemon call), events, pane attach, channel records and batching, prediction, link state, port forwards, wake detection, open helpers, log file. |
+| `civet-app` | The desktop app: pure Rust on GPUI, built on kit and gpui-component. Models, views, the terminal element, notifications, updater. Replaced the Tauri 2 app (`civet-desktop`, React + xterm.js) after 0.8.2; see [GPUI-PORT.md](GPUI-PORT.md). |
 
 ## Key decisions
 
@@ -88,25 +89,29 @@ fix is not a faster language but a different transport model: mosh's.
    session is fresh and the client must not resend old input (it might have
    been applied already: never duplicate keystrokes).
 
-6. **alacritty_terminal on the server, xterm.js on the client, VT bytes in
-   between.** The server encodes screen differences as escape sequences that
-   xterm.js plays directly, so the frontend stays dumb and fast, and the
-   same stream can be written to a real terminal (civet-cli attach).
-   wezterm-term was the alternative; alacritty_terminal is the published,
-   Zed-proven crate.
+6. **alacritty_terminal on the server, VT bytes on the wire, civet-term on
+   the client.** The server encodes screen differences as escape sequences.
+   The desktop app plays them into a client-side civet-term (the emulator
+   the daemon runs, so there is no parsing drift) and paints that with its
+   own GPUI element; the same stream can be written to a real terminal
+   (civet-cli attach). The stream is plain VT because the client was
+   xterm.js in the Tauri app until 0.8.2. wezterm-term was the alternative;
+   alacritty_terminal is the published, Zed-proven crate.
 
 7. **git CLI, not libgit2.** Worktree semantics, hooks, credential helpers
    and config all behave exactly like the user's own git; no vendored C build.
 
-8. **Binary Tauri channels for terminal output**, JSON only for control.
+8. **Binary channel records for terminal output** (a Tauri binary channel
+   until 0.8.2; now a `RecordSink` from civet-client to the pane's view).
    Terminal records carry a fixed 44-byte header plus raw VT payload; batched
-   at most 4 ms.
+   at most 4 ms. Control is plain calls into `HostManager`.
 
-9. **Prediction in Rust, not in the webview.** The predictor needs the true
-   screen to undo its guesses before a server diff is applied (a diff assumes
-   the client shows exactly its base state). The desktop core keeps a mirror
-   `PaneTerminal` per attached pane and emits "undo, server diff, redo" as one
-   VT stream. xterm.js never knows predictions exist.
+9. **Prediction in the client core, not in the renderer.** The predictor
+   needs the true screen to undo its guesses before a server diff is applied
+   (a diff assumes the client shows exactly its base state). civet-client
+   keeps a mirror `PaneTerminal` per attached pane and emits "undo, server
+   diff, redo" as one VT stream. The terminal view only plays the bytes; it
+   never undoes a guess itself.
 
 10. **A floating workspace is a directory of links, not a new kind of
     worktree.** A task that spans repos, or touches a few loose files, gets
@@ -170,9 +175,10 @@ PTY ─► PaneTerminal state N  ──►  Subscription.next():                
   counts as acknowledged once it was written at least 50 ms before the
   snapshot, so the screen likely shows its echo. This feeds prediction.
 - Seqs are assigned in the order `write_input` reaches the client core. The
-  desktop UI keeps one input invoke per pane in flight (Tauri runs async
-  commands concurrently, so two invokes could otherwise race) and coalesces
-  what is typed meanwhile, so seq order is keystroke order.
+  desktop app calls it synchronously from the GPUI thread
+  (`crates/civet-app/src/terminal/io.rs`), so seq order is keystroke
+  order. (The Tauri app had to keep one input invoke per pane in flight,
+  because Tauri ran async commands concurrently.)
 - A reconnect that does not resume (`Connected { resumed: false }`) restarts
   numbering at 1: the desktop zeroes each view's acked seq and drops pending
   predictions.
@@ -243,26 +249,28 @@ mosh does not sync scrollback; Civet does, designed in from the start.
   `ScrollbackStore` as compact VT (10 000 lines per pane by default, oldest
   evicted). Numbers are never reused, so a client can ask for "the 200 lines
   before line 52 113" without races.
-- **Replay into xterm's own scrollback.** Each update says
+- **Replay into the client terminal's own scrollback.** Each update says
   `history_start..history_lines`: the payload first pushes those lines
-  through the client terminal (so they land in xterm.js's scrollback in
-  order), then paints the screen. A Diff replays at most 2000 lines; a Full
-  clears and replays the newest 1000. So normal scrolling in xterm.js just
-  works, even after coalescing skipped hundreds of intermediate states.
+  through the client terminal (so they land in its scrollback in order),
+  then paints the screen. A Diff replays at most 2000 lines; a Full
+  clears and replays the newest 1000. So normal scrolling in the app's
+  terminal just works, even after coalescing skipped hundreds of
+  intermediate states.
 - **Gaps and older history** are fetched in pages:
   `ScrollbackQuery::Before { end, limit }` pages upward,
   `Range { start, end }` fills a known gap. QUIC uses one bidi stream per
   request so a big page never delays keystrokes or screen updates. The
   desktop shows older history in a read-only history view above the live
-  terminal (xterm.js cannot prepend to its scrollback).
+  terminal (as the Tauri app did, where xterm.js could not prepend to its
+  scrollback).
 
 ## Local echo prediction (phase 2)
 
 Follows mosh. When the RTT is above about 30 ms, printable keystrokes (and
 Backspace/Left/Right) are drawn locally right away, underlined, at the
-predicted cursor position, inside the desktop Rust core. Predictions are
-retired when the server's screen agrees and `acked_input_seq` covers the
-keystroke. A misprediction erases the guesses (from the mirror's true
+predicted cursor position, inside the client core (`civet-client`).
+Predictions are retired when the server's screen agrees and
+`acked_input_seq` covers the keystroke. A misprediction erases the guesses (from the mirror's true
 cells) and pauses prediction briefly. No prediction in the alternate screen
 unless recent keystrokes were echoed (full-screen apps), and none when echo
 is off (password prompts: keystrokes not echoed recently). Target: keystroke
@@ -301,7 +309,7 @@ shows.
   while a Civet window is focused and the pane is attached (visible) in the
   UI, at most once per second per pane; otherwise it is dropped (debug log).
   A background or detached pane cannot silently replace what the user is
-  about to paste. Success is silent; a failed write shows an error toast.
+  about to paste. The write is silent.
 
 ## Failure modes
 
@@ -326,5 +334,5 @@ shows.
 - Scrollback retention limits per pane and memory budget (target < 20 MB
   idle per session).
 - Hook coverage for agents beyond Claude Code (Codex `notify`, Gemini…).
-- Linux client (WebKitGTK WebGL performance) in or out.
+- Linux client in or out (civet-app is built and tested on macOS only).
 - QUIC 0-RTT for Case 2 (would remove one RTT; needs replay-safe hello).

@@ -15,15 +15,21 @@ use super::*;
 
 #[test]
 fn the_production_key_is_the_tauri_apps() {
-    // Same string as tauri.conf.json, while the Tauri app is still there.
-    let conf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../civet-desktop/tauri.conf.json");
-    if let Ok(conf) = std::fs::read_to_string(conf) {
-        assert!(
-            conf.contains(&format!("\"pubkey\": \"{PRODUCTION_PUBKEY}\"")),
-            "PRODUCTION_PUBKEY differs from tauri.conf.json plugins.updater.pubkey"
-        );
-        assert!(conf.contains(&format!("\"endpoints\": [\"{UPDATE_ENDPOINT}\"]")));
-    }
+    // The Tauri app's key (tauri.conf.json `plugins.updater.pubkey` at
+    // af24f8f): minisign key id 44AE40B86E006ADB, and its feed.
+    use base64::Engine as _;
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(PRODUCTION_PUBKEY)
+        .unwrap();
+    let key = String::from_utf8(key).unwrap();
+    assert!(
+        key.starts_with("untrusted comment: minisign public key: 44AE40B86E006ADB\n"),
+        "{key}"
+    );
+    assert_eq!(
+        UPDATE_ENDPOINT,
+        "https://github.com/sharithg1/civet/releases/latest/download/latest.json"
+    );
     // It decodes as a minisign key: checking a signature made with another
     // key fails on the signature, not on the key.
     let err = verify_signature(PAYLOAD, SIG_V, PRODUCTION_PUBKEY, "1.2.3", true).unwrap_err();

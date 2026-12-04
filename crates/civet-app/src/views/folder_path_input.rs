@@ -322,9 +322,9 @@ impl Render for FolderPathInput {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .rounded(px(4.))
-                    .px_2()
+                    .px(px(8.))
                     .text_size(kit::theme::text::SM)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hs))
@@ -368,7 +368,7 @@ impl Render for FolderPathInput {
                     .top_full()
                     .left_0()
                     .right_0()
-                    .mt_1()
+                    .mt(px(4.))
                     .max_h(px(232.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
@@ -378,7 +378,7 @@ impl Render for FolderPathInput {
                     .border_1()
                     .border_color(p.border)
                     .bg(p.popover)
-                    .p_1()
+                    .p(px(4.))
                     .shadow_lg()
                     .occlude()
                     .children(rows),
@@ -387,6 +387,7 @@ impl Render for FolderPathInput {
         });
         div()
             .id("folder-path-input")
+            .debug_selector(|| "folder-path-input".into())
             .relative()
             .min_w_0()
             .flex_1()
@@ -426,7 +427,9 @@ impl Render for FolderPathInput {
             }))
             .child(
                 Input::new(&self.input)
-                    .h(px(32.))
+                    // `Input::h` sizes only multi-line inputs: pin the field's height.
+                    .min_h(px(32.))
+                    .max_h(px(32.))
                     .font_family(kit::theme::MONO_FONT)
                     .text_size(kit::theme::text::SM)
                     .disabled(self.disabled),
