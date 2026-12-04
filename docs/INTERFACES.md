@@ -1811,7 +1811,7 @@ unless shown. Errors are `CmdError { code, message }` where `code` is an
 | `restart_daemon` | `{ hostId }` | `HostSummary` (re-bootstrap with `replace`: restarts the daemon on this app's version and closes its panes; the UI confirms first) |
 | `disconnect_host` | `{ hostId }` | `null` |
 | `list_hosts` | `{}` | `HostSummary[]` |
-| `notify_network_change` | `{}` | `null` (called by the wake detector and `kit::platform::watch` on a wake or network change, and when a Civet window is activated) |
+| `notify_network_change` | `{}` | `null` (called by the wake detector and `kit::platform::watch` on a wake or network change, and when a Civet window regains focus) |
 | `daemon_info` | `{ hostId }` | `DaemonInfo` with `instanceId` as a decimal string |
 | `ping` | `{ hostId }` | `{ rttMs: number }` |
 | `list_repos` | `{ hostId }` | `RepoView[]` (`RepoInfo` fields plus `kind: "git" \| "folder" \| "workspace"`; `ListProjects` from civetd 0.1.17, else `ListRepos` with every `kind: "git"`; from civetd 0.6.3 followed by the floating workspaces (`ListWorkspaces`), each with `roots: WorkspaceRoot[]`, `path` its directory and `defaultBranch` null) |
@@ -2011,7 +2011,7 @@ delta every 250 ms: a jump > 2 s means the machine slept. Every 2 s it also
 checks the local addresses the OS would route from (a Wi-Fi switch, VPN or
 cable changes them). Either calls `notify_network_change()` on every host
 session. The app also calls it on the OS's wake and network notifications
-(`kit::platform::watch`) and when a Civet window is activated.
+(`kit::platform::watch`) and when a Civet window regains focus.
 
 ### 6.5 Transport choice
 
