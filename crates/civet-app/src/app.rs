@@ -76,19 +76,17 @@ pub fn activate_window(window: &mut Window) {
     }
 }
 
-/// Log to stderr and to `<state_dir>/logs/civet-app.log`. `CIVET_LOG`
+/// Log to stderr and to `<state_dir>/logs/civet-desktop.log` (the file the
+/// Tauri app wrote). `CIVET_LOG`
 /// filters both (default `info`).
 fn init_logging(state_dir: &std::path::Path) {
     use tracing_subscriber::prelude::*;
 
     let filter = tracing_subscriber::EnvFilter::try_from_env("CIVET_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let file = civet_client::logfile::CappedLog::open_named(
-        state_dir,
-        "civet-app.log",
-        civet_client::logfile::MAX_LOG_BYTES,
-    )
-    .ok();
+    let file =
+        civet_client::logfile::CappedLog::open(state_dir, civet_client::logfile::MAX_LOG_BYTES)
+            .ok();
     let file_layer = file.map(|f| {
         tracing_subscriber::fmt::layer()
             .with_ansi(false)
