@@ -3,8 +3,8 @@ name: Cut release
 # Actions → Cut release → Run workflow: pick patch / minor / major (the next
 # version is computed from [workspace.package] in Cargo.toml), or type an
 # exact version to override it (e.g. a prerelease). Then does what
-# `scripts/release.sh X.Y.Z` plus the push do on a laptop (bump Cargo.toml / tauri.conf.json /
-# Cargo.lock, commit "Release vX.Y.Z" on main, tag, push both). The push uses
+# `scripts/release.sh X.Y.Z` plus the push do on a laptop (bump Cargo.toml /
+# Cargo.lock, the only version source of the GPUI app; commit "Release vX.Y.Z" on main, tag, push both). The push uses
 # the RELEASE_DEPLOY_KEY deploy key, which bypasses the main ruleset (PRs and
 # checks required) and, unlike GITHUB_TOKEN, triggers workflows: the tag push
 # starts Release. See docs/RELEASING.md.

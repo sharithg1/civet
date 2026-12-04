@@ -8,6 +8,7 @@
 //! - [`layout`]: panels, overlays and dialog requests (UI-only store state).
 //! - [`store`]: the daemon mirror and the workspaces (`store.ts`).
 //! - [`floating`]: floating workspaces (`floating.ts`).
+//! - [`updates`]: in-app updates (`kit::updater`; see `crate::updater`).
 //!
 //! [`AppState`](crate::app_state::AppState) holds one of each.
 
@@ -18,3 +19,4 @@ pub mod prefs;
 pub mod saved_hosts;
 pub mod store;
 pub mod toasts;
+pub mod updates;

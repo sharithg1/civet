@@ -8,7 +8,8 @@
 #   scripts/release.sh 0.1.5 --allow-branch   # release from a branch other than main
 #
 # Updates: root Cargo.toml ([workspace.package] version, inherited by every
-# crate), crates/civet-desktop/tauri.conf.json ("version") and Cargo.lock.
+# crate; scripts/bundle.sh writes it into Civet.app's Info.plist), Cargo.lock,
+# and crates/civet-desktop/tauri.conf.json ("version") while it exists.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -74,22 +75,29 @@ awk -v v="$version" '
     in_pkg && !done && /^version[ \t]*=/ { print "version = \"" v "\""; done = 1; next }
     { print }
 ' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
-# tauri.conf.json: the top-level "version" key (two-space indent), first match only.
-awk -v v="$version" '
-    !done && /^  "version": *"[^"]*"/ { sub(/"version": *"[^"]*"/, "\"version\": \"" v "\""); done = 1 }
-    { print }
-' crates/civet-desktop/tauri.conf.json > crates/civet-desktop/tauri.conf.json.tmp \
-    && mv crates/civet-desktop/tauri.conf.json.tmp crates/civet-desktop/tauri.conf.json
+# The files carrying the version: Cargo.toml, Cargo.lock, and the Tauri
+# app's tauri.conf.json while it still exists (the GPUI app's Info.plist gets
+# it from scripts/bundle.sh).
+versioned=(Cargo.toml Cargo.lock)
+tauri_conf=crates/civet-desktop/tauri.conf.json
+if [ -f "$tauri_conf" ]; then
+    versioned+=("$tauri_conf")
+    # The top-level "version" key (two-space indent), first match only.
+    awk -v v="$version" '
+        !done && /^  "version": *"[^"]*"/ { sub(/"version": *"[^"]*"/, "\"version\": \"" v "\""); done = 1 }
+        { print }
+    ' "$tauri_conf" > "$tauri_conf.tmp" && mv "$tauri_conf.tmp" "$tauri_conf"
+fi
 # Cargo.lock: rewrite the workspace members' versions only (no dependency updates).
 cargo update --workspace --offline -q 2>/dev/null || cargo update --workspace -q
 
-undo() { git checkout -q -- Cargo.toml Cargo.lock crates/civet-desktop/tauri.conf.json; }
+undo() { git checkout -q -- "${versioned[@]}"; }
 if ! scripts/check-version.sh "$tag" >/dev/null; then
     undo
     die "version bump did not apply cleanly; reverted"
 fi
 git --no-pager diff --stat
-git --no-pager diff -U0 -- Cargo.toml crates/civet-desktop/tauri.conf.json
+git --no-pager diff -U0 -- "${versioned[@]}" ':!Cargo.lock'
 
 if [ "$dry_run" = 1 ]; then
     undo
@@ -99,7 +107,7 @@ if [ "$dry_run" = 1 ]; then
 fi
 
 # --- commit + tag --------------------------------------------------------------
-git add Cargo.toml Cargo.lock crates/civet-desktop/tauri.conf.json
+git add "${versioned[@]}"
 git commit -q -m "Release $tag"
 git tag -a "$tag" -m "Release $tag"
 echo

@@ -105,13 +105,18 @@ pub fn run() {
         .with_assets(Assets::default())
         .run(move |cx: &mut App| {
             init(cx);
+            crate::notifications::init(cx);
+            crate::updater::init(cx);
             if background() {
                 cx.set_activation_policy(ActivationPolicy::Accessory);
             }
             // Bundled daemons sit in the .app's Resources (Phase 7); dev
             // builds search $CIVET_DIST_DIR, ~/.civet/dist and the workspace
             // target dir, as the Tauri app does.
-            let connector = Arc::new(Client::ssh_connector(&state_dir, None));
+            let connector = Arc::new(Client::ssh_connector(
+                &state_dir,
+                crate::bundle::resource_dir().as_deref(),
+            ));
             let (client, events) = Client::new(handle.clone(), connector, Default::default());
             watch_platform(&client, cx);
             let window = match open_main_window(client.clone(), cx) {

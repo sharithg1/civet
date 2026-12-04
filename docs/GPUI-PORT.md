@@ -629,3 +629,74 @@ Other GPUI equivalents to note: native notifications (tauri-plugin-notification,
 Of the UI total, clearly dropped rather than ported: components/ui 1,468 + backend.mock 3,079 + backend 726 + types 682 + civet 5 + frame-batcher/webgl/decoration-leak 254 + utils/window-chrome/terminal-focus 100 ≈ **6,300 lines**; IconButton/StatusDot/PanelResizeHandle/Toasts (281) are replaced by kit. Real port surface ≈ 20k TS lines, of which the terminal (pane-controller + xterm replacement) is the largest net-new piece.
 
 Per phase (non-test TS lines actually ported, by the Phase column; dropped files excluded): 1 ≈ 3,140 (components 1,765 + App/main/main.css 882 + prefs 202 + worktree-view 290) · 2 = 315 (+ hosts part of store.ts) · 3 ≈ 3,200 (components 2,706 + floating 82 + libs 415) · 4 ≈ 2,900 (components 982 + terminal 1,543 non-dropped + pane-tree 75 + libs 304) · 5 ≈ 5,110 (components 3,289 + state 1,328 + libs 495) · 6 ≈ 3,430 (components 1,976 + state 1,031 + libs 426) · 7 = 445 (updates.ts 111 + updater.rs 334) · store.ts 1,863 spread over 1–4.
+
+## Release and cut-over
+
+Phase 7. The release workflow builds the GPUI app (`scripts/bundle.sh`,
+job `app` in `release.yml`) with everything an installed Tauri build checks
+kept the same, so the first GPUI release is also the bridge: Tauri installs
+update into it through their own updater, then it keeps updating itself with
+`kit::updater` from the same feed. See `docs/RELEASING.md` for the pipeline.
+
+**What must not change** (the Tauri updater, tauri-plugin-updater 2.14.0 as
+shipped in 0.8.2, swaps the bundle in place, then tauri 2.12's restart runs
+`open -n <bundle>`, falling back to `CFBundleExecutable`):
+
+| | Value | Where |
+|---|---|---|
+| Bundle | `Civet.app` (first component of the tarball's paths is dropped; the rest replaces the installed bundle) | `scripts/bundle.sh` |
+| Bundle id | `dev.civet.desktop` | `crates/civet-app/bundle/Info.plist`, `bundle::BUNDLE_ID` |
+| Executable | `Contents/MacOS/civet-desktop` | same, `bundle::EXECUTABLE` |
+| Version | newer than the installed one (> 0.8.2), signed into the `.sig` (`--app-version`) | root `Cargo.toml` |
+| Updater key | key id 44AE40B86E006ADB, secrets `TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)` | `updater::PRODUCTION_PUBKEY` (a test checks it equals `tauri.conf.json`'s while that exists) |
+| Feed | `releases/latest/download/latest.json`, keys `darwin-aarch64` / `darwin-x86_64`, asset names `Civet_<v>_macos-<arch>.app.tar.gz` | `scripts/latest-json.sh` |
+| Tarball | gzip tar, no AppleDouble `._*` entries, no xattrs | `scripts/bundle.sh` checks it |
+
+The updater tests read the published 0.8.2 `latest.json` and (opt-in,
+`CIVET_TEST_TAURI_BUNDLE`) verify and unpack the real 0.8.2 tarball against
+the production key.
+
+**Cutting the bridge release:**
+
+1. Wire the app (the brief's "exact wiring"): `crate::updater::init(cx)` and
+   `crate::notifications::init(cx)` at launch,
+   `Client::ssh_connector(&state_dir, crate::bundle::resource_dir().as_deref())`,
+   `UiEvent::Notify` → `crate::notifications::show`, the status-bar pill and
+   About window on `updater::updates(cx)`, the menu's Check for Updates….
+   `scripts/bundle.sh` refuses a build without the updater linked in.
+2. Delete `crates/civet-desktop` (and its `ci.yml` job and `--exclude`s;
+   `crates/civet-client/tests/local_civetd.rs` still names its `civet-dist`).
+   `check-version.sh` and `release.sh` then only look at `Cargo.toml`.
+3. Cut release → **minor** (0.8.2 → 0.9.0): any version above the installed
+   one works, a minor marks the switch. Same secrets as today; nothing to add.
+4. Signing: today's releases are ad-hoc (`ALLOW_UNSIGNED_RELEASES`). The
+   bridge works either way (the Tauri updater checks only the minisign
+   signature), but going from ad-hoc to Developer ID changes the app's
+   designated requirement, so macOS may ask again for permissions it had
+   granted (notifications, folder access). Do that switch in its own release
+   if possible, not in the bridge.
+
+**Rehearsed locally** (hidden, throwaway key, scratch copies):
+
+- `scripts/rehearse-update.sh`: GPUI 0.8.2 refuses a tampered 0.8.3
+  ("the update's signature is not valid"), then downloads, verifies and
+  installs the real one, relaunches from the swapped bundle and finds itself
+  up to date; `codesign --verify --strict` passes on the swapped bundle.
+- `scripts/rehearse-bridge.sh <Tauri 0.8.2 Civet.app>`: tauri-plugin-updater
+  2.14.0 installs GPUI 0.8.3 over a copy of the real 0.8.2 app; the result
+  has the right version, id and executable, a valid signature, no leftovers,
+  and runs (hidden) from the swapped bundle.
+
+**Check by hand on the first release** (not covered by the rehearsals):
+
+- An installed Tauri 0.8.2 shows "Restart to update" for it, and the restart
+  (`open -n`) brings up the GPUI app with the same sessions reattached.
+- The GPUI app's own "Restart to update" on the next release (release builds
+  relaunch with `open -n`, which takes focus; the rehearsals start the
+  swapped executable directly to stay hidden).
+- A native notification: shown only while no Civet window is focused, its
+  click brings Civet forward; check its title, body and icon.
+- DMG: opens, `Civet.app` + Applications link (plain layout, no custom
+  window layout).
+- Signed builds: `spctl -a -vv` and `codesign -dv --verbose=4` on the
+  installed app, `xcrun stapler validate`.

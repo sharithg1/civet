@@ -26,8 +26,9 @@ gpui_platform.workspace = true
 gpui-component.workspace = true
 gpui-component-assets.workspace = true
 # kit (github.com/sharithg1/kit, MIT): the GPUI pieces shared with Boa, pinned
-# by rev; bump this line and the dev-dependency below together.
-kit = { git = "https://github.com/sharithg1/kit", rev = "185ba5d8936c7ed2fd15b71f738fa7c5457c8088" }
+# by rev; bump this line and the dev-dependency below together. `updater`:
+# kit::updater, the in-app updater on the Tauri app's release feed.
+kit = { git = "https://github.com/sharithg1/kit", rev = "185ba5d8936c7ed2fd15b71f738fa7c5457c8088", features = ["updater"] }
 rust-embed.workspace = true
 # The one-time import of the Tauri app's WebKit localStorage (saved hosts,
 # prefs), as Boa does. MIT.
@@ -37,6 +38,11 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Native notifications (notifications.rs) through NSUserNotificationCenter,
+# the backend tauri-plugin-notification (notify-rust) used. MIT / Apache-2.0.
+mac-notification-sys = "0.6.15"
 
 [features]
 # Environment-driven development hooks (CIVET_DEV_*): the background mode,
@@ -48,10 +54,13 @@ screenshot = ["dev-hooks", "kit/screenshot", "gpui/test-support", "gpui_platform
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-kit = { git = "https://github.com/sharithg1/kit", rev = "185ba5d8936c7ed2fd15b71f738fa7c5457c8088" }
+# updater-test-support: a throwaway signing key and a local feed server.
+kit = { git = "https://github.com/sharithg1/kit", rev = "185ba5d8936c7ed2fd15b71f738fa7c5457c8088", features = ["updater-test-support"] }
 # The in-process daemon for the live-pane tests.
 civetd = { workspace = true, features = ["server"] }
 tempfile.workspace = true
+# Reading the published latest.json's signatures (updater/tests.rs).
+base64 = "0.22"
 
 [lints]
 workspace = true
