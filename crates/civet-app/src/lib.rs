@@ -34,4 +34,6 @@ pub mod updater;
 pub mod views;
 
 #[cfg(test)]
+mod shell_tests;
+#[cfg(test)]
 mod tests;
