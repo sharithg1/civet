@@ -351,12 +351,13 @@ fn settings_button(
         .child(label)
 }
 
-/// A choice's trigger (`SelectTrigger`: h-7 gap-1 px-2, a faint border, no
-/// fill, the value in text-sm, a 14 px chevron at 50 %).
+/// A choice's trigger (`SelectTrigger`: gap-1 px-2, a faint border, no
+/// fill, the value in text-sm, a 14 px chevron at 50 %). 36 px tall: the
+/// TS asks for `h-7`, but select.tsx's `data-[size=default]:h-9` wins.
 fn select_trigger(id: SharedString, label: String, p: &Palette) -> Button {
     Button::new(id)
         .outline()
-        .h(px(28.))
+        .h(px(36.))
         .px(px(8.))
         .rounded(radius::MD)
         .border_color(p.border)
@@ -1034,7 +1035,10 @@ impl SettingsView {
                     .gap(px(12.))
                     .px(px(4.))
                     .py(px(12.))
-                    .child(host_state_dot(&h, cx))
+                    .child(
+                        host_state_dot(&h, cx)
+                            .when(h.state == HostState::Disconnected, |d| d.border_dashed()),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -1379,10 +1383,12 @@ impl Render for SettingsView {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_dismiss))
             .on_action(cx.listener(Self::on_focus_search))
-            // Clicks don't fall through to the workspace underneath.
+            // Clicks don't fall through to the workspace underneath, nor
+            // does hover (the sidebar's rows and their tooltips).
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .absolute()
             .inset_0()
+            .occlude()
             .flex()
             .bg(p.background)
             .text_color(p.body)

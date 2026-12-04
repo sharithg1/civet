@@ -15,15 +15,14 @@ use std::collections::{HashMap, HashSet};
 use civet_proto::{PaneId, PaneInfo, PromptTrigger, QueuedPrompt};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent,
     MouseButton, Subscription, Task, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::{Disableable as _, Sizable as _};
-use kit::checkbox::sized;
 
-use super::chrome::{kbd, status_dot};
+use super::chrome::{DotKind, IconName, icon, kbd, status_dot};
 use crate::app_state::AppState;
 use crate::logic::prompts::{
     PaneRef, PromptWhen, TargetGroup, TargetWorktree, pane_target_label, target_groups,
@@ -479,14 +478,17 @@ impl PromptDialogView {
             .into_any_element()
     }
 
-    fn prompt_text(&self, p: &Palette) -> AnyElement {
+    fn prompt_text(&self, window: &Window, cx: &App) -> AnyElement {
         let Some(f) = &self.form else {
             return div().into_any_element();
         };
+        let p = cx.palette();
+        // `focus-visible:border-border-strong`.
+        let focused = f.text.read(cx).focus_handle(cx).is_focused(window);
         div()
             .rounded(radius::SM)
             .border_1()
-            .border_color(p.border)
+            .border_color(if focused { p.border_strong } else { p.border })
             .bg(p.field)
             .px(px(6.))
             .py(px(8.))
@@ -510,13 +512,33 @@ impl PromptDialogView {
             .into_any_element()
     }
 
-    fn check(
-        id: impl Into<gpui::ElementId>,
-        state: Option<bool>,
-    ) -> gpui_component::checkbox::Checkbox {
-        // Indeterminate (Some(false) with some checked) shows as unchecked:
-        // gpui-component's Checkbox has no mixed state.
-        gpui_component::checkbox::Checkbox::new(id).checked(state == Some(true))
+    /// The targets' `Checkbox` (`size-[13px] rounded-[3px] [&_svg]:size-2.5`),
+    /// drawn here: the row is the click target, and radix's mixed state
+    /// (`Some(false)`: some of the group checked) keeps the unchecked box
+    /// and shows the check in the label's colour, which gpui-component's
+    /// filled dash doesn't match.
+    fn check(state: Option<bool>, mark: Hsla, p: &Palette) -> gpui::Div {
+        let b = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(13.))
+            .rounded(px(3.))
+            .border_1();
+        match state {
+            Some(true) => {
+                b.border_color(p.body)
+                    .bg(p.body)
+                    .child(icon(IconName::Check, 10., p.background))
+            }
+            Some(false) => b.border_color(p.input).bg(p.input.opacity(0.3)).child(icon(
+                IconName::Check,
+                10.,
+                mark,
+            )),
+            None => b.border_color(p.input).bg(p.input.opacity(0.3)),
+        }
     }
 
     fn send_form(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -549,7 +571,7 @@ impl PromptDialogView {
                      that agent's turn ends, then go out one per turn.",
                 )
                 .into_any_element(),
-            self.prompt_text(&p),
+            self.prompt_text(window, cx),
             self.when_picker(&PromptWhen::ALL, cx),
         ];
         let all_on = all.clone();
@@ -623,9 +645,10 @@ impl PromptDialogView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle(&group_refs, state != Some(true), cx)
                     }))
-                    .child(sized(
-                        Self::check(("prompt-group-check", gi), state).small(),
-                    ))
+                    .child(
+                        Self::check(state, p.quiet, &p)
+                            .debug_selector(move || format!("prompt-group-check-{gi}")),
+                    )
                     .child(div().min_w_0().truncate().child(g.label.clone()));
                 let panes = g.panes.iter().map(|pi| {
                     let r = PaneRef {
@@ -659,14 +682,8 @@ impl PromptDialogView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle(std::slice::from_ref(&r), !checked, cx)
                         }))
-                        .child(sized(
-                            Self::check(
-                                gpui::SharedString::from(format!("prompt-pane-check-{key}")),
-                                Some(checked).filter(|c| *c),
-                            )
-                            .small(),
-                        ))
-                        .child(status_dot(dot, 6., cx))
+                        .child(Self::check(Some(checked).filter(|c| *c), p.body, &p))
+                        .child(dot_el(dot, cx))
                         .child(
                             div()
                                 .min_w_0()
@@ -726,7 +743,7 @@ impl PromptDialogView {
         out
     }
 
-    fn edit_form(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn edit_form(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = cx.palette().clone();
         let Some(Form {
             req: PromptDialogRequest::Edit { host_id, prompt },
@@ -749,7 +766,7 @@ impl PromptDialogView {
             .line_height(text::XS_LINE)
             .text_color(p.quiet)
             .when_some(pane.as_ref(), |d, pn| {
-                d.child(status_dot(pane_dot(Some(pn), connected), 6., cx))
+                d.child(dot_el(pane_dot(Some(pn), connected), cx))
             })
             .child(div().truncate().child(match &pane {
                 Some(pn) => pane_target_label(pn, pn.prompt.as_deref()),
@@ -759,7 +776,7 @@ impl PromptDialogView {
         vec![
             Self::title("Queued prompt", &p),
             desc,
-            self.prompt_text(&p),
+            self.prompt_text(window, cx),
             self.when_picker(&EDIT_WHEN, cx),
             self.footer(
                 md(Button::new("prompt-cancel-queued"))
@@ -811,6 +828,11 @@ impl PromptDialogView {
     }
 }
 
+/// `StatusDot size={6} showIdle`: the unreachable ring dashed.
+fn dot_el(kind: DotKind, cx: &App) -> gpui::Div {
+    status_dot(kind, 6., cx).when(kind == DotKind::Disc, |d| d.border_dashed())
+}
+
 /// `Button size="md"`, the v3 dialog button: 30px tall, px-3.5,
 /// 12.5px text, 5px radius.
 fn md(b: Button) -> Button {
@@ -835,7 +857,7 @@ impl Render for PromptDialogView {
         let p = cx.palette().clone();
         let content = match f.req {
             PromptDialogRequest::Send { .. } => self.send_form(window, cx),
-            PromptDialogRequest::Edit { .. } => self.edit_form(cx),
+            PromptDialogRequest::Edit { .. } => self.edit_form(window, cx),
         };
         div()
             .id("prompt-scrim")
