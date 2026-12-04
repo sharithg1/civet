@@ -448,6 +448,24 @@ fn a_poller_polls_while_connected_and_retries_an_old_verdict_on_reconnect(cx: &m
     assert_eq!(fake.count("status"), 3);
 }
 
+#[gpui::test]
+fn a_poller_skips_ticks_while_the_window_is_hidden_and_ticks_when_shown(cx: &mut TestAppContext) {
+    let (_state, _m, fake) = setup(cx);
+    fake.on_status(|| ok(status()));
+    let _poller = cx.update(|cx| ChangesPoller::new("h", "/w", CHANGES_POLL, cx));
+    cx.run_until_parked();
+    assert_eq!(fake.count("status"), 1);
+    // `document.visibilityState === 'hidden'`: no polls.
+    cx.update(|cx| cx.set_global(WindowShown(false)));
+    cx.executor().advance_clock(CHANGES_POLL * 3);
+    cx.run_until_parked();
+    assert_eq!(fake.count("status"), 1);
+    // `visibilitychange`: asks right away.
+    cx.update(|cx| cx.set_global(WindowShown(true)));
+    cx.run_until_parked();
+    assert_eq!(fake.count("status"), 2);
+}
+
 // ── git-actions.test.ts ───────────────────────────────────────────────
 
 #[gpui::test]

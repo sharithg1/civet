@@ -420,13 +420,28 @@ impl Changes {
     }
 }
 
+/// Whether the main window is on screen (`document.visibilityState`): set
+/// by the right panel from the window's visibility. Pollers skip their
+/// ticks while it is false and tick when it turns true. Unset: shown.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowShown(pub bool);
+
+impl Global for WindowShown {}
+
+/// [`WindowShown`], true when unset.
+pub fn window_shown(cx: &App) -> bool {
+    cx.try_global::<WindowShown>().is_none_or(|s| s.0)
+}
+
 /// `useChangesPolling`: polls a worktree's status every `interval` while
-/// it lives and the host is connected, and right away when the host
-/// connects. Stops after an `unsupported` error (an older civetd) until
-/// the host connects again. Drop it to stop.
+/// it lives, the host is connected and the window is shown
+/// ([`WindowShown`]), right away when the host connects, and when the
+/// window shows again. Stops after an `unsupported` error (an older
+/// civetd) until the host connects again. Drop it to stop.
 pub struct ChangesPoller {
     _timer: Task<()>,
     _sub: Subscription,
+    _shown: Subscription,
 }
 
 impl std::fmt::Debug for ChangesPoller {
@@ -445,6 +460,9 @@ impl ChangesPoller {
             let changes = changes.clone();
             let (h, w) = (h.clone(), w.clone());
             move |now: bool, cx: &mut App| {
+                if !window_shown(cx) {
+                    return;
+                }
                 changes.update(cx, |c, cx| {
                     if c.entry(&h, &w).is_some_and(ChangesEntry::unsupported) {
                         return;
@@ -483,6 +501,17 @@ impl ChangesPoller {
             }
             c2.set(now);
         });
+        let shown = {
+            let (connected, tick) = (connected.clone(), tick.clone());
+            let was = Rc::new(std::cell::Cell::new(window_shown(cx)));
+            cx.observe_global::<WindowShown>(move |cx| {
+                let now = window_shown(cx);
+                if now && !was.get() && connected.get() {
+                    tick(false, cx);
+                }
+                was.set(now);
+            })
+        };
         let timer = cx.spawn(async move |cx| {
             loop {
                 cx.background_executor().timer(interval).await;
@@ -494,6 +523,7 @@ impl ChangesPoller {
         Self {
             _timer: timer,
             _sub: sub,
+            _shown: shown,
         }
     }
 }
