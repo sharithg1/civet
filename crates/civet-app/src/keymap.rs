@@ -26,7 +26,7 @@
 use gpui::{App, Global, KeyBinding, Keystroke};
 
 use crate::actions::*;
-use crate::terminal::view::{Copy, Paste, SelectAll};
+use crate::terminal::view::{Copy, FindClose, FindNext, FindOpen, FindPrevious, Paste, SelectAll};
 
 /// The root view's key context.
 pub const WORKSPACE: &str = "Workspace";
@@ -66,9 +66,7 @@ pub fn bindings() -> Vec<KeyBinding> {
     let ws = Some(WORKSPACE);
     let mut b = vec![
         KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-c", Copy, Some("Terminal")),
-        KeyBinding::new("cmd-v", Paste, Some("Terminal")),
-        KeyBinding::new("cmd-a", SelectAll, Some("Terminal")),
+        // No focused pane: the root's "works in a terminal pane" toast.
         KeyBinding::new("cmd-shift-v", PasteAsFile, None),
         KeyBinding::new("cmd-,", OpenSettings, ws),
         KeyBinding::new("cmd-k", ToggleSwitcher, ws),
@@ -95,6 +93,42 @@ pub fn bindings() -> Vec<KeyBinding> {
     ];
     for (i, key) in DIGITS.into_iter().enumerate() {
         b.push(KeyBinding::new(key, ActivateTab(i), ws));
+    }
+    b.extend(terminal());
+    b
+}
+
+/// The terminal's bindings: `Terminal` (a focused pane) ⌘C copy the
+/// selection, ⌘V paste, ⌘A select all, ⇧⌘V Paste as File
+/// (clipboard-keys.ts, paste-as-file.ts; everything else goes to the
+/// program, see `terminal::keys`), and the find shortcuts ⌘F / ⌘G / ⇧⌘G
+/// (Ctrl+Shift+F elsewhere; find-keys.ts). `TerminalFind` (the find bar):
+/// Esc closes, ⌘G / ⇧⌘G / ⌘F as in the terminal (↩ / ⇧↩ come from the
+/// input's `PressEnter`).
+fn terminal() -> Vec<KeyBinding> {
+    let t = Some("Terminal");
+    let f = Some("TerminalFind");
+    let mut b = vec![
+        KeyBinding::new("cmd-c", Copy, t),
+        KeyBinding::new("cmd-v", Paste, t),
+        KeyBinding::new("cmd-a", SelectAll, t),
+        KeyBinding::new("cmd-shift-v", PasteAsFile, t),
+        KeyBinding::new("escape", FindClose, f),
+    ];
+    if cfg!(target_os = "macos") {
+        b.extend([
+            KeyBinding::new("cmd-f", FindOpen, t),
+            KeyBinding::new("cmd-g", FindNext, t),
+            KeyBinding::new("cmd-shift-g", FindPrevious, t),
+            KeyBinding::new("cmd-f", FindOpen, f),
+            KeyBinding::new("cmd-g", FindNext, f),
+            KeyBinding::new("cmd-shift-g", FindPrevious, f),
+        ]);
+    } else {
+        b.extend([
+            KeyBinding::new("ctrl-shift-f", FindOpen, t),
+            KeyBinding::new("ctrl-shift-f", FindOpen, f),
+        ]);
     }
     b
 }

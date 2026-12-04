@@ -25,7 +25,7 @@ use crate::client::Client;
 use crate::terminal::TerminalView;
 use crate::terminal::view::RecordingIo;
 
-fn init(cx: &mut TestAppContext) {
+pub(crate) fn init(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::theme::init(cx);
@@ -133,10 +133,10 @@ fn drag_selects_and_cmd_c_copies(cx: &mut TestAppContext) {
 // ── Against a real daemon ─────────────────────────────────────────────
 
 /// Dials the in-process daemon in `state_dir` (as civet-client's tests).
-struct DirConnector {
-    state_dir: PathBuf,
-    client_id: ClientId,
-    used: Mutex<Vec<String>>,
+pub(crate) struct DirConnector {
+    pub(crate) state_dir: PathBuf,
+    pub(crate) client_id: ClientId,
+    pub(crate) used: Mutex<Vec<String>>,
 }
 
 impl Connector for DirConnector {

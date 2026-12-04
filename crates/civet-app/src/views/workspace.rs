@@ -22,10 +22,18 @@ use super::connection_banner::connection_banner;
 use super::split_layout::{
     DividerDrag, OnDividerDown, OnPaneDown, SplitBounds, SplitCtx, split_layout,
 };
+use std::time::Duration;
+
+use kit::toasts::NewToast;
+
 use crate::app_state::AppState;
+use crate::logic::pane_tree::SplitDirection;
 use crate::models::prefs::RightTab;
 use crate::models::store::{Store, Tab, TabId, ws_key};
 use crate::terminal::TerminalPane;
+use crate::terminal::events::{
+    OpenFileIn, TerminalEvent, ToastKind as TerminalToastKind, paste_as_file_tip,
+};
 use crate::theme::ActivePalette as _;
 
 /// The work area.
@@ -33,6 +41,10 @@ pub struct WorkspaceView {
     store: Entity<Store>,
     /// Mounted panes of the active tab, by (host, pane).
     panes: HashMap<(String, PaneId), Entity<TerminalPane>>,
+    /// Their `TerminalEvent` subscriptions.
+    pane_subs: HashMap<(String, PaneId), Subscription>,
+    /// The host link each was last told (`set_host_connected`).
+    pane_connected: HashMap<(String, PaneId), bool>,
     bounds: SplitBounds,
     drag: Option<(String, TabId, DividerDrag)>,
     /// The pane last given focus (focus moves when the store's changes).
@@ -58,6 +70,8 @@ impl WorkspaceView {
         Self {
             store: state.store,
             panes: HashMap::new(),
+            pane_subs: HashMap::new(),
+            pane_connected: HashMap::new(),
             bounds: SplitBounds::default(),
             drag: None,
             focused: None,
@@ -81,26 +95,137 @@ impl WorkspaceView {
         Some(self.panes.get(&(h, p))?.read(cx).focus_handle(cx))
     }
 
-    /// Mounts the active tab's panes, drops the rest.
+    /// Mounts the active tab's panes (attaching needs the host connected;
+    /// mounted ones stay readable while it is not), drops the rest, and
+    /// tells each its state: one of several, focused, its `PaneInfo`, the
+    /// host's link.
     fn sync_panes(
         &mut self,
         leaves: &[PaneId],
+        focused: Option<PaneId>,
         host: &str,
         connected: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.panes
-            .retain(|(h, p), _| h == host && leaves.contains(p));
-        if !connected {
-            return;
-        }
+        let keep = |(h, p): &(String, PaneId)| h == host && leaves.contains(p);
+        self.panes.retain(|k, _| keep(k));
+        self.pane_subs.retain(|k, _| keep(k));
+        self.pane_connected.retain(|k, _| keep(k));
         let client = AppState::global(cx).client.clone();
         for &p in leaves {
             let key = (host.to_owned(), p);
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.panes.entry(key) {
+            if connected && !self.panes.contains_key(&key) {
                 let (c, h) = (client.clone(), host.to_owned());
-                slot.insert(cx.new(|cx| TerminalPane::new(c, h, p, window, cx)));
+                let view = cx.new(|cx| TerminalPane::new(c, h, p, window, cx));
+                let (h, pane) = (host.to_owned(), p);
+                let sub = cx.subscribe_in(&view, window, move |this, _, e, window, cx| {
+                    this.on_pane_event(&h, pane, e, window, cx)
+                });
+                self.pane_subs.insert(key.clone(), sub);
+                self.panes.insert(key.clone(), view);
+            }
+            let Some(view) = self.panes.get(&key).cloned() else {
+                continue;
+            };
+            let info = self.store.read(cx).pane(host, p).map(|p| p.info.clone());
+            let was_connected = self.pane_connected.insert(key, connected);
+            view.update(cx, |v, cx| {
+                v.set_multi_pane(leaves.len() > 1, cx);
+                v.set_focused(focused == Some(p), cx);
+                if let Some(info) = info
+                    && v.info() != Some(&info)
+                {
+                    v.set_info(info, cx);
+                }
+                if was_connected != Some(connected) {
+                    v.set_host_connected(connected, cx);
+                }
+            });
+        }
+    }
+
+    /// What a pane asks of the workspace (`TerminalEvent`).
+    fn on_pane_event(
+        &mut self,
+        host: &str,
+        pane: PaneId,
+        event: &TerminalEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = AppState::global(cx).clone();
+        match event {
+            TerminalEvent::OpenUrl(url) => {
+                let url = url.clone();
+                let toaster = state.toaster.clone();
+                let open = state
+                    .client
+                    .call(move |_| async move { civet_client::open::open_web_url(&url).await });
+                cx.spawn(async move |_, cx| {
+                    if let Err(err) = open.await {
+                        cx.update(|cx| toaster.error(cx, "Could not open the link", &err));
+                    }
+                })
+                .detach();
+            }
+            TerminalEvent::OpenFile {
+                host,
+                path,
+                open_in,
+                ..
+            } => match open_in {
+                OpenFileIn::Civet { worktree, relative } => {
+                    // TODO(phase5): the file view reveals `line` (FileView.tsx).
+                    let (h, w, r) = (host.clone(), worktree.clone(), relative.clone());
+                    self.store
+                        .update(cx, |s, cx| s.open_file_tab(&h, &w, &r, false, cx));
+                }
+                OpenFileIn::DefaultApp => open_host_file(&state, host, path, cx),
+            },
+            TerminalEvent::Toast(t) => {
+                let toast = match t.kind {
+                    TerminalToastKind::Info => NewToast::info(t.title.clone()),
+                    TerminalToastKind::Error => NewToast::error(t.title.clone()),
+                };
+                let toast = match &t.body {
+                    Some(b) => toast.body(b.clone()),
+                    None => toast,
+                };
+                state.toaster.push(cx, toast, Some(t.ttl));
+            }
+            TerminalEvent::LargePaste => {
+                // Once ever (`pasteAsFileTipShown`).
+                if !state.prefs.read(cx).get().paste_as_file_tip_shown {
+                    state.prefs.update(cx, |p, cx| {
+                        p.update(cx, |v| v.paste_as_file_tip_shown = true)
+                    });
+                    let tip = paste_as_file_tip();
+                    state
+                        .toaster
+                        .push(cx, NewToast::info(tip.title), Some(tip.ttl));
+                }
+            }
+            TerminalEvent::Focused => {
+                self.store.update(cx, |s, cx| s.focus_pane(host, pane, cx));
+            }
+            // The tab title comes from the daemon's PaneInfo; a closed pane
+            // leaves through the daemon's events.
+            TerminalEvent::TitleChanged(_) | TerminalEvent::Closed => {}
+            TerminalEvent::SplitRight | TerminalEvent::SplitDown => {
+                let dir = if matches!(event, TerminalEvent::SplitRight) {
+                    SplitDirection::Row
+                } else {
+                    SplitDirection::Column
+                };
+                self.store.update(cx, |s, cx| {
+                    s.focus_pane(host, pane, cx);
+                    s.split_focused(dir, cx).detach();
+                });
+            }
+            TerminalEvent::ClosePane => {
+                self.store
+                    .update(cx, |s, cx| s.close_panes(host, vec![pane], cx));
             }
         }
     }
@@ -152,13 +277,13 @@ impl WorkspaceView {
         let stats = AppState::global(cx).layout.read(cx).stats_open;
         if stats {
             // TODO(merge): views::stats (Phase 6) — StatsView.
-            self.sync_panes(&[], host, connected, window, cx);
+            self.sync_panes(&[], None, host, connected, window, cx);
             return div().size_full().into_any_element();
         }
         match tab {
             Some(Tab::Panes(t)) => {
                 let leaves = t.root.leaves();
-                self.sync_panes(&leaves, host, connected, window, cx);
+                self.sync_panes(&leaves, Some(t.focused), host, connected, window, cx);
                 // Focus follows the store's focused pane.
                 let want = (host.to_owned(), t.focused);
                 if self.focused.as_ref() != Some(&want)
@@ -199,7 +324,7 @@ impl WorkspaceView {
                 split_layout(&t.root, Vec::new(), &ctx, cx)
             }
             Some(Tab::File(f)) => {
-                self.sync_panes(&[], host, connected, window, cx);
+                self.sync_panes(&[], None, host, connected, window, cx);
                 // TODO(merge): views::file_view / views::diff_view (Phase 5).
                 div()
                     .size_full()
@@ -213,7 +338,7 @@ impl WorkspaceView {
                     .into_any_element()
             }
             None => {
-                self.sync_panes(&[], host, connected, window, cx);
+                self.sync_panes(&[], None, host, connected, window, cx);
                 let hint = div()
                     .flex()
                     .items_center()
@@ -248,11 +373,45 @@ impl WorkspaceView {
     }
 }
 
+/// fileops.ts `openHostFile`: the host's file in this Mac's default app
+/// (downloaded first from a remote host; an executable is revealed in
+/// Finder instead).
+fn open_host_file(state: &AppState, host: &str, path: &str, cx: &mut App) {
+    let name = crate::logic::worktree_view::basename(path).to_owned();
+    let (h, p) = (host.to_owned(), path.to_owned());
+    let open = state
+        .client
+        .call(move |m| async move { civet_client::open::open_host_file(&m, &h, p, None).await });
+    let toaster = state.toaster.clone();
+    cx.spawn(async move |cx| {
+        let result = open.await;
+        cx.update(|cx| match result {
+            Ok(o) if o.revealed => {
+                let t = NewToast::info(format!(
+                    "{name} can run, so it was shown in Finder instead of opened"
+                ));
+                let t = if o.downloaded { t.body(o.path) } else { t };
+                toaster.push(cx, t, Some(Duration::from_millis(6000)));
+            }
+            Ok(o) if o.downloaded => toaster.info(
+                cx,
+                format!("Downloaded {name} to {}", o.path),
+                Duration::from_millis(4000),
+            ),
+            Ok(_) => {}
+            Err(err) => toaster.error(cx, format!("Could not open {name}"), &err),
+        });
+    })
+    .detach();
+}
+
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
         let Some(active) = self.store.read(cx).active.clone() else {
             self.panes.clear();
+            self.pane_subs.clear();
+            self.pane_connected.clear();
             self.focused = None;
             let hint = div()
                 .flex()
