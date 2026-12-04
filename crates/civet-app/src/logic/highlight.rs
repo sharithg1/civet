@@ -234,9 +234,11 @@ const QUERY_PATCHES: [(&str, &str, &str); 4] = [
     ),
     (
         "rust",
-        // `keyword.operator.*`: access, namespace, arrows, `?`, `=` and
-        // the binary / unary operators.
-        "[\".\" \"::\" \"->\" \"=>\" \"?\" \"=\"] @operator\n\
+        // `keyword.operator.*`: access, arrows, `?`, `=` and the binary /
+        // unary operators; a type's path (`Error::NoToken`) is all
+        // `entity.name.type`, `::` too.
+        "(scoped_identifier path: (identifier) @type \"::\" @type (#match? @type \"^([A-Z]|::)\"))\n\
+         [\".\" \"->\" \"=>\" \"?\" \"=\"] @operator\n\
          (binary_expression operator: _ @operator)\n\
          (compound_assignment_expr operator: _ @operator)\n\
          (unary_expression [\"-\" \"!\"] @operator)\n",
@@ -685,13 +687,17 @@ mod tests {
     fn rust_operators_are_keywords_as_in_shiki() {
         let text = "let t = self.token.clone().ok_or(Error::NoToken)?;\nfn f() -> u8 { a + b }";
         let lines = highlight(text, "rust").unwrap();
-        for op in ["=", ".", "::", "?"] {
+        for op in ["=", ".", "?"] {
             assert_eq!(
                 color_of(&lines, 0, text, op),
                 Some(colors::keyword()),
                 "{op}"
             );
         }
+        // `Error::NoToken` is a type, `::` included.
+        assert_eq!(color_of(&lines, 0, text, "::"), Some(colors::entity()));
+        assert_eq!(color_of(&lines, 0, text, "Error"), Some(colors::entity()));
+        assert_eq!(color_of(&lines, 0, text, "NoToken"), Some(colors::entity()));
         assert_eq!(color_of(&lines, 1, text, "->"), Some(colors::keyword()));
         assert_eq!(color_of(&lines, 1, text, "+"), Some(colors::keyword()));
         assert_eq!(color_of(&lines, 0, text, ";"), Some(colors::foreground()));

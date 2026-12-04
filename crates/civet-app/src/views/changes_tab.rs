@@ -1009,9 +1009,8 @@ impl ChangesTab {
                     .bg(gpui::transparent_black())
                     .border_color(p.border)
                     .rounded(px(5.))
-                    // `px-2 py-1.5 min-h-[52px]`.
-                    .px(px(8.))
-                    .py(px(6.))
+                    // `min-h-[52px]` (the input's own padding is `px-2
+                    // py-1.5`'s; more here would add to it).
                     .min_h(px(52.))
                     .text_size(text::SM)
                     .text_color(p.soft),
