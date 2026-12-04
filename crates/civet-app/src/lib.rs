@@ -10,7 +10,8 @@
 //! - [`theme`] / [`assets`]: colours, type scale, fonts, icons.
 //! - [`logic`]: pure functions ported from the TS (`ui/src/lib`).
 //! - [`models`]: the app's state entities (`ui/src/state`).
-//! - [`views`]: the main window (root, title bar, workspace, …) and About.
+//! - [`views`]: the main window (root, title bar, workspace, …), About, and
+//!   the content views (code, Markdown, diffs).
 //! - [`updater`] / [`models::updates`]: in-app updates on `kit::updater`;
 //!   [`notifications`]: native notifications; [`bundle`]: the `.app`
 //!   bundle's identity and Resources (the bundled daemons).

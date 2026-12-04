@@ -1,0 +1,635 @@
+//! Syntax highlighting for file tabs, diffs and Markdown code fences
+//! (lib/highlight.ts). The Tauri app used Shiki's TextMate grammars with
+//! GitHub's `github-dark-default` theme; here the grammars are tree-sitter's
+//! (gpui-component's `highlighter`, features in Cargo.toml) and
+//! [`GithubDark`] maps their capture names onto the same theme's colours.
+//!
+//! Language ids stay Shiki's (`typescript`, `shellscript`…): the file and
+//! fence names map to them exactly as in the TS, then [`grammar_for`] picks
+//! the tree-sitter grammar. Shiki languages without a tree-sitter grammar
+//! here are listed in [`NO_GRAMMAR`] (shown plain); a few borrow a close
+//! grammar ([`grammar_for`]).
+
+use std::ops::Range;
+
+use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, UnderlineStyle, px};
+use gpui_component::highlighter::SyntaxHighlighter;
+use gpui_component::input::{HighlightStyleResolver, Rope};
+use kit::theme::hex;
+
+/// Text longer than this (characters) stays plain: tokenizing is slow and
+/// the result is a run per token.
+pub const MAX_HIGHLIGHT_CHARS: usize = 100 * 1024;
+
+/// The languages the Tauri app highlights, by Shiki id.
+pub const LANGUAGES: [&str; 47] = [
+    "c",
+    "cpp",
+    "csharp",
+    "css",
+    "dart",
+    "diff",
+    "docker",
+    "elixir",
+    "fish",
+    "go",
+    "graphql",
+    "haskell",
+    "hcl",
+    "html",
+    "ini",
+    "java",
+    "javascript",
+    "json",
+    "json5",
+    "jsonc",
+    "jsx",
+    "kotlin",
+    "less",
+    "lua",
+    "make",
+    "markdown",
+    "nix",
+    "php",
+    "powershell",
+    "proto",
+    "python",
+    "ruby",
+    "rust",
+    "scala",
+    "scss",
+    "shellscript",
+    "sql",
+    "svelte",
+    "swift",
+    "terraform",
+    "toml",
+    "tsx",
+    "typescript",
+    "vue",
+    "xml",
+    "yaml",
+    "zig",
+];
+
+/// Shiki languages with no tree-sitter grammar in this build: recognised
+/// (so [`language_for_path`] matches the TS) but shown plain.
+pub const NO_GRAMMAR: [&str; 7] = [
+    "dart",
+    "docker",
+    "haskell",
+    "hcl",
+    "nix",
+    "powershell",
+    "terraform",
+];
+
+/// File extensions and fence names that aren't a Shiki id.
+const ALIASES: [(&str, &str); 35] = [
+    ("bash", "shellscript"),
+    ("cc", "cpp"),
+    ("cjs", "javascript"),
+    ("cs", "csharp"),
+    ("cts", "typescript"),
+    ("cxx", "cpp"),
+    ("dockerfile", "docker"),
+    ("ex", "elixir"),
+    ("exs", "elixir"),
+    ("h", "c"),
+    ("hh", "cpp"),
+    ("hpp", "cpp"),
+    ("hs", "haskell"),
+    ("htm", "html"),
+    ("js", "javascript"),
+    ("kt", "kotlin"),
+    ("kts", "kotlin"),
+    ("makefile", "make"),
+    ("markdown", "markdown"),
+    ("md", "markdown"),
+    ("mjs", "javascript"),
+    ("mk", "make"),
+    ("mts", "typescript"),
+    ("plist", "xml"),
+    ("ps1", "powershell"),
+    ("py", "python"),
+    ("rb", "ruby"),
+    ("rs", "rust"),
+    ("sh", "shellscript"),
+    ("shell", "shellscript"),
+    ("svg", "xml"),
+    ("tf", "terraform"),
+    ("ts", "typescript"),
+    ("yml", "yaml"),
+    ("zsh", "shellscript"),
+];
+
+/// Files known by name rather than extension (lower-cased basename).
+const FILE_NAMES: [(&str, &str); 11] = [
+    (".bashrc", "shellscript"),
+    (".bash_profile", "shellscript"),
+    (".gitconfig", "ini"),
+    (".profile", "shellscript"),
+    (".zprofile", "shellscript"),
+    (".zshrc", "shellscript"),
+    ("cargo.lock", "toml"),
+    ("containerfile", "docker"),
+    ("dockerfile", "docker"),
+    ("gnumakefile", "make"),
+    ("makefile", "make"),
+];
+
+fn resolve(name: &str) -> Option<&'static str> {
+    let n = name.to_lowercase();
+    let id = ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == n)
+        .map_or(n.as_str(), |(_, id)| id);
+    LANGUAGES.iter().find(|l| **l == id).copied()
+}
+
+/// The Shiki language for a file, by name or extension; None if we have
+/// none.
+pub fn language_for_path(path: &str) -> Option<&'static str> {
+    let base = path.rsplit('/').next().unwrap_or("").to_lowercase();
+    if let Some((_, id)) = FILE_NAMES.iter().find(|(name, _)| *name == base) {
+        return Some(id);
+    }
+    if base.starts_with("dockerfile.") {
+        return Some("docker");
+    }
+    match base.rfind('.') {
+        Some(dot) if dot > 0 => resolve(&base[dot + 1..]),
+        _ => None,
+    }
+}
+
+/// The Shiki language for a Markdown fence's info string (```` ```ts title=x ````),
+/// Pandoc-style `{.python}` too.
+pub fn language_for_fence(info: &str) -> Option<&'static str> {
+    let s = info.trim();
+    let s = s.strip_prefix('{').unwrap_or(s);
+    let s = s.strip_prefix('.').unwrap_or(s);
+    let word: &str = s.split(|c: char| c.is_whitespace() || c == '}').next()?;
+    if word.is_empty() {
+        return None;
+    }
+    resolve(word)
+}
+
+/// The tree-sitter grammar (gpui-component's language name) that
+/// highlights Shiki language `lang`, or None (see [`NO_GRAMMAR`]). Some
+/// borrow a close grammar: JSON5 / JSONC → JSON, SCSS / Less → CSS, XML /
+/// Vue → HTML, fish → bash, INI → TOML.
+pub fn grammar_for(lang: &str) -> Option<&'static str> {
+    Some(match lang {
+        "shellscript" | "fish" => "bash",
+        "json" | "json5" | "jsonc" => "json",
+        "jsx" | "javascript" => "javascript",
+        "css" | "scss" | "less" => "css",
+        "html" | "xml" | "vue" => "html",
+        "ini" | "toml" => "toml",
+        "c" => "c",
+        "cpp" => "cpp",
+        "csharp" => "csharp",
+        "diff" => "diff",
+        "elixir" => "elixir",
+        "go" => "go",
+        "graphql" => "graphql",
+        "java" => "java",
+        "kotlin" => "kotlin",
+        "lua" => "lua",
+        "make" => "make",
+        "markdown" => "markdown",
+        "php" => "php",
+        "proto" => "proto",
+        "python" => "python",
+        "ruby" => "ruby",
+        "rust" => "rust",
+        "scala" => "scala",
+        "sql" => "sql",
+        "svelte" => "svelte",
+        "swift" => "swift",
+        "tsx" => "tsx",
+        "typescript" => "typescript",
+        "yaml" => "yaml",
+        "zig" => "zig",
+        _ => return None,
+    })
+}
+
+/// `github-dark-default`'s colours (Shiki's theme, from primer's
+/// github-vscode-theme, MIT).
+pub mod colors {
+    use gpui::Hsla;
+    use kit::theme::hex;
+
+    /// `editor.foreground`: code that no rule colours.
+    pub fn foreground() -> Hsla {
+        hex(0xe6edf3)
+    }
+    /// comment.
+    pub fn comment() -> Hsla {
+        hex(0x8b949e)
+    }
+    /// keyword, storage, operators.
+    pub fn keyword() -> Hsla {
+        hex(0xff7b72)
+    }
+    /// constant, support, variable.language, entity.
+    pub fn constant() -> Hsla {
+        hex(0x79c0ff)
+    }
+    /// entity.name (types, sections), variable.
+    pub fn entity() -> Hsla {
+        hex(0xffa657)
+    }
+    /// entity.name.function.
+    pub fn function() -> Hsla {
+        hex(0xd2a8ff)
+    }
+    /// entity.name.tag, markup.inserted, JSON keys.
+    pub fn tag() -> Hsla {
+        hex(0x7ee787)
+    }
+    /// string.
+    pub fn string() -> Hsla {
+        hex(0xa5d6ff)
+    }
+    /// markup.deleted, invalid.
+    pub fn deleted() -> Hsla {
+        hex(0xffa198)
+    }
+}
+
+/// Resolves tree-sitter capture names (`keyword`, `function.method`…) to
+/// `github-dark-default` styles, for one Shiki language (a few captures
+/// colour differently per language, as Shiki's scopes do).
+#[derive(Debug, Clone, Copy)]
+pub struct GithubDark {
+    lang: &'static str,
+}
+
+impl GithubDark {
+    pub fn new(lang: &'static str) -> Self {
+        Self { lang }
+    }
+
+    fn color(c: Hsla) -> HighlightStyle {
+        HighlightStyle {
+            color: Some(c),
+            ..HighlightStyle::default()
+        }
+    }
+
+    fn bold(c: Hsla) -> HighlightStyle {
+        HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Self::color(c)
+        }
+    }
+
+    /// The style of one exact capture name, None to try its parent.
+    fn exact(&self, name: &str) -> Option<HighlightStyle> {
+        use colors::*;
+        let lang = self.lang;
+        if lang == "diff" {
+            // tree-sitter-diff's own (arbitrary) captures.
+            match name {
+                "string" => return Some(Self::color(tag())),
+                "keyword" => return Some(Self::color(deleted())),
+                "attribute" => return Some(Self::bold(function())),
+                "constant" => return Some(Self::color(constant())),
+                "variable.builtin" => return Some(Self::bold(constant())),
+                _ => {}
+            }
+        }
+        if matches!(lang, "shellscript" | "fish" | "make") && name.starts_with("function") {
+            // Shiki scopes a command name `entity.name.command`.
+            return Some(Self::color(entity()));
+        }
+        let js = matches!(lang, "javascript" | "jsx" | "typescript" | "tsx");
+        Some(match name {
+            "comment" => Self::color(comment()),
+            "keyword" | "operator" | "preproc" | "conditional" | "repeat" | "include" => {
+                Self::color(keyword())
+            }
+            "string" | "string.regex" | "string.special" | "text.reference" | "link_text"
+            | "text.uri" => Self::color(string()),
+            "link_uri" => HighlightStyle {
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    ..UnderlineStyle::default()
+                }),
+                ..Self::color(string())
+            },
+            "string.escape"
+            | "string.special.symbol"
+            | "number"
+            | "boolean"
+            | "constant"
+            | "variable.builtin"
+            | "variable.special"
+            | "text.literal"
+            | "text.code.span" => Self::color(constant()),
+            "function" | "function.method" | "function.call" | "function.macro" => {
+                Self::color(function())
+            }
+            "type.builtin" if js => Self::color(constant()),
+            "type" | "constructor" | "label" | "punctuation.list_marker" => Self::color(entity()),
+            "property" if matches!(lang, "json" | "json5" | "jsonc" | "yaml") => Self::color(tag()),
+            "tag" => Self::color(tag()),
+            "attribute" => Self::color(constant()),
+            "title" => Self::bold(constant()),
+            "punctuation.special" if lang == "markdown" => Self::bold(constant()),
+            "punctuation.special" => Self::color(keyword()),
+            "emphasis" => HighlightStyle {
+                font_style: Some(FontStyle::Italic),
+                ..Self::color(foreground())
+            },
+            "emphasis.strong" => Self::bold(foreground()),
+            "variable" | "property" | "punctuation" | "embedded" | "none" => {
+                Self::color(foreground())
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl HighlightStyleResolver for GithubDark {
+    fn style(&self, name: &str) -> Option<HighlightStyle> {
+        // `function.method.call` → `function.method` → `function`.
+        let mut name = name;
+        loop {
+            if let Some(style) = self.exact(name) {
+                return Some(style);
+            }
+            name = &name[..name.rfind('.')?];
+        }
+    }
+}
+
+/// One line's style runs: byte ranges into the line (without its `\n`),
+/// in order, covering it.
+pub type HighlightLine = Vec<(Range<usize>, HighlightStyle)>;
+
+/// Runs per line (lines split on `\n`, without it).
+pub type HighlightLines = Vec<HighlightLine>;
+
+/// Style runs over the whole of `text` for Shiki language `lang`, gaps in
+/// the theme's foreground; None when it has no grammar or is too long.
+pub fn highlight_runs(text: &str, lang: &str) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
+    let grammar = grammar_for(lang)?;
+    let lang = LANGUAGES.iter().find(|l| **l == lang).copied()?;
+    if text.chars().count() > MAX_HIGHLIGHT_CHARS {
+        return None;
+    }
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut highlighter = SyntaxHighlighter::new(grammar);
+    highlighter.update(None, &Rope::from_str(text), None);
+    let fg = colors::foreground();
+    let runs = highlighter
+        .styles(&(0..text.len()), &GithubDark::new(lang))
+        .into_iter()
+        .filter(|(r, _)| !r.is_empty())
+        .map(|(r, mut style)| {
+            style.color.get_or_insert(fg);
+            if matches!(grammar, "toml") && !in_table_header(text, r.start) {
+                // tree-sitter-toml captures every bare key `@type`; Shiki
+                // colours only the `[table]` names, keys stay plain.
+                if style.color == Some(colors::entity()) {
+                    style.color = Some(fg);
+                }
+            }
+            (r, style)
+        })
+        .collect();
+    Some(runs)
+}
+
+/// Whether byte `at` is on a line that opens with `[` (a TOML / INI table
+/// header).
+fn in_table_header(text: &str, at: usize) -> bool {
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    text[start..].trim_start().starts_with('[')
+}
+
+/// `text` highlighted as Shiki language `lang` (from [`language_for_path`] /
+/// [`language_for_fence`]), as runs per line; None when there is no grammar
+/// for it or the text is too long.
+pub fn highlight(text: &str, lang: &str) -> Option<HighlightLines> {
+    let runs = highlight_runs(text, lang)?;
+    Some(split_lines(text, &runs))
+}
+
+/// Cuts runs over a whole text into runs per line, relative to each line.
+pub fn split_lines(text: &str, runs: &[(Range<usize>, HighlightStyle)]) -> HighlightLines {
+    let fg = HighlightStyle {
+        color: Some(colors::foreground()),
+        ..HighlightStyle::default()
+    };
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    for line in text.split('\n') {
+        let end = start + line.len();
+        let mut out: HighlightLine = Vec::new();
+        let mut covered = start;
+        // Runs that end before this line are done.
+        while i < runs.len() && runs[i].0.end <= start {
+            i += 1;
+        }
+        let mut j = i;
+        while j < runs.len() && runs[j].0.start < end {
+            let (r, style) = &runs[j];
+            let s = r.start.max(start);
+            let e = r.end.min(end);
+            if s > covered {
+                out.push((covered - start..s - start, fg));
+            }
+            if e > s {
+                out.push((s - start..e - start, *style));
+                covered = e;
+            }
+            j += 1;
+        }
+        if covered < end {
+            out.push((covered - start..end - start, fg));
+        }
+        lines.push(out);
+        start = end + 1;
+    }
+    lines
+}
+
+/// The default foreground as a style (plain code).
+pub fn plain_style() -> HighlightStyle {
+    HighlightStyle {
+        color: Some(hex(0xe6edf3)),
+        ..HighlightStyle::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_extensions_to_shiki_ids() {
+        assert_eq!(language_for_path("src/main.rs"), Some("rust"));
+        assert_eq!(language_for_path("src/App.tsx"), Some("tsx"));
+        assert_eq!(language_for_path("lib/a.TS"), Some("typescript"));
+        assert_eq!(language_for_path("ci.yml"), Some("yaml"));
+        assert_eq!(language_for_path("Cargo.toml"), Some("toml"));
+        assert_eq!(language_for_path("scripts/x.sh"), Some("shellscript"));
+    }
+
+    #[test]
+    fn knows_some_files_by_name() {
+        assert_eq!(language_for_path("Dockerfile"), Some("docker"));
+        assert_eq!(language_for_path("docker/Dockerfile.dev"), Some("docker"));
+        assert_eq!(language_for_path("Makefile"), Some("make"));
+        assert_eq!(language_for_path("Cargo.lock"), Some("toml"));
+        assert_eq!(language_for_path("home/.zshrc"), Some("shellscript"));
+    }
+
+    #[test]
+    fn returns_none_for_unknown_or_missing_extensions() {
+        assert_eq!(language_for_path("LICENSE"), None);
+        assert_eq!(language_for_path("notes.txt"), None);
+        assert_eq!(language_for_path(".gitignore"), None);
+        assert_eq!(language_for_path("a.toString"), None);
+    }
+
+    #[test]
+    fn reads_the_first_word_of_the_info_string() {
+        assert_eq!(language_for_fence("ts"), Some("typescript"));
+        assert_eq!(language_for_fence("rust ignore"), Some("rust"));
+        assert_eq!(language_for_fence(" Bash "), Some("shellscript"));
+        assert_eq!(language_for_fence("{.python}"), Some("python"));
+        assert_eq!(language_for_fence("json"), Some("json"));
+    }
+
+    #[test]
+    fn fences_return_none_for_unknown_or_empty() {
+        assert_eq!(language_for_fence(""), None);
+        assert_eq!(language_for_fence("text"), None);
+        assert_eq!(language_for_fence("constructor"), None);
+        assert_eq!(language_for_fence("{}"), None);
+    }
+
+    #[test]
+    fn every_language_has_a_grammar_or_is_listed_as_a_gap() {
+        for lang in LANGUAGES {
+            assert_eq!(
+                grammar_for(lang).is_none(),
+                NO_GRAMMAR.contains(&lang),
+                "{lang}"
+            );
+        }
+        // Every grammar builds (not the plain-text fallback).
+        for lang in LANGUAGES.iter().filter_map(|l| grammar_for(l)) {
+            let h = SyntaxHighlighter::new(lang);
+            assert_eq!(h.language().as_ref(), lang);
+        }
+    }
+
+    fn color_of(lines: &HighlightLines, line: usize, text: &str, word: &str) -> Option<Hsla> {
+        let at = text.split('\n').nth(line)?.find(word)?;
+        lines[line]
+            .iter()
+            .find(|(r, _)| r.start <= at && at < r.end)
+            .and_then(|(_, s)| s.color)
+    }
+
+    #[test]
+    fn tokenizes_with_the_github_dark_colours() {
+        let text = "const a = 1\nlet b";
+        let lines = highlight(text, "typescript").unwrap();
+        assert_eq!(lines.len(), 2);
+        // The runs cover each line exactly.
+        for (i, line) in text.split('\n').enumerate() {
+            assert_eq!(lines[i].first().map(|r| r.0.start), Some(0));
+            assert_eq!(lines[i].last().map(|r| r.0.end), Some(line.len()));
+            assert!(lines[i].windows(2).all(|w| w[0].0.end == w[1].0.start));
+        }
+        assert_eq!(color_of(&lines, 0, text, "const"), Some(colors::keyword()));
+        assert_eq!(color_of(&lines, 0, text, "1"), Some(colors::constant()));
+        assert_eq!(color_of(&lines, 0, text, "a"), Some(colors::foreground()));
+    }
+
+    #[test]
+    fn rust_looks_like_shiki() {
+        let text =
+            "pub fn resume(&mut self) -> Result<(), Error> {\n    // hi\n    let s = \"x\";\n}";
+        let lines = highlight(text, "rust").unwrap();
+        assert_eq!(color_of(&lines, 0, text, "pub"), Some(colors::keyword()));
+        assert_eq!(
+            color_of(&lines, 0, text, "resume"),
+            Some(colors::function())
+        );
+        assert_eq!(color_of(&lines, 0, text, "self"), Some(colors::constant()));
+        assert_eq!(color_of(&lines, 0, text, "Result"), Some(colors::entity()));
+        assert_eq!(color_of(&lines, 1, text, "// hi"), Some(colors::comment()));
+        assert_eq!(color_of(&lines, 2, text, "\"x\""), Some(colors::string()));
+    }
+
+    #[test]
+    fn toml_tables_and_json_keys() {
+        let toml = "[workspace]\nmembers = [\"crates/*\"]";
+        let lines = highlight(toml, "toml").unwrap();
+        assert_eq!(
+            color_of(&lines, 0, toml, "workspace"),
+            Some(colors::entity())
+        );
+        assert_eq!(
+            color_of(&lines, 1, toml, "members"),
+            Some(colors::foreground())
+        );
+        assert_eq!(
+            color_of(&lines, 1, toml, "\"crates"),
+            Some(colors::string())
+        );
+        let json = "{\"a\": true}";
+        let lines = highlight(json, "jsonc").unwrap();
+        assert_eq!(color_of(&lines, 0, json, "\"a\""), Some(colors::tag()));
+        assert_eq!(color_of(&lines, 0, json, "true"), Some(colors::constant()));
+    }
+
+    #[test]
+    fn skips_unknown_languages_and_long_text() {
+        assert_eq!(highlight("x", "nope"), None);
+        assert_eq!(highlight("x", "haskell"), None);
+        assert_eq!(
+            highlight(&"x".repeat(MAX_HIGHLIGHT_CHARS + 1), "typescript"),
+            None
+        );
+        assert_eq!(highlight("", "rust"), Some(vec![vec![]]));
+    }
+
+    #[test]
+    fn splits_runs_at_newlines() {
+        let s = plain_style();
+        let k = GithubDark::color(colors::keyword());
+        // One run across a newline is cut in two; a gap is filled.
+        let lines = split_lines("ab\ncd", &[(1..4, k)]);
+        assert_eq!(
+            lines,
+            vec![vec![(0..1, s), (1..2, k)], vec![(0..1, k), (1..2, s)]]
+        );
+        assert_eq!(split_lines("a\n", &[]), vec![vec![(0..1, s)], vec![]]);
+    }
+
+    #[test]
+    fn capture_names_fall_back_to_their_parents() {
+        let r = GithubDark::new("rust");
+        assert_eq!(
+            r.style("function.method.call").and_then(|s| s.color),
+            Some(colors::function())
+        );
+        assert_eq!(r.style("nothing.here"), None);
+        let d = GithubDark::new("diff");
+        assert_eq!(d.style("string").and_then(|s| s.color), Some(colors::tag()));
+    }
+}

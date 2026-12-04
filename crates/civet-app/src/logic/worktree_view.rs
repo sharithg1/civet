@@ -146,29 +146,35 @@ pub fn compact_worktree_name(branch: &str, max: usize) -> String {
 }
 
 /// Strips leading spinner / status glyphs agents put in titles ("✳ Fix …").
-pub fn clean_title(title: &str) -> String {
+pub fn clean_title(title: &str) -> &str {
     title
         .trim_start_matches(|c: char| !c.is_alphanumeric())
         .trim()
-        .to_owned()
 }
 
 const GENERIC_AGENT_TITLES: [&str; 3] = ["claude code", "claude", "codex"];
 
-/// An agent pane's own title, or None while it is a placeholder or the
-/// command line.
-pub fn agent_title(p: &Pane) -> Option<String> {
-    let t = clean_title(&p.title);
+/// `agentTitle` over a pane's parts: its title, agent and command.
+pub fn agent_title_of<'a>(
+    title: &'a str,
+    agent: Option<&str>,
+    command: &[String],
+) -> Option<&'a str> {
+    let t = clean_title(title);
     let low = t.to_lowercase();
     if t.is_empty() || GENERIC_AGENT_TITLES.contains(&low.as_str()) {
         return None;
     }
-    if low == p.agent.as_deref().unwrap_or("").to_lowercase()
-        || low == p.command.join(" ").to_lowercase()
-    {
+    if low == agent.unwrap_or("").to_lowercase() || low == command.join(" ").to_lowercase() {
         return None;
     }
     Some(t)
+}
+
+/// An agent pane's own title, or None while it is a placeholder or the
+/// command line.
+pub fn agent_title(p: &Pane) -> Option<String> {
+    agent_title_of(&p.title, p.agent.as_deref(), &p.command).map(str::to_owned)
 }
 
 /// The session label from a submitted prompt: its first non-empty line,
@@ -321,7 +327,7 @@ pub fn pane_what(p: Option<&Pane>) -> PaneWhat {
     }
     let t = clean_title(&p.title);
     let text = if !t.is_empty() {
-        t
+        t.to_owned()
     } else if !p.command.is_empty() && !p.command.join(" ").is_empty() {
         p.command.join(" ")
     } else {
@@ -398,9 +404,23 @@ pub struct FuzzyHit {
     pub idxs: Vec<usize>,
 }
 
+/// Lowercase, one char per char, so match indexes line up with the text's
+/// characters (a char whose lowercase is several, as `İ`, stays as is).
+pub fn lower_chars(s: &str) -> Vec<char> {
+    s.chars()
+        .map(|c| {
+            let mut l = c.to_lowercase();
+            match (l.next(), l.next()) {
+                (Some(x), None) => x,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
 /// Subsequence match; consecutive and word-start characters score higher.
 pub fn fuzzy(q: &str, text: &str) -> Option<FuzzyHit> {
-    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let t = lower_chars(text);
     let mut i = 0;
     let mut score = 0.;
     let mut last: isize = -2;
@@ -433,13 +453,15 @@ pub struct FieldsMatch {
     pub hits: Vec<Vec<usize>>,
 }
 
-pub fn match_fields(tokens: &[&str], fields: &[&str]) -> Option<FieldsMatch> {
+pub fn match_fields(tokens: &[impl AsRef<str>], fields: &[&str]) -> Option<FieldsMatch> {
     let mut total = 0.;
     let mut hits = vec![Vec::new(); fields.len()];
     for tk in tokens {
         let mut best: Option<(f64, Vec<usize>, usize)> = None;
         for (i, f) in fields.iter().enumerate() {
-            let Some(r) = fuzzy(tk, f) else { continue };
+            let Some(r) = fuzzy(tk.as_ref(), f) else {
+                continue;
+            };
             let sc = r.score + if i == 0 { 0.5 } else { 0. };
             if best.as_ref().is_none_or(|b| sc > b.0) {
                 best = Some((sc, r.idxs, i));
