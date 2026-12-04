@@ -15,6 +15,7 @@ use civet_proto::RepoId;
 use gpui::{Context, Task};
 
 use super::store::{HostView, Store, gone, wt_key};
+use crate::app_state::AppState;
 
 /// Oldest civetd with floating workspaces.
 pub const WORKSPACES_MIN_DAEMON_VERSION: &str = civet_proto::WORKSPACES_MIN_DAEMON_VERSION;
@@ -130,8 +131,8 @@ impl Store {
         })
     }
 
-    /// `setFloatingWorkspaceRoots`: replaces a workspace's roots.
-    // TODO(merge): models::files — reload the root's files (refreshFiles).
+    /// `setFloatingWorkspaceRoots`: replaces a workspace's roots and
+    /// reloads its files (the links changed).
     pub fn set_floating_workspace_roots(
         &mut self,
         host_id: &str,
@@ -143,14 +144,27 @@ impl Store {
         let call = self
             .client
             .call(move |m| async move { m.set_workspace_roots(&h, RepoId(r), roots).await });
-        let host_id = host_id.to_owned();
+        let (host_id, repo) = (host_id.to_owned(), repo.to_owned());
         cx.spawn(async move |this, cx| {
             call.await?;
             let refresh = this
-                .update(cx, |s, cx| s.refresh_repos(host_id, cx))
+                .update(cx, |s, cx| s.refresh_repos(host_id.clone(), cx))
                 .map_err(gone)?;
             refresh.await;
-            Ok(())
+            this.update(cx, |s, cx| {
+                let root = s
+                    .worktrees
+                    .get(&wt_key(&host_id, &repo))
+                    .and_then(|l| l.first())
+                    .map(|w| w.id.0.clone());
+                if let (Some(root), Some(state)) = (root, AppState::try_global(cx).cloned()) {
+                    state
+                        .files
+                        .update(cx, |f, cx| f.refresh_files(&host_id, &root, cx))
+                        .detach();
+                }
+            })
+            .map_err(gone)
         })
     }
 }
