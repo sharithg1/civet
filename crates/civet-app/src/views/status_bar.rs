@@ -214,7 +214,7 @@ impl StatusBar {
                     d.cursor_pointer()
                         .hover(move |s| s.bg(primary.opacity(0.9)))
                         .on_click(move |_, _, cx| {
-                            updates.update(cx, |u, cx| u.restart_to_update(cx));
+                            crate::app::restart_to_update(&updates, cx);
                         })
                 })
                 .child(icon(IconName::ArrowDownToLine, 14., p.background))

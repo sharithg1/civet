@@ -167,7 +167,7 @@ impl Render for AboutView {
                 .child(updater::about_button_label(status.as_ref()))
                 .on_click(move |_, _, cx| {
                     if let Some(u) = &updates {
-                        u.update(cx, |u, cx| u.restart_to_update(cx));
+                        crate::app::restart_to_update(u, cx);
                     }
                 })
         } else {

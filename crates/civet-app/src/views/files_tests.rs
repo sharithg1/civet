@@ -32,6 +32,7 @@ use crate::models::prefs::{PrefValues, Prefs, RightTab};
 use crate::models::saved_hosts::SavedHosts;
 use crate::models::store::tests::{app, host_event, repo, settle, wt};
 use crate::models::store::{Tab, ws_key, wt_key};
+use crate::models::updates::Updates;
 use crate::tests::DirConnector;
 use crate::views::RootView;
 
@@ -968,6 +969,59 @@ fn a_rename_during_a_save_does_not_strand_it(cx: &mut TestAppContext) {
     draw(vcx);
     assert!(host_text(&fs, "Renamed.toml").starts_with("yx[workspace]"));
     assert_eq!(buffer(&state, "Renamed.toml", vcx), Some((false, None)));
+}
+
+#[gpui::test]
+fn deleting_a_file_with_edits_asks_first(cx: &mut TestAppContext) {
+    let (state, fs, _) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    can_save(&state, vcx);
+    let view = open_file(&state, &root, "crates/civetd/src/main.rs", vcx);
+    type_at(&view, 0, "x", vcx);
+    // Deleting a folder without edits under it just goes to the trash.
+    click(vcx, "tree-row:docs");
+    vcx.simulate_keystrokes("delete");
+    draw(vcx);
+    assert!(!fs.has("docs"));
+    vcx.update(|_, cx| assert!(state.layout.read(cx).confirm.is_none()));
+
+    // The folder holding the edited file asks first.
+    click(vcx, "tree-row:crates");
+    vcx.simulate_keystrokes("delete");
+    draw(vcx);
+    let req = vcx
+        .update(|_, cx| state.layout.read(cx).confirm.clone())
+        .expect("asks first");
+    assert_eq!(req.title, "Delete crates?");
+    assert!(fs.has("crates/civetd/src/main.rs"));
+    assert_eq!(
+        buffer(&state, "crates/civetd/src/main.rs", vcx),
+        Some((true, None))
+    );
+    vcx.update(|window, cx| (req.on_confirm)(window, cx));
+    draw(vcx);
+    assert!(!fs.has("crates"));
+    assert_eq!(buffer(&state, "crates/civetd/src/main.rs", vcx), None);
+    vcx.update(|_, cx| assert!(state.store.read(cx).dirty_files.is_empty()));
+}
+
+#[gpui::test]
+fn restarting_to_update_with_edits_asks_first(cx: &mut TestAppContext) {
+    let (state, _fs, _) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    can_save(&state, vcx);
+    let updates = vcx.update(|_, cx| cx.new(|_| Updates::with("0.11.0", None)));
+    vcx.update(|_, cx| crate::app::restart_to_update(&updates, cx));
+    vcx.update(|_, cx| assert!(state.layout.read(cx).confirm.is_none()));
+
+    let view = open_file(&state, &root, "Cargo.toml", vcx);
+    type_at(&view, 0, "x", vcx);
+    vcx.update(|_, cx| crate::app::restart_to_update(&updates, cx));
+    let req = vcx
+        .update(|_, cx| state.layout.read(cx).confirm.clone())
+        .expect("asks first");
+    assert_eq!(req.title, "Restart with unsaved changes?");
+    assert_eq!(req.confirm_label, "Restart");
 }
 
 #[gpui::test]

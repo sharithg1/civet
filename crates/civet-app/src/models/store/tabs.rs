@@ -622,6 +622,17 @@ impl Store {
         self.dirty_files.contains(&format!("{key}\0{path}"))
     }
 
+    /// How many files at or under `paths` of a worktree have unsaved
+    /// edits.
+    pub fn dirty_under(&self, host_id: &str, worktree: &str, paths: &[String]) -> usize {
+        let prefix = format!("{}\0", ws_key(host_id, worktree));
+        self.dirty_files
+            .iter()
+            .filter_map(|k| k.strip_prefix(&prefix))
+            .filter(|p| paths.iter().any(|root| is_under(p, root)))
+            .count()
+    }
+
     /// Marks a file (by `fileKey`) as having unsaved edits or not.
     pub fn set_file_dirty(&mut self, file_key: &str, dirty: bool, cx: &mut Context<Self>) {
         let changed = if dirty {

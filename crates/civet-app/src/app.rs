@@ -247,6 +247,32 @@ pub fn guard_window_close(window: &mut Window, cx: &App) {
     });
 }
 
+/// "Restart to Update" (the status bar's pill, About): installs the update
+/// and relaunches, which quits, so it asks first while file tabs have
+/// unsaved edits. The question shows in the main window, brought forward.
+pub fn restart_to_update(updates: &gpui::Entity<crate::models::updates::Updates>, cx: &mut App) {
+    let u = updates.clone();
+    let asked = ask_before_discarding(
+        "Restart with unsaved changes?",
+        "Restarting to update",
+        "Restart",
+        std::rc::Rc::new(move |_, cx| u.update(cx, |u, cx| u.restart_to_update(cx))),
+        cx,
+    );
+    if !asked {
+        updates.update(cx, |u, cx| u.restart_to_update(cx));
+        return;
+    }
+    let main = cx
+        .windows()
+        .into_iter()
+        .filter_map(|w| w.downcast::<Root>())
+        .find(|w| root_view(*w, cx).is_some());
+    if let Some(main) = main {
+        let _ = main.update(cx, |_, window, _| activate_window(window));
+    }
+}
+
 /// While file tabs have unsaved edits, asks whether `doing` (e.g.
 /// "Quitting") may discard them, with `then` behind the `label` button;
 /// returns whether it asked (false: nothing to lose, go ahead).

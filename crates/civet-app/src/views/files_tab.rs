@@ -34,9 +34,11 @@ use super::file_view::{abs_path, copy_with_toast, format_bytes};
 use crate::app_state::AppState;
 use crate::logic::fuzzy::{FUZZY_LIMIT, FuzzyMatch, fuzzy_filter};
 use crate::models::fileops::{
-    ClipMode, FILE_OPS_MIN_DAEMON_VERSION, FileClip, download_entry, name_error, version_at_least,
+    ClipMode, FILE_OPS_MIN_DAEMON_VERSION, FileClip, download_entry, label, name_error,
+    version_at_least,
 };
 use crate::models::files::{DirListings, Files, Loadable, is_under, join_path, parent_dir};
+use crate::models::layout::ConfirmRequest;
 use crate::models::store::{Tab, ws_key};
 use crate::theme::{ActivePalette as _, Palette, text};
 
@@ -793,9 +795,38 @@ impl FilesTab {
         }
         self.select(Vec::new(), cx);
         let (h, w) = (self.host.clone(), self.worktree.clone());
-        self.files
-            .update(cx, |f, cx| f.trash_entries(&h, &w, &paths, cx))
-            .detach();
+        let state = AppState::global(cx).clone();
+        let dirty = state.store.read(cx).dirty_under(&h, &w, &paths);
+        if dirty == 0 {
+            self.files
+                .update(cx, |f, cx| f.trash_entries(&h, &w, &paths, cx))
+                .detach();
+            return;
+        }
+        // Undo brings the files back from the trash, not the edits.
+        let what = if dirty == 1 {
+            "A file has".to_owned()
+        } else {
+            format!("{dirty} files have")
+        };
+        let files = self.files.clone();
+        let req = ConfirmRequest {
+            title: format!("Delete {}?", label(&paths)),
+            body: format!(
+                "{what} changes that are not saved. Deleting discards them; Undo restores only the files."
+            ),
+            confirm_label: "Delete".into(),
+            on_confirm: std::rc::Rc::new(move |_, cx| {
+                files
+                    .update(cx, |f, cx| f.trash_entries(&h, &w, &paths, cx))
+                    .detach();
+            }),
+            focus_cancel: true,
+            safe: false,
+        };
+        state
+            .layout
+            .update(cx, |l, cx| l.set_confirm(Some(req), cx));
     }
 
     fn clip_to(&mut self, paths: Vec<String>, mode: ClipMode, cx: &mut Context<Self>) {
