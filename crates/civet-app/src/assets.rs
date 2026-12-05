@@ -28,6 +28,8 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     ArrowRightToLine,
     Brush,
     CloudUpload,
+    // The status bar's Keep Mac Awake cup.
+    Coffee,
     CornerDownLeft,
     Diff,
     Eraser,

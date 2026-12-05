@@ -248,6 +248,28 @@ fn the_status_bar_names_the_host(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn the_status_bar_cup_toggles_keep_mac_awake(cx: &mut TestAppContext) {
+    init(cx);
+    let _state = app(cx);
+    let (_root, vcx) = open_root(cx);
+    assert!(!crate::awake::is_on(), "off at launch");
+    let click = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        let at = vcx
+            .debug_bounds("keep-awake")
+            .expect("the cup is drawn")
+            .center();
+        vcx.simulate_click(at, gpui::Modifiers::none());
+        vcx.run_until_parked();
+    };
+    click(vcx);
+    assert_eq!(crate::awake::is_on(), cfg!(target_os = "macos"));
+    click(vcx);
+    assert!(!crate::awake::is_on());
+}
+
 // ── Against the in-process daemon ─────────────────────────────────────
 
 fn git(dir: &std::path::Path, args: &[&str]) {

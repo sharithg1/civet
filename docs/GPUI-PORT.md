@@ -319,7 +319,7 @@ test.
 | Sidebar.tsx | 1237 | - | Hosts → projects → worktree rows (dot, label, age, spend), tabs under selected, nav, menus, reorder, multi-select; exports `HostStateDot`, `hostMeta`, `SidebarToggle` | views/sidebar.rs (+ views/sidebar/*.rs); `HostStateDot`/`hostMeta`/`SidebarToggle` → views/chrome.rs in phase 1 | 3 |
 | SplitLayout.tsx | 87 | - | Renders a tab's pane split tree with draggable dividers | views/split_layout.rs (gpui-component `resizable` or own divider) | 4 |
 | StatsView.tsx | 631 | - | btop-style host stats view (CPU history/cores, mem, net, disk, FS, GPU, per-worktree procs) + title-bar `StatsIndicator` sparkline | views/stats_view.rs (`StatsIndicator` stub in phase 1) | 6 |
-| StatusBar.tsx | 192 | - | Footer: branch, host + latency (host popover), focused session, "Restart to update" pill | views/status_bar.rs | 1 |
+| StatusBar.tsx | 192 | - | Footer: branch, host + latency (host popover), focused session, "Restart to update" pill, Keep Mac Awake cup (awake.rs) | views/status_bar.rs | 1 |
 | StatusDot.tsx | 50 | - | Agent status dot (run/wait/err/ok/idle/disc) with tooltip | dropped: `kit::chrome::status_dot` (+ tooltip wrapper in views/chrome.rs) | 1 |
 | TerminalFindBar.tsx | 279 | - | Cmd+F find bar: query, case/word/regex toggles, counter, next/prev | terminal/find_bar.rs (view) + search over mirror | 4 |
 | TerminalPane.tsx | 239 | - | One leaf: PaneController mount, focus dim, exited state, strip/actions, file links, find, history, paste tip | views/terminal_pane.rs (hosts the terminal/ element) | 4 |
