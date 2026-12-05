@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Build static civetd binaries for Linux remote hosts with cargo-zigbuild
-# (and, with --bundle, this Mac's civetd for the desktop app's "Local" host).
+# (and, with --bundle, the Mac civetd for the desktop app's "Local" host).
 #
 #   scripts/build-remote.sh                      # both Linux targets -> target/civet-dist/
 #   scripts/build-remote.sh x86_64-unknown-linux-musl
 #   scripts/build-remote.sh --out DIR            # put civetd-<triple> files in DIR
 #   scripts/build-remote.sh --install            # also copy to ~/.civet/dist
-#   scripts/build-remote.sh --bundle             # Linux targets + this Mac's triple into
-#                                                # crates/civet-desktop/civet-dist (the app's
-#                                                # bundled resources; `tauri build` runs this)
+#   scripts/build-remote.sh --bundle             # Linux targets + the app's Mac triple into
+#                                                # target/civet-dist-bundle (what scripts/bundle.sh
+#                                                # copies into Civet.app/Contents/Resources/civet-dist)
 #
 # Output files are named civetd-<target-triple>, the layout the client
 # bootstrap expects (BinarySource::Dir). Point clients at them with
@@ -22,9 +22,11 @@
 # and --locked: Cargo.lock must be up to date.
 # Darwin targets build natively with cargo (no zig).
 #
-# CIVET_SKIP_DAEMONS=1 makes --bundle a no-op: UI-only builds (the app then
-# finds daemons in $CIVET_DIST_DIR / ~/.civet/dist only), or release CI,
-# which fills crates/civet-desktop/civet-dist itself before `tauri build`.
+# With --bundle the Mac triple is CIVET_BUNDLE_TRIPLE (aarch64-apple-darwin,
+# x86_64-apple-darwin or universal-apple-darwin), default this Mac's, and
+# --out still wins. CIVET_SKIP_DAEMONS=1 makes --bundle a no-op.
+# (scripts/bundle.sh builds its daemons with --out, or takes the release
+# CI's with --daemons DIR.)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -32,15 +34,16 @@ cd "$(dirname "$0")/.."
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 
 out=target/civet-dist
+out_set=0
 install=0
 bundle=0
 targets=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        --out) out="$2"; shift 2 ;;
+        --out) out="$2"; out_set=1; shift 2 ;;
         --install) install=1; shift ;;
         --bundle) bundle=1; shift ;;
-        -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
         *) targets+=("$1"); shift ;;
     esac
 done
@@ -50,13 +53,12 @@ if [ "$bundle" = 1 ]; then
         echo "CIVET_SKIP_DAEMONS=1: not bundling daemons"
         exit 0
     fi
-    out=crates/civet-desktop/civet-dist
+    [ "$out_set" = 1 ] || out=target/civet-dist-bundle
     if [ ${#targets[@]} -eq 0 ]; then
         targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
-        # The app's own triple: `tauri build --target T` exports
-        # TAURI_ENV_TARGET_TRIPLE to this (beforeBuildCommand) script, so a
-        # cross build bundles the daemon for the Mac it will run on.
-        app_triple=${TAURI_ENV_TARGET_TRIPLE:-$host}
+        # The app's own triple, so a cross build bundles the daemon for
+        # the Mac it will run on.
+        app_triple=${CIVET_BUNDLE_TRIPLE:-$host}
         case "$app_triple" in
             universal-apple-darwin) targets+=(aarch64-apple-darwin x86_64-apple-darwin) ;;
             *-apple-darwin) targets+=("$app_triple") ;;

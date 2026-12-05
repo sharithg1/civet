@@ -217,3 +217,33 @@ fn clear_screen_pushes_visible_lines_like_alacritty() {
         .collect();
     assert_eq!(texts, vec!["a", "b"]);
 }
+
+#[test]
+fn history_rows_are_kept_only_on_request() {
+    let row_text = |r: &civet_term::Row| -> String {
+        r.cells()
+            .iter()
+            .map(|c| c.ch)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    };
+    let mut t = term(10, 3);
+    t.feed(b"a\r\nb\r\nc\r\nd\r\n");
+    assert!(t.history_rows().is_empty(), "off by default");
+
+    t.keep_history_rows(3);
+    // The screen keeps "y", "z" and the cursor row; "0123456789AB"
+    // soft-wraps, so its first row is marked wrapped in history.
+    t.feed(b"0123456789AB\r\nx\r\ny\r\nz\r\n");
+    let rows: Vec<String> = t.history_rows().iter().map(|r| row_text(r)).collect();
+    assert_eq!(rows, ["0123456789", "AB", "x"], "a ring of the last 3");
+    assert!(t.history_rows()[0].wrapped());
+    assert!(!t.history_rows()[1].wrapped());
+
+    t.keep_history_rows(10);
+    t.feed(b"w\r\n");
+    assert_eq!(t.history_rows().len(), 4);
+    t.clear_history_rows();
+    assert!(t.history_rows().is_empty());
+}

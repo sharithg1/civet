@@ -1,7 +1,8 @@
 name: Release
 
 # Pushing a tag vX.Y.Z (scripts/release.sh creates it) builds the daemons and
-# the macOS app and publishes a GitHub Release; so does a manual run on a
+# the macOS app (the GPUI app, crates/civet-app, by scripts/bundle.sh) and
+# publishes a GitHub Release; so does a manual run on a
 # tag (the Cut release workflow starts it that way). Pull requests that touch
 # the release machinery, and manual runs on a branch, do the same builds
 # without publishing (the artifacts are kept on the workflow run). See
@@ -15,7 +16,9 @@ on:
       - .github/workflows/release.yml
       - scripts/build-remote.sh
       - scripts/check-version.sh
-      - crates/civet-desktop/tauri.conf.json
+      - scripts/bundle.sh
+      - scripts/latest-json.sh
+      - crates/civet-app/bundle/**
   workflow_dispatch:
 
 concurrency:
@@ -40,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: v
-        name: tag, Cargo.toml and tauri.conf.json agree
+        name: tag and Cargo.toml agree
         env:
           ALLOW_UNSIGNED: ${{ vars.ALLOW_UNSIGNED_RELEASES }}
         run: |
@@ -155,17 +158,22 @@ jobs:
           path: dist/civetd-${{ matrix.target }}
           if-no-files-found: error
 
+  # The GPUI app (crates/civet-app), built, signed and packaged by
+  # scripts/bundle.sh with the same bundle identity, artefact names, updater
+  # key and signature format as the Tauri builds, so installed Tauri apps
+  # update into it and it keeps updating from the same feed.
   app:
     name: Civet.app (${{ matrix.arch }})
     needs: [version, daemons]
     runs-on: macos-latest
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
             arch: aarch64
-          - target: x86_64-apple-darwin
+          - target: x86_64-apple-darwin # cross-compiled on Apple silicon
             arch: x86_64
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -176,38 +184,28 @@ jobs:
           rustup toolchain install
           rustup target add ${{ matrix.target }}
       - name: Cargo.lock is up to date
-        # `tauri build` runs cargo without --locked; fail here instead of
-        # building from a lockfile it silently rewrote.
         run: cargo fetch --locked
       - uses: Swatinem/rust-cache@v2
         with:
           key: app-${{ matrix.target }}
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.18.0
+      # bundle.sh signs the update tarball with the Tauri CLI's signer (npx),
+      # the format installed apps (Tauri and GPUI alike) verify.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: pnpm
-          cache-dependency-path: crates/civet-desktop/ui/pnpm-lock.yaml
-      - run: pnpm install --frozen-lockfile
-        working-directory: crates/civet-desktop/ui
+
+      - name: no rehearsal key
+        run: |
+          if [ -n "${CIVET_UPDATER_PUBKEY:-}" ]; then
+            echo "::error::CIVET_UPDATER_PUBKEY must never be set for a release build."
+            exit 1
+          fi
 
       - uses: actions/download-artifact@v4
         with:
           pattern: daemon-*
           merge-multiple: true
           path: ${{ runner.temp }}/daemons
-      - name: stage bundled daemons
-        # The app bundles civetd for both Linux remotes and its own Mac
-        # (tauri.conf.json bundle.resources); the app checks they are its version.
-        run: |
-          dist=crates/civet-desktop/civet-dist
-          rm -rf "$dist" && mkdir -p "$dist"
-          for t in $LINUX_TARGETS ${{ matrix.target }}; do
-            install -m 755 "$RUNNER_TEMP/daemons/civetd-$t" "$dist/civetd-$t"
-          done
-          ls -l "$dist"
 
       - name: signing configuration
         env:
@@ -218,8 +216,9 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        # Only set the variables Tauri reads when the secrets exist: an empty
-        # APPLE_CERTIFICATE would make it try (and fail) to import one.
+        # Tauri imported the certificate itself; bundle.sh runs codesign, so
+        # the certificate goes into a throwaway keychain here (as the daemons
+        # job does). Only what the secrets allow is exported to later steps.
         run: |
           put() { { echo "$1<<__CIVET_EOF__"; echo "$2"; echo "__CIVET_EOF__"; } >> "$GITHUB_ENV"; }
           if [ "$SIGNING" = required ]; then
@@ -232,13 +231,24 @@ jobs:
           fi
           if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
             echo "::add-mask::$APPLE_SIGNING_IDENTITY"
-            put APPLE_CERTIFICATE "$APPLE_CERTIFICATE"
-            put APPLE_CERTIFICATE_PASSWORD "$APPLE_CERTIFICATE_PASSWORD"
+            keychain="$RUNNER_TEMP/civet-signing.keychain-db"
+            kc_pass=$(openssl rand -hex 16)
+            echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security create-keychain -p "$kc_pass" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$kc_pass" "$keychain"
+            security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" \
+              -A -t cert -f pkcs12 -k "$keychain"
+            rm -f "$RUNNER_TEMP/cert.p12"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$keychain" >/dev/null
+            # shellcheck disable=SC2046
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
             put APPLE_SIGNING_IDENTITY "$APPLE_SIGNING_IDENTITY"
             if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
               put APPLE_ID "$APPLE_ID"
               put APPLE_PASSWORD "$APPLE_PASSWORD"
               put APPLE_TEAM_ID "$APPLE_TEAM_ID"
+              echo "NOTARIZE=1" >> "$GITHUB_ENV"
               echo "Signing with Developer ID and notarizing." | tee -a "$GITHUB_STEP_SUMMARY"
             else
               echo "Signing with Developer ID; not notarizing (APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID unset)." | tee -a "$GITHUB_STEP_SUMMARY"
@@ -254,67 +264,61 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        # Installed apps update themselves from latest.json (src/updater.rs),
-        # which needs the .app.tar.gz signed with this key: required for tags.
+        # Installed apps (Tauri builds and the GPUI app) update themselves from
+        # latest.json, which needs the .app.tar.gz signed with this key:
+        # required for tags.
         run: |
           put() { { echo "$1<<__CIVET_EOF__"; echo "$2"; echo "__CIVET_EOF__"; } >> "$GITHUB_ENV"; }
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             put TAURI_SIGNING_PRIVATE_KEY "$TAURI_SIGNING_PRIVATE_KEY"
             put TAURI_SIGNING_PRIVATE_KEY_PASSWORD "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
-            echo "UPDATER_ARTIFACTS=1" >> "$GITHUB_ENV"
           elif [ "$GITHUB_REF_TYPE" = tag ]; then
             echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY is not set: installed apps could not update to this release (docs/RELEASING.md)."
             exit 1
           else
-            echo "No updater key: building without the in-app update bundle." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "No updater key: building without the update signature." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: tauri build
-        working-directory: crates/civet-desktop/ui
+      - name: scripts/bundle.sh
         env:
-          # The daemons are already staged in civet-dist (see above).
-          CIVET_SKIP_DAEMONS: '1'
-          # Shown in the About window (build.rs).
+          # Shown in the About window (updater::BUILD_COMMIT).
           CIVET_COMMIT: ${{ github.sha }}
-          TARGET: ${{ matrix.target }}
+        # The bundled daemons are the daemons job's files (signed there), so
+        # they are the release version and the same bytes as the standalone
+        # downloads.
         run: |
-          args=(--ci --target "$TARGET" --bundles "app,dmg")
-          if [ "${UPDATER_ARTIFACTS:-}" = 1 ]; then
-            # Civet.app.tar.gz + .sig for the updater (off in tauri.conf.json
-            # so local builds need no key).
-            args+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
-          fi
-          pnpm tauri build "${args[@]}"
+          args=(--arch "${{ matrix.arch }}" --dmg --out out --daemons "$RUNNER_TEMP/daemons")
+          [ "${NOTARIZE:-}" = 1 ] && args+=(--notarize)
+          scripts/bundle.sh "${args[@]}"
 
       - name: check and collect bundle
         run: |
-          bundle="target/${{ matrix.target }}/release/bundle"
-          app="$bundle/macos/Civet.app"
+          app=out/Civet.app
+          plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Contents/Info.plist"; }
+          [ "$(plist CFBundleShortVersionString)" = "$VERSION" ] || { echo "::error::Info.plist version $(plist CFBundleShortVersionString) != $VERSION"; exit 1; }
+          # The Tauri bundle's identity: installed Tauri builds swap this in
+          # place and relaunch it by bundle path.
+          [ "$(plist CFBundleIdentifier)" = dev.civet.desktop ] || { echo "::error::bundle id changed"; exit 1; }
+          [ "$(plist CFBundleExecutable)" = civet-desktop ] || { echo "::error::executable name changed"; exit 1; }
           ls -l "$app/Contents/Resources/civet-dist"
           for t in $LINUX_TARGETS ${{ matrix.target }}; do
             f="$app/Contents/Resources/civet-dist/civetd-$t"
             v=$(perl -0777 -ne 'print $1 if /\0CIVETD_VERSION=([^\0]{1,64})\0/' "$f")
             [ "$v" = "$VERSION" ] || { echo "::error::$f is civetd '$v', expected $VERSION"; exit 1; }
           done
-          plist_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
-          [ "$plist_version" = "$VERSION" ] || { echo "::error::Info.plist version $plist_version != $VERSION"; exit 1; }
           codesign --verify --deep --strict --verbose=2 "$app"
-          mkdir -p out
-          dmgs=("$bundle"/dmg/*.dmg)
-          if [ ${#dmgs[@]} != 1 ] || [ ! -f "${dmgs[0]}" ]; then
-            echo "::error::expected one dmg, got: ${dmgs[*]}"; exit 1
-          fi
-          cp "${dmgs[0]}" "out/Civet_${VERSION}_macos-${{ matrix.arch }}.dmg"
-          ditto -c -k --keepParent "$app" "out/Civet_${VERSION}_macos-${{ matrix.arch }}.app.zip"
-          if [ "${UPDATER_ARTIFACTS:-}" = 1 ]; then
-            cp "$bundle/macos/Civet.app.tar.gz" "out/Civet_${VERSION}_macos-${{ matrix.arch }}.app.tar.gz"
-            cp "$bundle/macos/Civet.app.tar.gz.sig" "out/Civet_${VERSION}_macos-${{ matrix.arch }}.app.tar.gz.sig"
-          fi
-          ls -l out
+          name="Civet_${VERSION}_macos-${{ matrix.arch }}"
+          mkdir -p assets
+          for f in "$name.dmg" "$name.app.zip" "$name.app.tar.gz"; do
+            [ -f "out/$f" ] || { echo "::error::missing out/$f"; exit 1; }
+            cp "out/$f" assets/
+          done
+          if [ -f "out/$name.app.tar.gz.sig" ]; then cp "out/$name.app.tar.gz.sig" assets/; fi
+          ls -l assets
       - uses: actions/upload-artifact@v4
         with:
           name: app-${{ matrix.arch }}
-          path: out/*
+          path: assets/*
           if-no-files-found: error
 
   publish:
@@ -325,6 +329,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
       - uses: actions/download-artifact@v4
         with:
           path: assets
@@ -339,18 +346,9 @@ jobs:
         # the .sig files are not uploaded.
         run: |
           base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/$TAG"
-          platforms='{}'
-          for arch in aarch64 x86_64; do
-            tgz="Civet_${VERSION}_macos-$arch.app.tar.gz"
-            [ -f "$tgz" ] && [ -f "$tgz.sig" ] || { echo "::error::missing $tgz or its .sig"; exit 1; }
-            platforms=$(jq --arg k "darwin-$arch" --arg url "$base/$tgz" --rawfile sig "$tgz.sig" \
-              '. + {($k): {url: $url, signature: $sig}}' <<<"$platforms")
-            rm "$tgz.sig"
-          done
-          jq -n --arg version "$VERSION" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg notes "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/$TAG" \
-            --argjson platforms "$platforms" \
-            '{version: $version, notes: $notes, pub_date: $date, platforms: $platforms}' > latest.json
+          notes="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/$TAG"
+          ../src/scripts/latest-json.sh . "$VERSION" "$base" "$notes" > latest.json
+          rm Civet_*_macos-*.app.tar.gz.sig
           cat latest.json
       - name: checksums
         working-directory: assets

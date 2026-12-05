@@ -143,6 +143,10 @@ pub struct PaneTerminal {
     current: Arc<Snapshot>,
     ring: VecDeque<Arc<Snapshot>>,
     ring_cap: usize,
+    /// Client-side mirrors only: the cells of lines scrolled off the top
+    /// (oldest first), for drawing a local scrollback. Off (0) by default.
+    history_rows: VecDeque<Arc<Row>>,
+    history_rows_cap: usize,
 }
 
 impl fmt::Debug for PaneTerminal {
@@ -205,6 +209,8 @@ impl PaneTerminal {
             current,
             ring: VecDeque::new(),
             ring_cap: DEFAULT_SNAPSHOT_RING,
+            history_rows: VecDeque::new(),
+            history_rows_cap: 0,
         };
         // Make the initial snapshot exactly what alacritty reports, without
         // bumping the state.
@@ -299,6 +305,15 @@ impl PaneTerminal {
             let vt = encode_line(&self.scratch, wrapped);
             self.store
                 .push_with_cols(ScrollbackLine { vt, wrapped }, cols);
+            if self.history_rows_cap > 0 {
+                if self.history_rows.len() == self.history_rows_cap {
+                    self.history_rows.pop_front();
+                }
+                self.history_rows.push_back(Arc::new(Row {
+                    cells: self.scratch.clone().into_boxed_slice(),
+                    wrapped,
+                }));
+            }
         }
         self.term.grid_mut().clear_history();
     }
@@ -486,6 +501,27 @@ impl PaneTerminal {
         while self.ring.len() > self.ring_cap {
             self.ring.pop_front();
         }
+    }
+
+    /// Keep the cells of up to `limit` lines scrolled off the top, for a
+    /// client that draws the terminal itself (its local scrollback; the
+    /// daemon keeps only the VT [`Self::scrollback`]). 0 turns it off.
+    pub fn keep_history_rows(&mut self, limit: usize) {
+        self.history_rows_cap = limit;
+        while self.history_rows.len() > limit {
+            self.history_rows.pop_front();
+        }
+    }
+
+    /// The kept history rows (see [`Self::keep_history_rows`]), oldest
+    /// first; the newest one scrolled off just above the screen.
+    pub fn history_rows(&self) -> &VecDeque<Arc<Row>> {
+        &self.history_rows
+    }
+
+    /// Forget the kept history rows (a Full repaint replays them).
+    pub fn clear_history_rows(&mut self) {
+        self.history_rows.clear();
     }
 
     /// Diff from `base` to the current state (or Full when `base` is None or

@@ -3,7 +3,8 @@
 _Binding contract between crates. As of 2026-10-14, protocol version 1._
 
 This document is the contract four implementers work from in parallel
-(civet-transport, civet-term, civet-session, civet-desktop). If you need to
+(civet-transport, civet-term, civet-session, and the desktop client: today
+civet-client and civet-app). If you need to
 change something here, change this file in the same patch and say so in your
 hand-off, because someone else is coding against it. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for why things are shaped this way.
@@ -21,7 +22,7 @@ Naming: the product is **Civet**. "Orca" means the existing Electron app at
 3. civet-term
 4. civet-session
 5. civetd (daemon, bootstrap client, civet-cli)
-6. civet-desktop (Tauri commands, binary channel, events, prediction)
+6. Desktop app: civet-client and civet-app (HostManager calls, channel records, events, prediction)
 7. On-disk layout and environment variables
 8. Constants cheat sheet
 
@@ -40,14 +41,15 @@ Naming: the product is **Civet**. "Orca" means the existing Electron app at
   (ring), rustls-pki-types, rcgen 0.14, sha2 0.11, getrandom, rand, subtle,
   serde, serde_json, serde_bytes, postcard, bytes, hex, thiserror, anyhow,
   tracing, tracing-subscriber, clap 4, alacritty_terminal 0.26, portable-pty
-  0.9, crossterm 0.29, libc, notify 8, dirs 7, tempfile, proptest, tauri
-  2.12, tauri-build 2.7, tauri-plugin-notification 2.7.
+  0.9, crossterm 0.29, libc, notify 8, dirs 7, tempfile, proptest, and for
+  civet-app only gpui (`gpui-pre` 0.3.14), gpui_platform, gpui-component
+  0.11, gpui-component-assets, rust-embed.
 - **No git2/gix.** Repos and worktrees are managed by running the `git` CLI.
-- **civet-desktop is not a default member.** `cargo check` at the root skips
-  it; `cargo check --workspace` includes it. Until the desktop implementer adds
-  Tauri, it stays a light lib. When Tauri is added, the aliases
-  `cargo check-core` / `test-core` / `clippy-core` (in `.cargo/config.toml`)
-  exclude it so the other crates stay fast to build.
+- **civet-app is not a default member.** `cargo check` at the root skips
+  it; `cargo check --workspace` includes it. It pulls in GPUI and builds on
+  macOS only, so the aliases `cargo check-core` / `test-core` /
+  `clippy-core` (in `.cargo/config.toml`) exclude it and the other crates
+  stay fast to build.
 - **Quality gate** for every crate:
   `cargo clippy -p <crate> --all-targets -- -D warnings` and
   `cargo test -p <crate>`. Workspace lints: `unsafe_code = "deny"`
@@ -73,7 +75,7 @@ Naming: the product is **Civet**. "Orca" means the existing Electron app at
 | `crates/civet-term` | term implementer |
 | `crates/civet-session` | session implementer |
 | `crates/civetd/src/{main.rs,daemon/*}` (daemon wiring) | session implementer, after transport's API compiles (stub against the signatures below until then) |
-| `crates/civet-desktop` (Rust + `ui/`) | frontend implementer |
+| `crates/civet-client`, `crates/civet-app` | frontend implementer |
 | `crates/civet-proto` | frozen; changes need the orchestrator's OK |
 
 ---
@@ -510,9 +512,9 @@ transport matches on the link type except via `kind()` for display.
 
 ### 2.6 Client side: resumable session (`session.rs`)
 
-`ClientSession` is what civet-cli and civet-desktop use. It owns the current
-`ClientConnection`, reconnects on its own, and hides migrations and resumes
-from the caller.
+`ClientSession` is what civet-cli and civet-client (the desktop app) use. It
+owns the current `ClientConnection`, reconnects on its own, and hides
+migrations and resumes from the caller.
 
 ```rust
 /// How to (re)open a link. Implemented for QUIC and for stream links.
@@ -920,7 +922,7 @@ pub struct CursorState { pub row: u16, pub col: u16, pub visible: bool, pub shap
 pub enum CursorShape { #[default] Block, Underline, Bar, BlinkingBlock, BlinkingUnderline, BlinkingBar }
 
 /// Modes that affect how the *client* encodes input or renders; must be
-/// mirrored to xterm.js by the encoder.
+/// mirrored to the client's terminal by the encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TermModes {
     pub app_cursor: bool,        // DECCKM ?1
@@ -1029,8 +1031,8 @@ impl ScrollbackStore {
 Payload contract (what `encode_full` / `encode_diff` must produce; see also
 `ScreenUpdate` rustdoc):
 
-- **Full**: `ESC c` (RIS: clears screen *and* xterm.js scrollback, resets
-  modes), then replay history lines
+- **Full**: `ESC c` (RIS: clears screen *and* the client's scrollback,
+  resets modes), then replay history lines
   `max(store.oldest(), history_lines - FULL_REPLAY_LINES)..history_lines`
   into the scrollback, then set modes, paint every visible cell, set title
   (OSC 2), cursor shape (DECSCUSR), position and visibility; SGR reset at the
@@ -1043,19 +1045,18 @@ Payload contract (what `encode_full` / `encode_diff` must produce; see also
   it is replaced by a Full; a Full over it drops the replay, then as a last
   resort repaints text only (no SGR/hyperlinks/combining marks, title cut to
   1 KiB). Callers can rely on `encode_*` output always fitting in a frame.
-- **Diff** (`from` → `to`): applied to an xterm.js whose *visible buffer*
+- **Diff** (`from` → `to`): applied to a client terminal whose *visible buffer*
   equals `from`, results in `to`, and appends to scrollback exactly lines
   `history_start..to.history_lines`, where `history_start =
   max(from.history_lines, to.history_lines - MAX_REPLAY_LINES, store.oldest())`.
   - If no history growth and same size/screen buffer: rewrite only changed
     cells/rows (cursor moves + minimal SGR + text; use `EL` for blank tails).
   - If history grew (output scrolled): suggested encoding is clear the visible
-    screen without pushing it to scrollback (`CSI H`, `CSI 2 J`; xterm.js's
-    `scrollOnEraseInDisplay` is false by default), print the replayed lines
-    top-down each followed by CRLF (soft-wrapped lines: print full width, no
-    CRLF, let autowrap continue), then `rows - 1` more CRLF at the bottom row to
-    push the remaining replayed lines out, then repaint `to` fully. Any
-    encoding is fine if it meets the contract.
+    screen without pushing it to scrollback (`CSI H`, `CSI J`), print the
+    replayed lines top-down each followed by CRLF (soft-wrapped lines: print
+    full width, no CRLF, let autowrap continue), then `rows - 1` more CRLF
+    at the bottom row to push the remaining replayed lines out, then repaint
+    `to` fully. Any encoding is fine if it meets the contract.
   - Size change: payload assumes the client already resized to `to.size`
     (client resizes before writing); repaint fully, still diff-replay
     history.
@@ -1412,8 +1413,9 @@ coalescing under `yes | head -c 10M`; flow control never exceeds
 ## 5. civetd
 
 Crate `civetd`: library (`src/lib.rs`) + binaries `civetd` (needs feature
-`server`, default on) and `civet-cli`. `civet-desktop` depends on it with
-`default-features = false` for the client `bootstrap` module only.
+`server`, default on) and `civet-cli`. `civet-client` and `civet-app`
+depend on it with `default-features = false` for the client side only
+(`bootstrap`, `paths`).
 
 ```
 src/lib.rs           pub mod bootstrap; pub mod paths; #[cfg(feature="server")] pub mod daemon;
@@ -1753,9 +1755,9 @@ COMMANDS
 - `attach`: crossterm raw mode + alternate screen on the local terminal;
   `ResizePane` to the local size on start and on resize events; stdin bytes →
   `ClientSession::send_input`; `SessionEvent::Screen` payloads written to
-  stdout as-is (the local terminal plays the role of xterm.js; since the
-  local window cannot be resized from the program, the pane is resized to
-  the local window instead). Detach with `Ctrl-]`.
+  stdout as-is (the local terminal plays the role of the app's terminal;
+  since the local window cannot be resized from the program, the pane is
+  resized to the local window instead). Detach with `Ctrl-]`.
   On detach, print a summary to stderr: reconnects, resumes, longest
   `Recovering` duration, bytes in/out.
 - `--rebind-every SECS`: a timer calling `ClientSession::notify_network_change()`
@@ -1765,37 +1767,51 @@ COMMANDS
 
 ---
 
-## 6. civet-desktop
+## 6. Desktop app: civet-client and civet-app
 
-Tauri 2 app. Rust side in `crates/civet-desktop/src`, React + xterm.js
-frontend in `crates/civet-desktop/ui` (Vite, TypeScript, `@xterm/xterm`,
-`@xterm/addon-webgl`, `@xterm/addon-fit`). Port sidebar/tabs/split UI ideas
-from Orca's `src/renderer` (read-only reference), but keep backend calls
-behind one module `ui/src/civet.ts` that wraps `invoke`, `Channel` and
-`listen`.
+The desktop app is `crates/civet-app`, pure Rust on GPUI, built on kit
+(`github.com/sharithg1/kit`) and gpui-component. It replaced the Tauri 2
+app `crates/civet-desktop` (React + xterm.js in `ui/`; last release 0.8.2,
+source at `af24f8f`) and keeps its identity: bundle id, executable name,
+client id file and log file (see [RELEASING.md](RELEASING.md)). The port's
+plan and record: [GPUI-PORT.md](GPUI-PORT.md).
 
-Rust module layout (suggested): `main.rs` (builder, plugins, commands),
-`hosts.rs` (HostManager: bootstrap + ClientSession per host), `panes.rs`
-(attach → channel pump, batching), `wake.rs` (sleep/wake detector),
-`notify.rs` (desktop notifications), `predict.rs` (local echo, phase 2).
+Everything that is not UI is in `crates/civet-client/src`: `hosts.rs`
+(`HostManager`: bootstrap + `ClientSession` per host, every call below),
+`events.rs` (`UiEvents` and its payloads), `pane.rs` / `batch.rs` /
+`records.rs` (per-pane mirror, channel records, batching), `predict.rs`
+(local echo), `linkstate.rs`, `connect.rs` (ssh bootstrap, QUIC / stdio
+tunnel, local mode), `forwards.rs`, `wake.rs`, `open.rs`, `logfile.rs`,
+`error.rs` (`CmdError`).
 
-### 6.1 Commands (`invoke(name, args)`)
+The app (`crates/civet-app/src`): `app.rs` (launch, menus, logging, wake
+watch), `client.rs` (the tokio runtime running the `HostManager`, its
+`UiEvents` delivered to the GPUI thread as `UiEvent`s), `app_state.rs` (the
+`AppState` global with the models), `models/`, `views/`, `logic/` (pure
+functions), `terminal/` (the terminal element and pane views), `updater/`
+(`kit::updater`), `notifications.rs`, `bundle.rs`, `actions.rs`,
+`keymap.rs`, `theme.rs`.
 
-Argument keys are camelCase (Tauri's default). Return values are the proto
-JSON forms unless shown. Errors reject the promise with
-`{ code: string, message: string }` where `code` is an `ErrorCode` name
-(`"notFound"`, …) or one of `"transport"`, `"bootstrap"`, `"noSuchHost"`,
+### 6.1 HostManager calls
+
+There is no IPC: models and views call `civet_client::hosts::HostManager`
+methods directly, async ones on the client's runtime (`Client::call`). The
+methods keep the Tauri commands' names; the arguments below are their old
+JSON keys (the Rust methods take the same values, snake_case, `host_id`
+first). Return values are the proto types or `civet_client::events` types
+unless shown. Errors are `CmdError { code, message }` where `code` is an
+`ErrorCode` name (`"notFound"`, …) or one of `"transport"`, `"bootstrap"`, `"noSuchHost"`,
 `"daemonBusy"` (an incompatible daemon with live panes is running: offer
 `restart_daemon`).
 
-| Command | Args | Returns |
+| Method | Args | Returns |
 |---|---|---|
 | `connect_host` | `{ target: HostTarget, transport?: "auto" \| "quic" \| "ssh" }` | `HostSummary` (resolves once the first connection is up; progress via events) |
 | `reconnect_host` | `{ hostId }` | `HostSummary` (connect again with the stored target, incl. ssh port / extra args, and transport choice; `"local"` works without a previous connect) |
 | `restart_daemon` | `{ hostId }` | `HostSummary` (re-bootstrap with `replace`: restarts the daemon on this app's version and closes its panes; the UI confirms first) |
 | `disconnect_host` | `{ hostId }` | `null` |
 | `list_hosts` | `{}` | `HostSummary[]` |
-| `notify_network_change` | `{}` | `null` (UI calls it on `window` `online` and `visibilitychange`→visible) |
+| `notify_network_change` | `{}` | `null` (called by the wake detector and `kit::platform::watch` on a wake or network change, and when a Civet window regains focus) |
 | `daemon_info` | `{ hostId }` | `DaemonInfo` with `instanceId` as a decimal string |
 | `ping` | `{ hostId }` | `{ rttMs: number }` |
 | `list_repos` | `{ hostId }` | `RepoView[]` (`RepoInfo` fields plus `kind: "git" \| "folder" \| "workspace"`; `ListProjects` from civetd 0.1.17, else `ListRepos` with every `kind: "git"`; from civetd 0.6.3 followed by the floating workspaces (`ListWorkspaces`), each with `roots: WorkspaceRoot[]`, `path` its directory and `defaultBranch` null) |
@@ -1805,8 +1821,8 @@ JSON forms unless shown. Errors reject the promise with
 | `set_workspace_roots` | `{ hostId, workspace, roots }` | `RepoView` with the roots replaced (`unsupported` before civetd 0.6.3) |
 | `list_dirs` | `{ hostId, path }` | `HostDirListing` (subdirectories of any host directory, for the Add project folder field; `unsupported` before civetd 0.1.18) |
 | `host_stats` | `{ hostId, since, processes }` | `HostStats` (CPU / memory / swap / network / disk I/O samples newer than `since` (`null`: the daemon's whole history, up to 10 min), cores, load, disks, GPUs, and with `processes` every pane's processes plus the busiest others; `unsupported` before civetd 0.2.1) |
-| `pull_request_detail` | `{ hostId, worktree, threads }` | `PullRequestDetail \| null` (the branch's PR with CI checks, reviews and, with `threads`, the unresolved review threads; `unsupported` before civetd 0.4.3). Polled every 30 s by the Changes tab (with threads) and every 2 min for sidebar rows with an open PR |
-| `create_pull_request` | `{ hostId, request: { worktree, title, body, base, draft } }` | `PullRequestInfo` (`gh pr create` on the host; the UI pushes / publishes the branch first if needed; `unsupported` before civetd 0.4.3) |
+| `pull_request_detail` | `{ hostId, worktree, threads }` | `PullRequestDetail \| null` (the branch's PR with CI checks, reviews and, with `threads`, the unresolved review threads; `unsupported` before civetd 0.4.3). Not called by the app yet (the PR shown in the title bar and sidebar comes from `list_pull_requests`) |
+| `create_pull_request` | `{ hostId, request: { worktree, title, body, base, draft } }` | `PullRequestInfo` (`gh pr create` on the host; `unsupported` before civetd 0.4.3). Not called by the app yet |
 | `agent_usage` | `{ hostId, sinceMs }` | `AgentUsage` (Claude Code / Codex sessions with token use since `sinceMs`, by hour, matched to worktrees, with estimated cost in micro-dollars and the price table used; `unsupported` before civetd 0.4.5) |
 | `list_worktrees` | `{ hostId, repo }` | `WorktreeInfo[]` |
 | `worktree_template` | `{ hostId, repo }` | `WorktreeTemplateInfo` (`unsupported` before civetd 0.4.2) |
@@ -1821,14 +1837,13 @@ JSON forms unless shown. Errors reject the promise with
 | `upload_to_worktree` | `{ hostId, worktree, dir, paths: string[] }` | `DroppedFile[]` (one per local path, `path` worktree-relative): copies files and folders dropped from Finder into `dir` under their own names (`FileOp::Write` / `CreateDir`; `.git`, symlinks and special files skipped; files over `MAX_UPLOAD_BYTES` fail) |
 | `download_file` | `{ hostId, worktree, path, dest }` | bytes written: saves the file at `dest` on this Mac (picked in a save dialog by the UI) in `ReadFileChunk` slices; a failed download removes `dest` |
 | `stat_host_file` | `{ hostId, path, cwd }` | `HostFile { path, size }`: the regular file `path` names on the host (absolute, `~/…`, or relative to `cwd`, which may be null), anywhere on it, with its canonical path (`ReadHostFile` with `len` 0). `notFound` / `invalidArgument` as the request; `unsupported` from a daemon older than 0.6.2. A pane asks it for each path-looking word of the line under the mouse; the ones that are files become links |
-| `open_host_file` | `{ hostId, path, cwd }` | `OpenedFile { path, downloaded, revealed }`: opens the file in its default app (`/usr/bin/open`). On This Mac where it is; from a remote host after copying it into `~/Downloads` in `ReadHostFile` slices (`name (2).ext`… when the name is taken, nothing is replaced; a failed download leaves nothing). Nothing runnable is opened, only shown in Finder (`revealed`): a local file with an execute bit, and a download that could not be marked `com.apple.quarantine` (downloads get that mark, so macOS asks before running one, and no execute bit) |
+| `open_host_file` (`civet_client::open`) | `{ hostId, path, cwd }` | `OpenedFile { path, downloaded, revealed }`: opens the file in its default app (`/usr/bin/open`). On This Mac where it is; from a remote host after copying it into `~/Downloads` in `ReadHostFile` slices (`name (2).ext`… when the name is taken, nothing is replaced; a failed download leaves nothing). Nothing runnable is opened, only shown in Finder (`revealed`): a local file with an execute bit, and a download that could not be marked `com.apple.quarantine` (downloads get that mark, so macOS asks before running one, and no execute bit) |
 | `list_panes` | `{ hostId }` | `PaneInfo[]` |
 | `spawn_pane` | `{ hostId, request: SpawnPaneRequest }` | `PaneInfo` |
 | `launch_agent` | `{ hostId, request: LaunchAgentRequest }` | `{ worktree: WorktreeInfo, pane: PaneInfo }` |
-| `attach_pane` | `{ hostId, pane, onOutput: Channel<ArrayBuffer> }` | `SubscribeInfo` (first record on the channel is a Full) |
+| `attach_pane` | `{ hostId, pane, sink: Arc<dyn RecordSink> }` | `SubscribeInfo` (first record on the sink is a Full; re-attaching replaces the sink) |
 | `detach_pane` | `{ hostId, pane }` | `null` |
-| `write_input` | `{ hostId, pane, data: string }` | `null` (`data` = xterm `onData` string, sent as UTF-8). Seqs follow arrival order: the UI keeps one input invoke per pane in flight |
-| `write_input_binary` | `{ hostId, pane, data: string }` | `null` (`onBinary` string: each char code 0–255 is one byte) |
+| `write_input` | `{ hostId, pane, data: Vec<u8> }` | the input seq (`0` if `data` is empty). Synchronous, so seqs follow call order (the Tauri app also had `write_input_binary`) |
 | `resize_pane` | `{ hostId, pane, size: TermSize }` | `null` |
 | `kill_pane` | `{ hostId, pane, signal?: "hangup" \| "terminate" \| "kill" }` | `null` |
 | `fetch_scrollback` | `{ hostId, pane, query: ScrollbackQuery }` | `ScrollbackPageView` |
@@ -1839,21 +1854,22 @@ JSON forms unless shown. Errors reject the promise with
 | `cancel_queued_prompt` | `{ hostId, id }` | `null` |
 | `list_queued_prompts` | `{ hostId }` | `QueuedPrompt[]` (empty from a civetd older than 0.4.4) |
 | `set_prediction` | `{ enabled: boolean }` | `null` (Settings → "Local echo prediction": Auto = true, Off = false; persisted by the UI and sent at startup) |
-| `write_clipboard` | `{ text: string }` | `null` (Cmd+C on an xterm selection; sync command, runs on the main thread for NSPasteboard) |
-| `read_clipboard` | `{}` | `string`: the clipboard's plain text, `""` if none (Edit → Paste as File; sync, main thread, like `write_clipboard`; a webview read would prompt) |
 | `list_ports` | `{ hostId }` | `PortsEvent` (last report; also pushed as `civet://ports`) |
 | `forward_port` | `{ hostId, remotePort, localPort?: number \| null }` | `ForwardView`. Listens on `127.0.0.1:localPort` (null: `remotePort` if free, else any free port; on This Mac never `remotePort`) and tunnels each connection over a `Forward` stream of the host's current session, so forwards survive reconnects and re-bootstraps; `disconnect_host` drops them. Idempotent per remote port (`alreadyExists` if a different `localPort` is asked for, or if `localPort` is taken) |
 | `stop_forward` | `{ hostId, remotePort }` | `null` (`notFound` if not forwarded); closes the listener and its connections |
 | `list_forwards` | `{ hostId }` | `ForwardView[]` |
 | `git_status` | `{ hostId, worktree }` | `GitStatusInfo` (`unsupported` from a daemon older than 0.1.11). The Changes tab polls it every 2.5 s while showing (and so does an open diff tab), every 15 s while the panel shows another tab |
 | `git_diff` | `{ hostId, worktree, path, oldPath: string \| null, staged: boolean, contextLines: number }` | `GitDiffInfo` |
-| `agent_activity` | `{ hostId, worktree }` | `AgentActivity` (`unsupported` from a daemon older than 0.4.6). The Activity tab polls it every 3 s while showing |
-| `turn_diff` | `{ hostId, worktree, from, to, path, oldPath: string \| null, contextLines: number }` | `GitDiffInfo` of one file between a turn's `fromTree` and `toTree` |
 | `git_branch` | `{ hostId, worktree }` | `GitBranchInfo` (`unsupported` from a daemon older than 0.1.14: the Changes tab greys its git actions out). Fetched with every `git_status` poll |
 | `worktree_lifecycle` | `{ hostId, repo, fetch, review }` | `RepoLifecycle` (`unsupported` before civetd 0.4.1: the sidebar shows no counts and Clean up is unavailable). Fetched after every worktree re-list and once a minute without `fetch` / `review`; the Clean up dialog asks with both |
 | `update_worktree` | `{ hostId, worktree, strategy }` | `WorktreeUpdate` (`strategy`: `"rebase"` or `"merge"`) |
 | `git_action` | `{ hostId, worktree, action: GitAction }` (serde's external tagging: `{ "stage": { "paths": [...] } }`, `"push"`) | the `GitDiscardSnapshot` of a `discard`, else `null`. After each action the UI fetches the status at once and refetches open diff tabs; a discard's toast offers Undo (`restoreDiscarded`) |
-| `open_local_url` | `{ url }` | `null`: opens an `http(s)://localhost` / `127.0.0.1` URL in the default browser (anything else is `invalidArgument`) |
+| `open_local_url` (`civet_client::open`) | `{ url }` | `null`: opens an `http(s)://localhost` / `127.0.0.1` URL in the default browser (anything else is `invalidArgument`) |
+
+The app reads and writes the system clipboard through GPUI
+(`cx.read_from_clipboard` / `cx.write_to_clipboard`); the Tauri app's
+`write_clipboard` / `read_clipboard` commands are gone. The types below are
+`civet_client::events` structs, shown in their serde JSON form.
 
 ```ts
 type HostTarget =
@@ -1893,12 +1909,14 @@ Numbers: pane ids, state numbers and line numbers are u64 but stay far below
 2^53 in practice; JSON numbers are acceptable for them. `instanceId` is a
 string (`HostSummary.instanceId`, `DaemonInfo.instanceId`).
 
-### 6.2 Binary channel framing (`attach_pane` → `onOutput`)
+### 6.2 Binary channel framing (`attach_pane` → `RecordSink`)
 
-Rust sends `tauri::ipc::InvokeResponseBody::Raw(Vec<u8>)` on a
-`tauri::ipc::Channel<InvokeResponseBody>`; JS receives an `ArrayBuffer`.
-Each message holds **one or more records** back to back. All integers are
-little-endian.
+civet-client sends each message as a `Vec<u8>` to the pane's
+`RecordSink` (`civet_client::batch`); the app's sink forwards it to the
+pane's view on the GPUI thread (`crates/civet-app/src/client.rs`). The
+codec is `civet_client::records`. (In the Tauri app this was a binary
+Tauri channel to xterm.js.) Each message holds **one or more records**
+back to back. All integers are little-endian.
 
 ```
 offset size field
@@ -1918,35 +1936,49 @@ offset size field
 44     n    payload          (VT bytes; empty for kinds 2 and 3)
 ```
 
-Frontend handling per record: if `cols/rows` differ from the xterm size,
-`term.resize(cols, rows)` first (the server's PTY size is authoritative;
-the UI requests sizes with `resize_pane` from the fit addon, debounced
-100 ms). Then `term.write(payload)` (a `Uint8Array` view, no copy). Kind 3:
-show "[process exited]" state, stop input. Never transform the payload.
+App handling per record (`crates/civet-app/src/terminal/screen.rs`, a
+client-side civet-term mirror per pane): if `cols/rows` differ from the
+mirror's size, resize it first (the server's PTY size is authoritative;
+the view requests sizes with `resize_pane` from its element's bounds,
+debounced 100 ms). Then feed the payload to the mirror, which the
+terminal element paints. Kind 3: show the exited state, stop input. Never
+transform the payload.
 
 Rust side batching: records for one pane are appended to a buffer and
 flushed when 4 ms passed since the first unflushed record, or the buffer
 exceeds 256 KiB, whichever comes first (frame-rate batching without adding
 visible latency for keystroke echoes).
 
-### 6.3 Events (`listen(name)`)
+### 6.3 Events (`UiEvents`)
 
-| Event | Payload |
+civet-client reports to the app through the `UiEvents` trait
+(`civet_client::events`); the app's implementation sends each call to the
+GPUI thread as a `UiEvent` (`crates/civet-app/src/client.rs`), where
+`AppState` hands it to the models. The `civet://…` names are the Tauri
+app's event names, kept as constants in `events.rs`.
+
+| Method (Tauri event) | Payload |
 |---|---|
-| `civet://host-state` | `{ hostId, state: HostState, transport: "quic" \| "stream" \| null, rttMs: number \| null, message: string \| null, upgrade: DaemonUpgrade \| null, instanceId: string \| null }`. A new `instanceId` means the daemon restarted and its panes are gone, even when the host never left `"connected"` (a sub-second re-bootstrap); the UI then drops the host's panes and their tab leaves and re-lists |
-| `civet://bootstrap-progress` | `{ hostId, step: "probe" \| "upload" \| "start" \| "resolve" \| "dial" \| "fallback", message: string \| null }` |
-| `civet://daemon-event` | `{ hostId, event: Event }` (proto JSON, e.g. `{ "paneTitle": { "pane": 3, "title": "vim" } }`) |
-| `civet://agent-attention` | `{ hostId, pane, status: "done" \| "needsInput", previous, title, worktree: string \| null, message: string \| null }` |
-| `civet://ports` | `PortsEvent`, when a host's listening ports or their status change |
-| `civet://forwards` | `{ hostId, forwards: ForwardView[] }` after any change (added, stopped, connection count, `lastError`) |
-| `civet://clipboard` | `{ hostId, pane, chars: number, ok: boolean }`: a pane's program set the clipboard (OSC 52). Rust already wrote the system clipboard (NSPasteboard, no user gesture needed); success is silent, the UI shows an error toast when `ok` is false. Applied only while a Civet window is focused and the pane is attached in the UI, at most once per second per pane; otherwise dropped (debug log, no event). `Event::Clipboard` is not forwarded as a `civet://daemon-event` |
-| `civet://paste-as-file` | `null`, to the main window: Edit → Paste as File (⇧⌘V, the menu item's key equivalent; the webview never handles the key itself). The focused terminal pane reads `read_clipboard`, uploads the text with `upload_file` as `paste-<time>.txt` and types the path; with no terminal focused the UI shows a short notice |
+| `host_state` (`civet://host-state`) | `{ hostId, state: HostState, transport: "quic" \| "stream" \| null, rttMs: number \| null, message: string \| null, upgrade: DaemonUpgrade \| null, instanceId: string \| null }`. A new `instanceId` means the daemon restarted and its panes are gone, even when the host never left `"connected"` (a sub-second re-bootstrap); the UI then drops the host's panes and their tab leaves and re-lists |
+| `bootstrap_progress` (`civet://bootstrap-progress`) | `{ hostId, step: "probe" \| "upload" \| "start" \| "resolve" \| "dial" \| "fallback", message: string \| null }` |
+| `daemon_event` (`civet://daemon-event`) | `{ hostId, event: Event }` (proto JSON, e.g. `{ "paneTitle": { "pane": 3, "title": "vim" } }`) |
+| `agent_attention` (`civet://agent-attention`) | `{ hostId, pane, status: "done" \| "needsInput", previous, title, worktree: string \| null, message: string \| null }` |
+| `ports` (`civet://ports`) | `PortsEvent`, when a host's listening ports or their status change |
+| `forwards` (`civet://forwards`) | `{ hostId, forwards: ForwardView[] }` after any change (added, stopped, connection count, `lastError`) |
+| `clipboard` (`civet://clipboard`) | `ClipboardWrite { host_id, pane, text }`: a pane's program set the clipboard (OSC 52); the app writes `text` to the system clipboard, silently. Applied only while a Civet window is focused and the pane is attached in the UI, at most once per second per pane; otherwise dropped (debug log, no call). `Event::Clipboard` is not forwarded as a `daemon_event` |
+| `notify` | `(title, body)`: show a native notification (below) |
+| `window_focused` | asked, not sent: whether a Civet window is focused (`Client::focused`) |
+
+Edit → Paste as File (⇧⌘V) is an app action (`actions::PasteAsFile`), not
+an event: the focused terminal pane reads the clipboard's text, uploads it
+with `upload_file` and types the path.
 
 ```ts
 type HostState = "connecting" | "connected" | "reconnecting" | "disconnected" | "failed";
 ```
 
-Mapping from transport `LinkState` (in Rust, `hosts.rs`):
+Mapping from transport `LinkState` (civet-client, `hosts.rs` /
+`linkstate.rs`):
 
 - `Connecting` → `"connecting"` (initial connect only).
 - `Connected` → `"connected"` (cancel any pending reconnecting timer).
@@ -1962,19 +1994,22 @@ Mapping from transport `LinkState` (in Rust, `hosts.rs`):
 
 Desktop notifications: on `Event::AgentStatus` with `status` in
 {`done`, `needsInput`} and `previous != status`, for an agent pane
-(`PaneInfo.agent` set, or the event's source is `hook`), emit
-`civet://agent-attention` and, if no app window is focused, show a native
-notification via `tauri-plugin-notification` (title = pane title or branch,
-body = message or "Agent finished" / "Agent needs input"). At most one
-notification per (pane, status) per 10 s. Shell panes never notify.
+(`PaneInfo.agent` set, or the event's source is `hook`), civet-client calls
+`agent_attention` and, if no app window is focused, `notify`; the app shows
+a native notification through `NSUserNotificationCenter`
+(`mac-notification-sys`, `crates/civet-app/src/notifications.rs`; title =
+pane title, else the worktree's folder, else "Pane N"; body = message or
+"Agent finished" / "Agent needs input"). At most one notification per
+(pane, status) per 10 s. Shell panes never notify.
 
-### 6.4 Wake / network detection (`wake.rs`)
+### 6.4 Wake / network detection (`civet_client::wake`)
 
-A 1 s `tokio::time::interval` comparing wall-clock (`SystemTime`) delta to
-monotonic delta: a jump > 2 s means the machine slept → call
-`notify_network_change()` on every host session. The UI also calls the
-`notify_network_change` command on `online` / visibility events. (Optional
-later: macOS `NSWorkspaceDidWakeNotification`.)
+A background thread compares wall-clock (`SystemTime`) delta to monotonic
+delta every 250 ms: a jump > 2 s means the machine slept. Every 2 s it also
+checks the local addresses the OS would route from (a Wi-Fi switch, VPN or
+cable changes them). Either calls `notify_network_change()` on every host
+session. The app also calls it on the OS's wake and network notifications
+(`kit::platform::watch`) and when a Civet window regains focus.
 
 ### 6.5 Transport choice
 
@@ -1986,17 +2021,19 @@ connection ends up on the tunnel, emit `bootstrap-progress` step
 when UDP gets blocked mid-session and back to QUIC when it works again
 (probe every 10 s), so "auto" is kept for re-bootstraps. `"quic"` = QUIC
 only, `"ssh"` = tunnel only. The desktop's client id is persisted in
-`~/.civet/client-id-desktop` (not shared with civet-cli).
+`~/.civet/client-id-desktop` (not shared with civet-cli; the Tauri app's
+file, kept).
 
 Daemon binaries: the packaged app bundles `civetd-<triple>` files in
 `Civet.app/Contents/Resources/civet-dist/` (x86_64 / aarch64 Linux musl for
-remotes, this Mac's triple for the Local host), built by
-`scripts/build-remote.sh --bundle` as `tauri build`'s `beforeBuildCommand`.
-Upload search order: the bundled dir, `$CIVET_DIST_DIR`, `~/.civet/dist`,
+remotes, this Mac's triple for the Local host), copied in by
+`scripts/bundle.sh` (built with `scripts/build-remote.sh`, or the release's
+daemons job via `--daemons`). Upload search order: the bundled dir, `$CIVET_DIST_DIR`, `~/.civet/dist`,
 the `civetd` next to the executable (`BinarySource::with_bundled`). Local:
 `$CIVET_CIVETD`, the bundled `civetd-<this triple>` (version-checked), the
 `civetd` next to the executable (dev: the workspace target dir), `$PATH`,
-`~/.civet/bin/civetd`. Dev builds (`tauri dev`) bundle nothing.
+`~/.civet/bin/civetd`. Dev runs (`cargo run -p civet-app`) are outside a
+bundle and bundle nothing.
 
 Daemon upgrades: when the bootstrap keeps an older daemon with live panes,
 `HostSummary.upgrade` / `host-state.upgrade` are set; the UI shows the
@@ -2005,8 +2042,8 @@ upgrade (banner above the terminal, host popover, sidebar, one toast) with
 
 ### 6.6 Local-echo prediction (phase 2, week 5+)
 
-Lives in Rust: `civet-desktop/src/predict.rs`, one `Predictor` per attached
-pane. It keeps a **client-side mirror** `civet_term::PaneTerminal` fed with
+Lives in civet-client: `crates/civet-client/src/predict.rs`, one
+`Predictor` per attached pane. It keeps a **client-side mirror** `civet_term::PaneTerminal` fed with
 every server payload, so it knows the true screen at `current_state`.
 
 - On `write_input` of printable text (and Backspace / Left / Right) while the
@@ -2023,7 +2060,7 @@ every server payload, so it knows the true screen at `current_state`.
   mispredictions are dropped and prediction pauses for that pane until the
   next RTT-ish quiet period (mosh's behavior).
 - Show predictions only when RTT > 30 ms (mosh "adaptive" mode).
-- The frontend does nothing special: it writes payloads.
+- The app does nothing special: it feeds payloads to its mirror.
 
 ---
 
@@ -2058,10 +2095,11 @@ Client side (`~/.civet` on the laptop; `~/.civet-dev` for debug builds of
 the desktop): `logs/civet-desktop.log` (the desktop app's tracing output,
 also on stderr; `CIVET_LOG` filter, default `info`; renamed to
 `civet-desktop.log.1` when it reaches 8 MiB, so at most 16 MiB in all),
-`client-id-desktop` (hex, the
-desktop's `ClientId`), `client-id` (legacy, unused by the shipped clients), `ssh/` (ssh
-ControlPath sockets, 0700), `dist/` (optional `civetd-<triple>` binaries for
-dev; also `CIVET_DIST_DIR`).
+`client-id-desktop` (hex, the desktop's `ClientId`), `desktop/` (the app's
+`prefs.json` and `hosts.json`, imported once from the Tauri app's WebKit
+localStorage, then `.localstorage-imported`), `client-id` (legacy, unused
+by the shipped clients), `ssh/` (ssh ControlPath sockets, 0700), `dist/`
+(optional `civetd-<triple>` binaries for dev; also `CIVET_DIST_DIR`).
 
 | Env var | Where | Meaning |
 |---|---|---|
@@ -2091,7 +2129,7 @@ dev; also `CIVET_DIST_DIR`).
 | Client keep-alive | 2 s | transport |
 | Heartbeat / stall | 1 s / max(1 s, 2·srtt + 4·rttvar, 3·QUIC RTT), ≤ 10 s | `ClientSessionConfig`, `civet_transport::MAX_STALL_AFTER` |
 | Parallel re-dial after | 3 s × (stall threshold / 1 s) | `ClientSessionConfig` |
-| UI "reconnecting" threshold | 1 s | desktop |
+| UI "reconnecting" threshold | 1 s | `civet_client::linkstate::RECONNECTING_AFTER` |
 | Resume TTL on daemon | 24 h | civetd |
 | Max in-flight updates per pane | 8 | `civet_proto::MAX_INFLIGHT_UPDATES` |
 | Update coalescing | 2 ms after idle, ≤ 1 per 8 ms | civet-session |
@@ -2108,5 +2146,5 @@ dev; also `CIVET_DIST_DIR`).
 | Unacked input retransmit | after 1 s without ack progress, ≤ 64 KiB | `civet_transport::session::INPUT_RETRANSMIT_AFTER` |
 | Failover: primary timeout / after / probe | 3 s (2 attempts) / 3 s / 10 s | `civet_transport::FailoverConfig` |
 | Failover: probes before moving back / flap window / max probe interval | 3 in a row / 5 min / 2 min | `civet_transport::FailoverConfig` |
-| Desktop log file | `logs/civet-desktop.log`, rotated to `.log.1` at 8 MiB | `civet_desktop::logfile` |
-| Desktop channel flush | 4 ms or 256 KiB | desktop |
+| Desktop log file | `logs/civet-desktop.log`, rotated to `.log.1` at 8 MiB | `civet_client::logfile` |
+| Desktop channel flush | 4 ms or 256 KiB | `civet_client::batch::{FLUSH_DELAY, FLUSH_BYTES}` |

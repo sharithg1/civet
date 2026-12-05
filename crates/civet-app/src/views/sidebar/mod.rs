@@ -1,0 +1,967 @@
+//! Sidebar.tsx: the worktree sidebar, laid out like Cursor's. It runs the
+//! full window height: the traffic lights, the sidebar toggle and the
+//! previous / next worktree arrows on top, then the nav (New worktree ⌥N,
+//! Search ⌘K, Add project ⌘O, New workspace, Send prompt ⇧⌘B), then one
+//! section per host holding its floating workspaces, its projects and their
+//! worktree rows (status dot, task / branch label, age of the newest
+//! session; the selected one lists its tabs). Settings (and an Update pill
+//! when a daemon upgrade waits) at the bottom.
+//!
+//! Hosts and projects collapse on a click of their header and reorder by
+//! dragging it (`logic::reorder`); the order is saved in the prefs. Right
+//! click: a project's "Stop tracking", a workspace's roots / removal, a
+//! worktree's menu (`menus`). ⌘-click picks worktrees for "Send prompt".
+//! What other phases own (prompts, lifecycle, spend…) goes through `stubs`.
+
+pub mod menus;
+mod rows;
+pub mod stubs;
+#[cfg(test)]
+mod tests;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use civet_client::events::HostState;
+use civet_transport::TransportKind;
+use gpui::prelude::*;
+use gpui::{
+    Anchor, AnyElement, App, Context, DismissEvent, DragMoveEvent, MouseButton, ScrollHandle,
+    SharedString, Stateful, Subscription, Window, div, px,
+};
+use gpui_component::Sizable as _;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::menu::{DropdownMenu as _, PopupMenu};
+
+use super::chrome::{
+    IconName, host_meta, host_state_dot, icon, icon_button, kbd, sidebar_toggle, tooltip,
+};
+use crate::app_state::AppState;
+use crate::logic::reorder::{DropLine, drop_line, move_to};
+use crate::models::layout::{AddProjectRequest, NewWorktreeRequest, SettingsPage};
+use crate::models::prefs::apply_order;
+use crate::models::store::{HostView, Store, is_folder_repo, is_workspace_repo};
+use crate::theme::ActivePalette as _;
+
+/// What a host header carries while dragged.
+#[derive(Debug, Clone)]
+pub struct HostDrag(pub String);
+
+/// What a project header carries while dragged.
+#[derive(Debug, Clone)]
+pub struct RepoDrag {
+    pub host_id: String,
+    pub repo: String,
+}
+
+/// The drag preview: nothing (the dragged item dims in place, as the TS).
+struct Ghost;
+
+impl Render for Ghost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// An item being dragged and the insertion index it is held over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DragAt {
+    pub id: String,
+    pub to: usize,
+}
+
+/// The sidebar column under the root's resizable `aside`.
+pub struct Sidebar {
+    state: AppState,
+    scroll: ScrollHandle,
+    host_drag: Option<DragAt>,
+    /// (host, drag) of a project.
+    repo_drag: Option<(String, DragAt)>,
+    /// Projects (wtKey) whose "Archived" group is open.
+    show_archived: HashSet<String>,
+    /// The `seen` stamp that last opened a project's archived group (a
+    /// selected archived worktree opens it, again on each re-selection).
+    archived_opened_at: HashMap<String, u64>,
+    /// The `seen` stamp of the selection last scrolled into view.
+    scrolled_at: Rc<Cell<Option<u64>>>,
+    /// The host whose "…" menu is open (its buttons stay visible).
+    host_menu_open: Option<String>,
+    /// The row whose right-click menu is open: its tooltips are off, as
+    /// Radix's modal menu keeps the TS row's `title` from showing over it.
+    row_menu_open: Rc<RefCell<Option<SharedString>>>,
+    _subs: Vec<Subscription>,
+}
+
+impl std::fmt::Debug for Sidebar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sidebar").finish_non_exhaustive()
+    }
+}
+
+/// `ROW_ACTION`'s look: a 24 px icon button.
+fn row_action(
+    id: impl Into<gpui::ElementId>,
+    name: IconName,
+    label: SharedString,
+    cx: &App,
+) -> Stateful<Div> {
+    icon_button(id, name, 14., label, cx)
+}
+
+use gpui::Div;
+
+/// The 2 px drop line above or below a dragged-over item (`dropLineClass`).
+fn drop_line_el(line: Option<DropLine>, cx: &App) -> Option<Div> {
+    let line = line?;
+    let d = div()
+        .absolute()
+        .left(px(8.))
+        .right(px(8.))
+        .h(px(2.))
+        .rounded_full()
+        .bg(cx.palette().ring);
+    Some(match line {
+        DropLine::Top => d.top(px(-1.)),
+        DropLine::Bottom => d.bottom(px(-1.)),
+    })
+}
+
+/// The insertion index for a drag at `y` over item `i` of `n` (its top /
+/// bottom half), or None when the pointer isn't over it (the first and last
+/// items also take the space above / below the list).
+pub(crate) fn insertion_index(
+    y: gpui::Pixels,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    i: usize,
+    n: usize,
+) -> Option<usize> {
+    if y < bounds.top() {
+        (i == 0).then_some(0)
+    } else if y >= bounds.bottom() {
+        (i + 1 == n).then_some(n)
+    } else if y < bounds.center().y {
+        Some(i)
+    } else {
+        Some(i + 1)
+    }
+}
+
+/// `newWorktreeTarget`: the selected worktree's host and repo, else the
+/// first connected host.
+pub fn new_worktree_target(store: &Store) -> Option<NewWorktreeRequest> {
+    if let Some(a) = store
+        .active
+        .as_ref()
+        .filter(|a| store.is_connected(&a.host_id))
+    {
+        // A folder project's root has no worktrees: the dialog picks a repo.
+        let repo = store
+            .worktree(&a.host_id, &a.worktree)
+            .map(|w| w.repo.0.clone());
+        return Some(NewWorktreeRequest {
+            host_id: a.host_id.clone(),
+            repo,
+        });
+    }
+    store
+        .host_order
+        .iter()
+        .find(|h| store.is_connected(h))
+        .map(|h| NewWorktreeRequest {
+            host_id: h.clone(),
+            repo: None,
+        })
+}
+
+/// The upgrade tooltip (`civetd vX running, vY available…`).
+fn upgrade_title(h: &HostView) -> Option<String> {
+    let u = h.upgrade.as_ref()?;
+    Some(format!(
+        "civetd v{} running, v{} available: restart the daemon to upgrade",
+        u.running_version, u.available_version
+    ))
+}
+
+impl Sidebar {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let state = AppState::global(cx).clone();
+        let subs = vec![
+            cx.observe(&state.store, |_, _, cx| cx.notify()),
+            cx.observe(&state.prefs, |_, _, cx| cx.notify()),
+            cx.observe(&state.layout, |_, _, cx| cx.notify()),
+        ];
+        Self {
+            state,
+            scroll: ScrollHandle::new(),
+            host_drag: None,
+            repo_drag: None,
+            show_archived: HashSet::new(),
+            archived_opened_at: HashMap::new(),
+            scrolled_at: Rc::new(Cell::new(None)),
+            host_menu_open: None,
+            row_menu_open: Rc::default(),
+            _subs: subs,
+        }
+    }
+
+    /// The hosts in sidebar order (`applyOrder(hostOrder, prefs.hostOrder)`).
+    pub fn host_ids(&self, cx: &App) -> Vec<String> {
+        let store = self.state.store.read(cx);
+        let ids: Vec<String> = store
+            .host_order
+            .iter()
+            .filter(|h| store.hosts.contains_key(*h))
+            .cloned()
+            .collect();
+        apply_order(&ids, Some(&self.state.prefs.read(cx).get().host_order))
+    }
+
+    /// A host's projects (not workspaces) in sidebar order.
+    pub fn repo_ids(&self, host_id: &str, cx: &App) -> Vec<String> {
+        let store = self.state.store.read(cx);
+        let ids: Vec<String> = store
+            .repos
+            .get(host_id)
+            .into_iter()
+            .flatten()
+            .filter(|r| !is_workspace_repo(Some(r)))
+            .map(|r| r.repo.id.0.clone())
+            .collect();
+        let prefs = self.state.prefs.read(cx).get();
+        apply_order(&ids, prefs.repo_order.get(host_id).map(Vec::as_slice))
+    }
+
+    /// Whether a project's "Archived" group is open.
+    pub fn archived_open(&self, wt_key: &str) -> bool {
+        self.show_archived.contains(wt_key)
+    }
+
+    pub fn toggle_archived(&mut self, wt_key: &str, cx: &mut Context<Self>) {
+        if !self.show_archived.remove(wt_key) {
+            self.show_archived.insert(wt_key.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// Whether the right-click menu of row `key` is open.
+    pub(crate) fn row_menu_is_open(&self, key: &str) -> bool {
+        self.row_menu_open.borrow().as_deref() == Some(key)
+    }
+
+    /// A right-click menu builder for row `key` that marks the row's menu
+    /// open until the menu is dismissed (see `row_menu_open`).
+    fn row_menu(
+        &self,
+        key: SharedString,
+        entries: Vec<menus::MenuEntry>,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let (open, this) = (self.row_menu_open.clone(), cx.entity().downgrade());
+        move |m, w, cx| {
+            *open.borrow_mut() = Some(key.clone());
+            let _ = this.update(cx, |_, cx| cx.notify());
+            let (open, this, key) = (open.clone(), this.clone(), key.clone());
+            cx.subscribe_self(move |_, _: &DismissEvent, cx| {
+                if open.borrow().as_ref() == Some(&key) {
+                    *open.borrow_mut() = None;
+                }
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+            menus::build(&entries, 224., m, w, cx)
+        }
+    }
+
+    // ── Drag to reorder ─────────────────────────────────────────────────
+
+    fn host_drag_move(
+        &mut self,
+        i: usize,
+        n: usize,
+        e: &DragMoveEvent<HostDrag>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(to) = insertion_index(e.event.position.y, e.bounds, i, n) else {
+            return;
+        };
+        let at = DragAt {
+            id: e.drag(cx).0.clone(),
+            to,
+        };
+        if self.host_drag.as_ref() != Some(&at) {
+            self.host_drag = Some(at);
+            cx.notify();
+        }
+    }
+
+    fn repo_drag_move(
+        &mut self,
+        host_id: &str,
+        i: usize,
+        n: usize,
+        e: &DragMoveEvent<RepoDrag>,
+        cx: &mut Context<Self>,
+    ) {
+        let d = e.drag(cx);
+        if d.host_id != host_id {
+            return;
+        }
+        let Some(to) = insertion_index(e.event.position.y, e.bounds, i, n) else {
+            return;
+        };
+        let at = (
+            host_id.to_owned(),
+            DragAt {
+                id: d.repo.clone(),
+                to,
+            },
+        );
+        if self.repo_drag.as_ref() != Some(&at) {
+            self.repo_drag = Some(at);
+            cx.notify();
+        }
+    }
+
+    /// Drops a host where the drag last was; saves the order.
+    pub(crate) fn drop_host(&mut self, d: &HostDrag, cx: &mut Context<Self>) {
+        let Some(at) = self.host_drag.take().filter(|a| a.id == d.0) else {
+            return;
+        };
+        let next = move_to(&self.host_ids(cx), &at.id, at.to);
+        self.state
+            .prefs
+            .update(cx, |p, cx| p.update(cx, |v| v.host_order = next));
+        cx.notify();
+    }
+
+    /// Drops a project where the drag last was; saves its host's order.
+    pub(crate) fn drop_repo(&mut self, d: &RepoDrag, cx: &mut Context<Self>) {
+        let Some((host, at)) = self
+            .repo_drag
+            .take()
+            .filter(|(h, a)| *h == d.host_id && a.id == d.repo)
+        else {
+            return;
+        };
+        let next = move_to(&self.repo_ids(&host, cx), &at.id, at.to);
+        self.state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.repo_order.insert(host, next);
+            })
+        });
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_drag_for_test(
+        &mut self,
+        host: Option<DragAt>,
+        repo: Option<(String, DragAt)>,
+    ) {
+        self.host_drag = host;
+        self.repo_drag = repo;
+    }
+
+    // ── Pieces ──────────────────────────────────────────────────────────
+
+    /// `SidebarTop`: the traffic-light inset, the toggle, the history arrows.
+    fn top(&self, window: &Window, cx: &App) -> AnyElement {
+        let has_active = self.state.store.read(cx).active.is_some();
+        let inset = kit::chrome::traffic_lights_inset(window);
+        let arrow = |id: &'static str, name, label: &'static str, step: i32| {
+            let b = icon_button(id, name, 16., label, cx);
+            if has_active {
+                b.on_click(move |_, _, cx| {
+                    if let Some(s) = AppState::try_store(cx) {
+                        s.update(cx, |s, cx| s.cycle_worktree(step, cx));
+                    }
+                })
+            } else {
+                b.opacity(0.5)
+            }
+        };
+        let row = div()
+            .id("sidebar-top")
+            .flex_none()
+            .h(px(40.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .pr(px(8.))
+            .pl(inset.max(px(8.)))
+            .child(sidebar_toggle(true, cx))
+            .child(div().flex_1().h_full())
+            .child(arrow(
+                "sidebar-prev",
+                IconName::ArrowLeft,
+                "Previous worktree (⌥↑)",
+                -1,
+            ))
+            .child(arrow(
+                "sidebar-next",
+                IconName::ArrowRight,
+                "Next worktree (⌥↓)",
+                1,
+            ));
+        kit::chrome::WindowDrag::new().apply(row).into_any_element()
+    }
+
+    /// `SidebarNav`.
+    fn nav(&self, cx: &App) -> Div {
+        let any_connected = {
+            let s = self.state.store.read(cx);
+            s.host_order.iter().any(|h| s.is_connected(h))
+        };
+        let layout = self.state.layout.clone();
+        let (l1, l2, l3) = (layout.clone(), layout.clone(), layout);
+        let store = self.state.store.clone();
+        let floating = self.state.floating.clone();
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .px(px(8.))
+            .pt(px(4.))
+            .child(nav_item(
+                "nav-new-worktree",
+                IconName::SquarePen,
+                "New worktree",
+                Some("⌥N"),
+                !any_connected,
+                move |cx| {
+                    let target = new_worktree_target(store.read(cx));
+                    if let Some(t) = target {
+                        l1.update(cx, |l, cx| l.set_new_worktree(Some(t), cx));
+                    }
+                },
+                cx,
+            ))
+            .child(nav_item(
+                "nav-search",
+                IconName::Search,
+                "Search",
+                Some("⌘K"),
+                false,
+                move |cx| l2.update(cx, |l, cx| l.set_switcher_open(true, cx)),
+                cx,
+            ))
+            .child(nav_item(
+                "nav-add-project",
+                IconName::FolderPlus,
+                "Add project",
+                Some("⌘O"),
+                false,
+                move |cx| {
+                    l3.update(cx, |l, cx| {
+                        l.set_add_project(Some(AddProjectRequest { host_id: None }), cx)
+                    })
+                },
+                cx,
+            ))
+            .child(nav_item(
+                "nav-new-workspace",
+                IconName::Layers,
+                "New workspace",
+                None,
+                false,
+                move |cx| floating.update(cx, |f, cx| f.open(None, None, cx)),
+                cx,
+            ))
+            .child(nav_item(
+                "nav-send-prompt",
+                IconName::Send,
+                "Send prompt",
+                Some("⇧⌘B"),
+                !any_connected,
+                |cx| stubs::open_send_prompt(Vec::new(), cx),
+                cx,
+            ))
+    }
+
+    /// `SelectionBar`: the worktrees ⌘-clicked for "Send prompt".
+    fn selection_bar(&self, cx: &App) -> Option<Stateful<Div>> {
+        let count = stubs::prompt_pick_count(cx);
+        if count == 0 {
+            return None;
+        }
+        let p = cx.palette().clone();
+        let s = if count == 1 { "" } else { "s" };
+        let hover = p.hover_strong;
+        Some(
+            div()
+                .id("selection-bar")
+                .mx(px(8.))
+                .mb(px(4.))
+                .h(px(30.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .rounded(kit::theme::radius::MD)
+                .bg(p.muted)
+                .pr(px(4.))
+                .pl(px(8.))
+                .text_size(kit::theme::text::SM)
+                .tooltip(tooltip(format!(
+                    "{count} worktree{s} selected (⌘-click to add or remove)"
+                )))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_color(p.soft)
+                        .child(format!("{count} selected")),
+                )
+                .child(
+                    div()
+                        .id("selection-send")
+                        .h(px(24.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(px(4.))
+                        .px(px(6.))
+                        .text_color(p.body)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .child(icon(IconName::Send, 14., p.body))
+                        .child("Send prompt…")
+                        .on_click(|_, _, cx| stubs::open_send_prompt(Vec::new(), cx)),
+                )
+                .child(
+                    icon_button("selection-clear", IconName::X, 14., "Clear selection", cx)
+                        .on_click(|_, _, cx| stubs::clear_prompt_picks(cx)),
+                ),
+        )
+    }
+
+    /// `SidebarFooter`: Settings, and Update when a daemon upgrade waits.
+    fn footer(&self, cx: &App) -> Div {
+        let p = cx.palette().clone();
+        let store = self.state.store.read(cx);
+        let upgrade = store.host_order.iter().find_map(|h| {
+            let host = store.hosts.get(h)?;
+            Some((h.clone(), upgrade_title(host)?))
+        });
+        let (hover, body) = (p.hover, p.body);
+        let layout = self.state.layout.clone();
+        div()
+            .h(px(48.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(8.))
+            .child(
+                div()
+                    .id("sidebar-settings")
+                    .h(px(30.))
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(kit::theme::radius::MD)
+                    .px(px(8.))
+                    .text_size(kit::theme::text::BASE)
+                    .text_color(p.soft)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover).text_color(body))
+                    .tooltip(tooltip("Settings (⌘,)"))
+                    .on_click(move |_, _, cx| {
+                        layout.update(cx, |l, cx| l.set_settings(Some(SettingsPage::General), cx))
+                    })
+                    .child(icon(IconName::Settings, 16., p.quiet))
+                    .child(div().truncate().child("Settings")),
+            )
+            .children(upgrade.map(|(host, title)| {
+                let s = self.state.store.clone();
+                div()
+                    .id("sidebar-update")
+                    .h(px(24.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .bg(p.status_run)
+                    .px(px(10.))
+                    .text_size(kit::theme::text::SM)
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(gpui::white())
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .tooltip(tooltip(title))
+                    .on_click(move |_, _, cx| {
+                        s.update(cx, |s, cx| s.request_restart_daemon(&host, cx))
+                    })
+                    .child("Update")
+            }))
+    }
+
+    /// `HostSection`.
+    fn host_section(
+        &mut self,
+        host: &HostView,
+        i: usize,
+        n: usize,
+        ids: &[String],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = cx.palette().clone();
+        let host_id = host.host_id.clone();
+        let (collapsed, repo_ids) = {
+            let prefs = self.state.prefs.read(cx).get();
+            (
+                prefs.collapsed_hosts.contains_key(&host_id),
+                self.repo_ids(&host_id, cx),
+            )
+        };
+        let line = self
+            .host_drag
+            .as_ref()
+            .and_then(|d| drop_line(ids, &d.id, d.to, i));
+        let dragging = self.host_drag.as_ref().is_some_and(|d| d.id == host_id);
+        let group: SharedString = format!("host-head:{host_id}").into();
+        let menu_open = self.host_menu_open.as_deref() == Some(host_id.as_str());
+
+        let header = {
+            let (h_click, h_add, h_menu) = (host_id.clone(), host_id.clone(), host_id.clone());
+            let layout = self.state.layout.clone();
+            let entries = menus::host_menu(host);
+            let state_label = match host.state {
+                HostState::Connected => format!("connected · {}", host_meta(host)),
+                HostState::Connecting => "connecting".into(),
+                HostState::Reconnecting => "reconnecting".into(),
+                HostState::Failed => "failed".into(),
+                HostState::Disconnected => "disconnected".into(),
+            };
+            let this = cx.entity().downgrade();
+            div()
+                .id(SharedString::from(format!("host-head:{host_id}")))
+                .debug_selector(|| format!("host-head:{host_id}"))
+                .group(group.clone())
+                .mx(px(8.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(8.))
+                // Not over its open "…" menu.
+                .when(!menu_open, |d| {
+                    d.tooltip(tooltip("Click to collapse, drag to reorder"))
+                })
+                .on_click(move |_, _, cx| {
+                    if let Some(s) = AppState::try_store(cx) {
+                        s.update(cx, |s, cx| s.toggle_host_collapsed(&h_click, cx));
+                    }
+                })
+                .on_drag(HostDrag(host_id.clone()), |_, _, _, cx| cx.new(|_| Ghost))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("host-label:{host_id}")))
+                        .min_w_0()
+                        .truncate()
+                        .text_size(kit::theme::text::SM)
+                        .text_color(p.quiet)
+                        .tooltip(tooltip(host_id.clone()))
+                        .child(host.label.clone()),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("host-dot:{host_id}")))
+                        .flex_none()
+                        .tooltip(tooltip(state_label))
+                        .child(host_state_dot(host, cx)),
+                )
+                .when(collapsed, |d| {
+                    d.child(icon(IconName::ChevronRight, 12., p.dim))
+                })
+                .children(host.upgrade.as_ref().map(|u| {
+                    div()
+                        .id(SharedString::from(format!("host-upgrade:{host_id}")))
+                        .flex_none()
+                        .font_family(kit::theme::MONO_FONT)
+                        .text_size(kit::theme::text::XXS)
+                        .text_color(p.status_wait)
+                        .tooltip(tooltip(upgrade_title(host).unwrap_or_default()))
+                        .child(format!("↑ v{}", u.available_version))
+                }))
+                .child(div().flex_1())
+                // The meta gives way to the row actions on hover (by
+                // opacity: a hover style must not change the layout).
+                .child(
+                    div()
+                        .flex_none()
+                        .relative()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .when(host.state != HostState::Connected, |d| {
+                            d.child(
+                                div()
+                                    .font_family(kit::theme::MONO_FONT)
+                                    .text_size(kit::theme::text::XXS)
+                                    .text_color(p.dim)
+                                    .when(menu_open, |d| d.opacity(0.))
+                                    .group_hover(group.clone(), |s| s.opacity(0.))
+                                    .child(host_meta(host)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("host-actions-wrap:{host_id}")))
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right(px(-6.))
+                                .flex()
+                                .items_center()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    row_action(
+                                        SharedString::from(format!("host-add:{host_id}")),
+                                        IconName::FolderPlus,
+                                        "Add project…".into(),
+                                        cx,
+                                    )
+                                    .debug_selector({
+                                        let s = format!("host-add:{host_id}");
+                                        move || s
+                                    })
+                                    // Only on hover: not kept by the open
+                                    // menu, as the TS's `hidden group-hover:grid`.
+                                    .opacity(0.)
+                                    .group_hover(group.clone(), |s| s.opacity(1.))
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let host_id = Some(h_add.clone());
+                                            layout.update(cx, |l, cx| {
+                                                l.set_add_project(
+                                                    Some(AddProjectRequest { host_id }),
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "host-actions:{host_id}"
+                                    )))
+                                    .ghost()
+                                    .with_size(px(24.))
+                                    .icon(IconName::Ellipsis)
+                                    .tooltip(format!("{} actions", host.label))
+                                    .when(!menu_open, |b| {
+                                        b.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
+                                    })
+                                    .dropdown_menu_with_anchor(Anchor::TopRight, move |m, w, cx| {
+                                        menus::build(&entries, 208., m, w, cx)
+                                    })
+                                    .on_open_change(
+                                        move |open, _, cx| {
+                                            let (open, id) = (*open, h_menu.clone());
+                                            let _ = this.update(cx, |s, cx| {
+                                                s.host_menu_open = open.then_some(id);
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                ),
+                        ),
+                )
+        };
+
+        let mut section = div()
+            .id(SharedString::from(format!("host:{host_id}")))
+            .relative()
+            .mb(px(12.))
+            .when(dragging, |d| d.opacity(0.5))
+            .on_drag_move(
+                cx.listener(move |this, e: &DragMoveEvent<HostDrag>, _, cx| {
+                    this.host_drag_move(i, n, e, cx)
+                }),
+            )
+            .children(drop_line_el(line, cx))
+            .child(header);
+        if collapsed {
+            return section.into_any_element();
+        }
+        if host.transport == Some(TransportKind::Stream) {
+            section = section.child(
+                div()
+                    .mx(px(8.))
+                    .px(px(8.))
+                    .pb(px(4.))
+                    .text_size(kit::theme::text::XXS)
+                    .line_height(kit::theme::text::XXS_LINE)
+                    .text_color(p.dim)
+                    .child("via SSH tunnel (UDP unavailable)"),
+            );
+        }
+        let (workspaces, folders, loaded) = {
+            let store = self.state.store.read(cx);
+            let repos = store.repos.get(&host_id);
+            let ws: Vec<_> = repos
+                .into_iter()
+                .flatten()
+                .filter(|r| is_workspace_repo(Some(r)))
+                .cloned()
+                .collect();
+            let folders: HashMap<String, (bool, String)> = repos
+                .into_iter()
+                .flatten()
+                .map(|r| {
+                    (
+                        r.repo.id.0.clone(),
+                        (is_folder_repo(Some(r)), r.repo.name.clone()),
+                    )
+                })
+                .collect();
+            (ws, folders, repos.is_some())
+        };
+        for w in &workspaces {
+            section = section.child(self.workspace_row(host, w, cx));
+        }
+        let host_for_drop = host_id.clone();
+        let mut list = div()
+            .id(SharedString::from(format!("repos:{host_id}")))
+            .on_drop(cx.listener(move |this, d: &RepoDrag, _, cx| {
+                if d.host_id == host_for_drop {
+                    this.drop_repo(d, cx)
+                }
+            }));
+        let rn = repo_ids.len();
+        for (ri, id) in repo_ids.iter().enumerate() {
+            let Some((folder, name)) = folders.get(id).cloned() else {
+                continue;
+            };
+            list = list.child(if folder {
+                self.folder_row(host, id, &name, ri, rn, &repo_ids, cx)
+            } else {
+                self.project_group(host, id, &name, ri, rn, &repo_ids, cx)
+            });
+        }
+        section = section.child(list);
+        if loaded && repo_ids.is_empty() {
+            let (hover, body) = (p.hover, p.body);
+            let layout = self.state.layout.clone();
+            let h = host_id.clone();
+            section = section.child(
+                div()
+                    .id(SharedString::from(format!("host-add-row:{host_id}")))
+                    .debug_selector({
+                        let s = format!("host-add-row:{host_id}");
+                        move || s
+                    })
+                    .mx(px(8.))
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(kit::theme::radius::MD)
+                    .px(px(8.))
+                    .text_size(kit::theme::text::BASE)
+                    .text_color(p.quiet)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover).text_color(body))
+                    .on_click(move |_, _, cx| {
+                        let host_id = Some(h.clone());
+                        layout.update(cx, |l, cx| {
+                            l.set_add_project(Some(AddProjectRequest { host_id }), cx)
+                        })
+                    })
+                    .child(icon(IconName::Plus, 16., p.quiet))
+                    .child("Add a project…"),
+            );
+        }
+        section.into_any_element()
+    }
+}
+
+/// `NavItem`: icon, label, the shortcut on hover.
+#[allow(clippy::too_many_arguments)]
+fn nav_item(
+    id: &'static str,
+    name: IconName,
+    label: &'static str,
+    hint: Option<&'static str>,
+    disabled: bool,
+    on_click: impl Fn(&mut App) + 'static,
+    cx: &App,
+) -> Stateful<Div> {
+    let p = cx.palette().clone();
+    let (hover, body) = (p.hover, p.body);
+    div()
+        .id(id)
+        .debug_selector(|| id.to_owned())
+        .group(id)
+        .h(px(30.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .rounded(kit::theme::radius::MD)
+        .px(px(8.))
+        .text_size(kit::theme::text::BASE)
+        .text_color(p.soft)
+        .when(disabled, |d| d.opacity(0.5))
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(hover).text_color(body))
+                .on_click(move |_, _, cx| on_click(cx))
+        })
+        .child(icon(name, 16., p.quiet))
+        .child(div().min_w_0().flex_1().truncate().child(label))
+        .children(hint.map(|h| {
+            kbd(h, cx)
+                .opacity(0.)
+                .when(!disabled, |d| d.group_hover(id, |s| s.opacity(1.)))
+        }))
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() {
+            self.host_drag = None;
+            self.repo_drag = None;
+        }
+        let ids = self.host_ids(cx);
+        let n = ids.len();
+        let mut sections = Vec::with_capacity(n);
+        for (i, id) in ids.iter().enumerate() {
+            let host = self.state.store.read(cx).hosts.get(id).cloned();
+            if let Some(host) = host {
+                sections.push(self.host_section(&host, i, n, &ids, cx));
+            }
+        }
+        div()
+            .id("sidebar-body")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.top(window, cx))
+            .child(self.nav(cx))
+            .child(
+                div()
+                    .id("sidebar-scroll")
+                    .debug_selector(|| "sidebar-scroll".into())
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .pt(px(12.))
+                    .pb(px(12.))
+                    .on_drop(cx.listener(|this, d: &HostDrag, _, cx| this.drop_host(d, cx)))
+                    .children(sections),
+            )
+            .children(self.selection_bar(cx))
+            .child(self.footer(cx))
+    }
+}

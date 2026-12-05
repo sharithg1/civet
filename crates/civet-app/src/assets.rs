@@ -1,0 +1,161 @@
+//! Civet's embedded files (the app icon, the agent logos) in front of the
+//! Lucide icons the app uses beyond gpui-component's default set, in front
+//! of kit's fonts and gpui-component's icons.
+//!
+//! `kit::chrome::IconName` names the whole Lucide set, but only the icons
+//! listed in [`LucideIcons`] are embedded: add a name there when a view
+//! starts using it (an unlisted one logs "could not find asset" and draws
+//! nothing; `tests::every_icon_the_app_names_is_embedded` catches it).
+
+use std::borrow::Cow;
+
+use gpui::{AssetSource, Result, SharedString};
+use rust_embed::RustEmbed;
+
+#[derive(RustEmbed, Debug)]
+#[folder = "assets"]
+#[include = "icons/*.svg"]
+#[include = "*.png"]
+pub struct CivetAssets;
+
+gpui_component_assets::icon_assets!(pub LucideIcons, [
+    Archive,
+    ArchiveRestore,
+    Activity,
+    ArrowDownToLine,
+    ArrowLeftToLine,
+    ArrowRightLeft,
+    ArrowRightToLine,
+    Brush,
+    CloudUpload,
+    CornerDownLeft,
+    Diff,
+    Eraser,
+    FileBraces,
+    FileCode,
+    FileImage,
+    FolderGit2,
+    FolderPlus,
+    GitBranch,
+    GitBranchPlus,
+    GitMerge,
+    Keyboard,
+    Laptop,
+    Layers,
+    ListEnd,
+    Lock,
+    Send,
+    Server,
+    SquarePen,
+    Terminal,
+    Trash,
+    X,
+    // Phase 5a: the Files tab, file view and Ports tab.
+    ChevronsDownUp,
+    ClipboardPaste,
+    Code,
+    CopyPlus,
+    FileArchive,
+    FileCog,
+    FileLock,
+    FilePlus,
+    FileSymlink,
+    FileTerminal,
+    FolderPlus,
+    Pencil,
+    Pin,
+    Scissors,
+]);
+
+/// The app's asset source: [`CivetAssets`], [`LucideIcons`], then kit's.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(file) = CivetAssets::get(path) {
+            return Ok(Some(file.data));
+        }
+        if let Some(svg) = LucideIcons.load(path)? {
+            return Ok(Some(svg));
+        }
+        kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut entries: Vec<SharedString> = CivetAssets::iter()
+            .filter(|name| name.starts_with(path))
+            .map(|name| SharedString::from(name.into_owned()))
+            .collect();
+        entries.extend(LucideIcons.list(path)?);
+        entries.extend(kit::assets::Assets.list(path)?);
+        Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every `IconName::X` written in the app's sources loads.
+    #[test]
+    fn every_icon_the_app_names_is_embedded() {
+        let mut missing = Vec::new();
+        let dirs = [
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/examples"),
+        ];
+        let mut stack: Vec<std::path::PathBuf> = dirs.iter().map(Into::into).collect();
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                if p.extension().is_none_or(|x| x != "rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&p).unwrap();
+                for (i, _) in src.match_indices("IconName::") {
+                    let name: String = src[i + 10..]
+                        .chars()
+                        .take_while(char::is_ascii_alphanumeric)
+                        .collect();
+                    if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        continue;
+                    }
+                    let path = format!("icons/{}.svg", kebab(&name));
+                    if Assets.load(&path).ok().flatten().is_none() && !missing.contains(&path) {
+                        missing.push(path);
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "add to LucideIcons: {missing:?}");
+    }
+
+    /// `ArrowRightLeft` → `arrow-right-left`, `Trash2` → `trash-2`.
+    fn kebab(name: &str) -> String {
+        let mut out = String::new();
+        let mut prev: Option<char> = None;
+        for c in name.chars() {
+            let boundary = match prev {
+                Some(p) => {
+                    (c.is_ascii_uppercase() && (p.is_ascii_lowercase() || p.is_ascii_digit()))
+                        || (c.is_ascii_digit() && p.is_ascii_alphabetic())
+                }
+                None => false,
+            };
+            if boundary {
+                out.push('-');
+            }
+            out.push(c.to_ascii_lowercase());
+            prev = Some(c);
+        }
+        out
+    }
+}
