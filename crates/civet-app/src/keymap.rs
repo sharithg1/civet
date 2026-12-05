@@ -23,7 +23,7 @@
 //!
 //! Arrows never compose text, so ⌥↑ / ⌥↓ are always shortcuts.
 
-use gpui::{App, Global, KeyBinding, Keystroke};
+use gpui::{App, Global, KeyBinding, Keystroke, NoAction};
 
 use crate::actions::*;
 use crate::terminal::view::{Copy, FindClose, FindNext, FindOpen, FindPrevious, Paste, SelectAll};
@@ -107,7 +107,10 @@ pub fn bindings() -> Vec<KeyBinding> {
 /// The terminal's bindings: `Terminal` (a focused pane) ⌘C copy the
 /// selection, ⌘V paste, ⌘A select all, ⇧⌘V Paste as File
 /// (clipboard-keys.ts, paste-as-file.ts; everything else goes to the
-/// program, see `terminal::keys`), and the find shortcuts ⌘F / ⌘G / ⇧⌘G
+/// program, see `terminal::keys`), Tab / ⇧Tab unbound (gpui-component's
+/// `Root` binds them to focus next / previous, and bindings beat the
+/// terminal's key handler; the shell wants them for completion), and the
+/// find shortcuts ⌘F / ⌘G / ⇧⌘G
 /// (Ctrl+Shift+F elsewhere; find-keys.ts). `TerminalFind` (the find bar):
 /// Esc closes, ⌘G / ⇧⌘G / ⌘F as in the terminal (↩ / ⇧↩ come from the
 /// input's `PressEnter`).
@@ -119,6 +122,8 @@ fn terminal() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-v", Paste, t),
         KeyBinding::new("cmd-a", SelectAll, t),
         KeyBinding::new("cmd-shift-v", PasteAsFile, t),
+        KeyBinding::new("tab", NoAction, t),
+        KeyBinding::new("shift-tab", NoAction, t),
         KeyBinding::new("escape", FindClose, f),
     ];
     if cfg!(target_os = "macos") {

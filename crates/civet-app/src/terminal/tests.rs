@@ -16,8 +16,8 @@ use civet_client::records::{RecordHeader, RecordKind, encode};
 use civet_proto::{ClientId, PaneId, ScrollbackQuery, SpawnPaneRequest, TermSize};
 use futures::channel::mpsc;
 use gpui::{
-    ClipboardItem, Entity, Focusable as _, Image, ImageFormat, Modifiers, MouseButton,
-    TestAppContext, VisualTestContext, point,
+    AppContext as _, ClipboardItem, Entity, Focusable as _, Image, ImageFormat, Modifiers,
+    MouseButton, TestAppContext, VisualTestContext, point,
 };
 
 use super::events::{TerminalEvent, ToastKind};
@@ -642,4 +642,37 @@ fn a_live_pane_pages_older_history_and_fills_a_gap(cx: &mut TestAppContext) {
         client.hosts.shutdown().await;
         daemon.shutdown("test done").await;
     });
+}
+
+/// Tab and ⇧Tab go to the program (shell completion), not to focus
+/// navigation: the window's gpui-component `Root` binds them to focus
+/// next / previous, and bindings run before the terminal's key handler.
+#[gpui::test]
+fn tab_reaches_the_program_inside_the_root(cx: &mut TestAppContext) {
+    init(cx);
+    let (client, _rt) = offline_client();
+    let io = Rc::new(RecordingIo::default());
+    let (tx, rx) = mpsc::unbounded();
+    let io2 = io.clone();
+    let pane = Rc::new(RefCell::new(None));
+    let pane2 = pane.clone();
+    let (_root, vcx) = cx.add_window_view(|window, cx| {
+        let p = cx.new(|cx| TerminalPane::detached(client, "local".into(), PaneId(3), window, cx));
+        let t = p.read(cx).terminal().clone();
+        t.update(cx, |t, cx| t.attach(io2, rx, cx));
+        *pane2.borrow_mut() = Some(p.clone());
+        gpui_component::Root::new(p, window, cx)
+    });
+    let pane = pane.borrow().clone().unwrap();
+    let terminal = vcx.update(|window, cx| {
+        window.activate_window();
+        let t = pane.read(cx).terminal().read(cx).focus_handle(cx);
+        window.focus(&t, cx);
+        t
+    });
+    tx.unbounded_send(screen_record(b"$ ")).unwrap();
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("g i t space c h tab shift-tab");
+    assert_eq!(io.sent_text(), "git ch\t\x1b[Z");
+    assert!(vcx.update(|window, _| terminal.is_focused(window)));
 }
