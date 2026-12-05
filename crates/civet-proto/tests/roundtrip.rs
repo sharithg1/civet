@@ -370,6 +370,18 @@ fn all_requests() -> Vec<Request> {
             offset: 8 << 20,
             len: 8 << 20,
         },
+        Request::SaveFile {
+            worktree: WorktreeId::from("/w"),
+            path: "src/main.rs".into(),
+            data: b"fn main() {}\n".to_vec(),
+            expected: Some(content_hash(b"fn main() {}")),
+        },
+        Request::SaveFile {
+            worktree: WorktreeId::from("/w"),
+            path: "empty.txt".into(),
+            data: vec![],
+            expected: None,
+        },
     ]
     .into_iter()
     .chain(git_actions().into_iter().map(|action| Request::GitAction {
@@ -693,6 +705,14 @@ fn all_responses() -> Vec<Result<Response, RpcError>> {
             size: 3,
             data: vec![1, 2, 3],
         })),
+        Ok(Response::FileSaved(FileSaveResult::Saved {
+            hash: content_hash(b"x"),
+            size: 1,
+        })),
+        Ok(Response::FileSaved(FileSaveResult::Changed {
+            hash: Some(content_hash(b"y")),
+        })),
+        Ok(Response::FileSaved(FileSaveResult::Changed { hash: None })),
         Err(RpcError::not_found(PaneId(3))),
         Err(RpcError::new(ErrorCode::Git, "fatal: bad ref")),
     ]
@@ -1121,6 +1141,48 @@ fn project_requests_are_appended() {
     .unwrap();
     assert_eq!(v["project"]["kind"], "folder");
     assert_eq!(v["project"]["repo"]["defaultBranch"], "main");
+}
+
+#[test]
+fn save_file_is_appended() {
+    // Appended within protocol 1 after SetWorkspaceRoots (50) / Workspace (39).
+    let req = encode(&Request::SaveFile {
+        worktree: WorktreeId::from("w"),
+        path: "a".into(),
+        data: vec![7],
+        expected: None,
+    })
+    .unwrap();
+    assert_eq!(req, vec![51, 1, b'w', 1, b'a', 1, 7, 0]);
+    let saved = encode(&Response::FileSaved(FileSaveResult::Saved {
+        hash: "h".into(),
+        size: 1,
+    }))
+    .unwrap();
+    assert_eq!(saved, vec![40, 0, 1, b'h', 1]);
+    let gone = encode(&Response::FileSaved(FileSaveResult::Changed { hash: None })).unwrap();
+    assert_eq!(gone, vec![40, 1, 0]);
+    let v = serde_json::to_value(Request::SaveFile {
+        worktree: WorktreeId::from("w"),
+        path: "a".into(),
+        data: vec![],
+        expected: Some("h".into()),
+    })
+    .unwrap();
+    assert_eq!(v["saveFile"]["expected"], "h");
+    let v =
+        serde_json::to_value(Response::FileSaved(FileSaveResult::Changed { hash: None })).unwrap();
+    assert!(v["fileSaved"]["changed"]["hash"].is_null());
+}
+
+#[test]
+fn content_hash_is_sha256_hex() {
+    assert_eq!(
+        content_hash(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(content_hash(b"a").len(), 64);
+    assert_ne!(content_hash(b"a"), content_hash(b"b"));
 }
 
 fn host_stats() -> HostStats {

@@ -495,6 +495,27 @@ pub struct FileOpResult {
     pub trash_id: Option<String>,
 }
 
+/// Outcome of a [`Request::SaveFile`] ([`Response::FileSaved`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum FileSaveResult {
+    /// The file now holds the data.
+    Saved {
+        /// [`crate::content_hash`] of what was written: the `expected` of
+        /// the next save.
+        hash: String,
+        /// Bytes written.
+        size: u64,
+    },
+    /// Nothing was written: the file is no longer what the client last
+    /// read (someone else changed or deleted it).
+    Changed {
+        /// [`crate::content_hash`] of the file as it is now; None if it is
+        /// gone.
+        hash: Option<String>,
+    },
+}
+
 /// A slice of a file ([`Response::FileChunk`]), for downloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1426,6 +1447,31 @@ pub enum Request {
         /// The new roots (as in [`Request::CreateWorkspace`]).
         roots: Vec<String>,
     },
+    /// Replace the contents of a worktree file (the desktop's file editor).
+    /// -> [`Response::FileSaved`]. With `expected` set, the file's current
+    /// bytes must hash to it ([`crate::content_hash`]); if they don't, or
+    /// the file is gone, nothing is written and the reply is
+    /// [`FileSaveResult::Changed`] (a conflict is an answer, not an error).
+    /// Without `expected` the data is written regardless, creating the file
+    /// if it is missing (its directory must exist). Same path rules as
+    /// [`Request::FileOp`] (nothing in `.git`); a symlink is followed to
+    /// its file, which must be inside the worktree and a regular file. The
+    /// data goes to a temporary file next to the target that then replaces
+    /// it (keeping its permission bits), so readers never see half a file.
+    /// At most [`crate::MAX_UPLOAD_BYTES`] of data. Clients send it only to
+    /// daemons of at least [`crate::SAVE_FILE_MIN_DAEMON_VERSION`].
+    SaveFile {
+        /// Worktree.
+        worktree: WorktreeId,
+        /// File relative to the worktree root.
+        path: String,
+        /// The new contents.
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+        /// [`crate::content_hash`] of the contents the client started from
+        /// (None: overwrite whatever is there).
+        expected: Option<String>,
+    },
 }
 
 /// Successful responses. Append-only.
@@ -1528,6 +1574,8 @@ pub enum Response {
     /// Reply to [`Request::CreateWorkspace`] and
     /// [`Request::SetWorkspaceRoots`].
     Workspace(WorkspaceInfo),
+    /// Reply to [`Request::SaveFile`].
+    FileSaved(FileSaveResult),
 }
 
 /// Error category for a failed request.

@@ -77,14 +77,14 @@ pub use bootstrap::{BOOTSTRAP_FORMAT, BootstrapInfo};
 pub use control::{
     AgentStatusEvent, CheckState, CommandSpec, ConflictSide, ControlRequest, ControlResponse,
     CreatePullRequest, DaemonInfo, DirListing, ErrorCode, Event, FileChunk, FileEntry, FileKind,
-    FileList, FileOp, FileOpResult, FilePreview, GitAction, GitBlobRef, GitBranchInfo,
-    GitChangeKind, GitDiffInfo, GitDiscardEntry, GitDiscardSnapshot, GitFileChange, GitStatusInfo,
-    HostDir, HostDirListing, HostFileChunk, KillSignal, LaunchAgentRequest, PaneInfo, ProjectInfo,
-    ProjectKind, PullRequestCheck, PullRequestDetail, PullRequestInfo, PullRequestState, RepoInfo,
-    RepoLifecycle, Request, Response, ReviewDecision, ReviewThread, RpcError, SpawnPaneRequest,
-    StaleReason, SubscribeInfo, UpdateOutcome, UpdateStrategy, WorkspaceInfo, WorkspaceRoot,
-    WorktreeInfo, WorktreeLifecycle, WorktreeSetup, WorktreeTemplate, WorktreeTemplateInfo,
-    WorktreeUpdate,
+    FileList, FileOp, FileOpResult, FilePreview, FileSaveResult, GitAction, GitBlobRef,
+    GitBranchInfo, GitChangeKind, GitDiffInfo, GitDiscardEntry, GitDiscardSnapshot, GitFileChange,
+    GitStatusInfo, HostDir, HostDirListing, HostFileChunk, KillSignal, LaunchAgentRequest,
+    PaneInfo, ProjectInfo, ProjectKind, PullRequestCheck, PullRequestDetail, PullRequestInfo,
+    PullRequestState, RepoInfo, RepoLifecycle, Request, Response, ReviewDecision, ReviewThread,
+    RpcError, SpawnPaneRequest, StaleReason, SubscribeInfo, UpdateOutcome, UpdateStrategy,
+    WorkspaceInfo, WorkspaceRoot, WorktreeInfo, WorktreeLifecycle, WorktreeSetup, WorktreeTemplate,
+    WorktreeTemplateInfo, WorktreeUpdate,
 };
 pub use error::ProtoError;
 pub use frame::{
@@ -236,6 +236,18 @@ pub const WORKSPACES_MIN_DAEMON_VERSION: &str = "0.6.3";
 
 /// Most roots of a [`WorkspaceInfo`].
 pub const MAX_WORKSPACE_ROOTS: usize = 32;
+
+/// Oldest daemon that understands [`Request::SaveFile`] (appended within
+/// protocol 1 after [`Request::SetWorkspaceRoots`]); older ones keep file
+/// tabs read-only.
+pub const SAVE_FILE_MIN_DAEMON_VERSION: &str = "0.11.0";
+
+/// The hash [`Request::SaveFile`] compares: SHA-256 of `data`, lower-case
+/// hex. Client and daemon must compute it the same way, so it lives here.
+pub fn content_hash(data: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(data))
+}
 
 /// Largest [`Request::ReadFileChunk`] / [`Request::ReadHostFile`] slice
 /// (headroom under the frame limit).
