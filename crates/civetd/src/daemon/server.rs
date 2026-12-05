@@ -5,8 +5,8 @@
 //! `civetd stdio-tunnel`); only `civet-transport` knows the difference.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use civet_proto::{
@@ -16,7 +16,7 @@ use civet_proto::{
 };
 use civet_session::{InputOutcome, PaneOutput, SessionManager, Subscription};
 use civet_transport::{ServerConnection, ServerIncoming, ServerSender, close_code};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::AbortHandle;
 
 /// How long a disconnected client's resume state (subscriptions, retained
@@ -42,7 +42,10 @@ pub(crate) struct Server {
     ports: Arc<super::ports::PortWatcher>,
     stats: Arc<super::stats::StatsSampler>,
     usage: Arc<super::usage::UsageScanner>,
-    shutting_down: AtomicBool,
+    /// The Goodbye reason, set when shutdown begins (under the clients lock).
+    shutdown_reason: OnceLock<String>,
+    /// Connections past the shutting-down check but not installed yet.
+    hellos_in_flight: watch::Sender<usize>,
     next_conn: AtomicU64,
 }
 
@@ -107,7 +110,8 @@ impl Server {
             hostname,
             resume_ttl: RESUME_TTL,
             clients: Mutex::new(HashMap::new()),
-            shutting_down: AtomicBool::new(false),
+            shutdown_reason: OnceLock::new(),
+            hellos_in_flight: watch::channel(0).0,
             next_conn: AtomicU64::new(1),
         }
     }
@@ -117,7 +121,20 @@ impl Server {
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::SeqCst)
+        self.shutdown_reason.get().is_some()
+    }
+
+    /// Count a new connection as in flight unless shutdown began. Checked
+    /// under the clients lock, which `goodbye_all` flags shutdown under, so
+    /// every connection that gets past here is either seen by `goodbye_all`
+    /// or waited for by it.
+    fn begin_hello(&self) -> Option<HelloGuard<'_>> {
+        let _clients = self.lock();
+        if self.is_shutting_down() {
+            return None;
+        }
+        self.hellos_in_flight.send_modify(|n| *n += 1);
+        Some(HelloGuard(&self.hellos_in_flight))
     }
 
     pub fn daemon_info(&self) -> DaemonInfo {
@@ -135,14 +152,14 @@ impl Server {
     pub async fn handle_connection(self: Arc<Self>, sc: ServerConnection) {
         let hello = sc.hello().clone();
         let client = hello.client_id;
-        if self.is_shutting_down() {
+        let Some(in_flight) = self.begin_hello() else {
             sc.reject(HelloReject::new(
                 RejectReason::ShuttingDown,
                 "daemon is shutting down",
             ))
             .await;
             return;
-        }
+        };
         let token = match ResumeToken::generate() {
             Ok(t) => t,
             Err(e) => {
@@ -233,7 +250,6 @@ impl Server {
             }
         };
 
-        // Install the connection unless a newer one took over meanwhile.
         let clipboard_ok = !super::bootstrap::version_newer(
             civet_proto::CLIPBOARD_EVENT_MIN_CLIENT_VERSION,
             &hello.client_version,
@@ -253,23 +269,42 @@ impl Server {
             },
         ))
         .abort_handle();
-        {
+        // Install the connection unless a newer one took over meanwhile or
+        // shutdown began: `goodbye_all` says goodbye to the connections
+        // installed when it looks, so one that comes later says it itself.
+        enum Install {
+            Done,
+            Replaced,
+            ShuttingDown(String),
+        }
+        let install = {
             let mut clients = self.lock();
-            match clients.get_mut(&client) {
-                Some(st) if st.conn_id == conn_id => {
+            let shutdown = self.shutdown_reason.get().cloned();
+            match (clients.get_mut(&client), shutdown) {
+                (Some(st), None) if st.conn_id == conn_id => {
                     st.conn = Some(ConnSlot {
                         id: conn_id,
                         sender: sender.clone(),
                         screen_tasks: HashMap::new(),
                         event_task,
                     });
+                    Install::Done
                 }
-                _ => {
+                (_, shutdown) => {
                     event_task.abort();
-                    drop(clients);
-                    sender.close(close_code::REPLACED, "replaced by a newer connection");
-                    return;
+                    shutdown.map_or(Install::Replaced, Install::ShuttingDown)
                 }
+            }
+        };
+        match install {
+            Install::Done => drop(in_flight),
+            Install::Replaced => {
+                sender.close(close_code::REPLACED, "replaced by a newer connection");
+                return;
+            }
+            Install::ShuttingDown(reason) => {
+                say_goodbye(&sender, &reason).await;
+                return;
             }
         }
 
@@ -773,27 +808,25 @@ impl Server {
     }
 
     /// Graceful shutdown of all connections: Goodbye, then close (code 4),
-    /// then wait briefly until the frames left.
+    /// then wait briefly until the frames left. Connections still in their
+    /// hello say goodbye themselves once installed; this waits for them too.
     pub async fn goodbye_all(&self, reason: &str) {
-        self.shutting_down.store(true, Ordering::SeqCst);
-        let senders: Vec<ServerSender> = self
-            .lock()
-            .values()
-            .filter_map(|st| st.conn.as_ref().map(|c| c.sender.clone()))
-            .collect();
+        let senders: Vec<ServerSender> = {
+            let clients = self.lock();
+            let _ = self.shutdown_reason.set(reason.to_string());
+            clients
+                .values()
+                .filter_map(|st| st.conn.as_ref().map(|c| c.sender.clone()))
+                .collect()
+        };
         tracing::info!(clients = senders.len(), reason, "saying goodbye to clients");
         let goodbyes = senders.into_iter().map(|s| {
             let reason = reason.to_string();
-            async move {
-                let msg = ServerMessage::Goodbye {
-                    reason: reason.clone(),
-                };
-                let _ = tokio::time::timeout(GOODBYE_WAIT, s.send(msg)).await;
-                s.close(close_code::SHUTTING_DOWN, &reason);
-                let _ = tokio::time::timeout(GOODBYE_WAIT, s.closed()).await;
-            }
+            async move { say_goodbye(&s, &reason).await }
         });
         futures_join_all(goodbyes).await;
+        let mut in_flight = self.hellos_in_flight.subscribe();
+        let _ = tokio::time::timeout(GOODBYE_WAIT * 2, in_flight.wait_for(|n| *n == 0)).await;
         self.lock().clear();
     }
 }
@@ -807,6 +840,26 @@ fn clamp_size(size: civet_proto::TermSize) -> civet_proto::TermSize {
         rows: size.rows.min(civet_proto::MAX_TERM_ROWS),
         ..size
     }
+}
+
+/// A connection between `Server::begin_hello` and being installed (or
+/// refused); `goodbye_all` waits for these.
+struct HelloGuard<'a>(&'a watch::Sender<usize>);
+
+impl Drop for HelloGuard<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Goodbye, then close (code 4), then wait briefly until the frames left.
+async fn say_goodbye(sender: &ServerSender, reason: &str) {
+    let msg = ServerMessage::Goodbye {
+        reason: reason.to_string(),
+    };
+    let _ = tokio::time::timeout(GOODBYE_WAIT, sender.send(msg)).await;
+    sender.close(close_code::SHUTTING_DOWN, reason);
+    let _ = tokio::time::timeout(GOODBYE_WAIT, sender.closed()).await;
 }
 
 /// Minimal join_all without pulling in the futures crate.
@@ -1011,5 +1064,78 @@ async fn screen_task(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use civet_proto::frame::{encode_frame, read_raw_frame};
+    use civet_proto::{ClientHello, HelloReply, StreamOpen, decode};
+    use tokio::io::AsyncWriteExt;
+
+    /// A connection whose hello is answered while the daemon starts shutting
+    /// down (after its shutting-down check, before it is installed, so
+    /// `goodbye_all` does not see it) still gets the Goodbye, not a silent
+    /// close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connection_accepted_during_shutdown_gets_goodbye() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = SessionManager::new(civet_session::SessionConfig::new(dir.path())).unwrap();
+        let key = SessionKey::generate().unwrap();
+        let server = Arc::new(Server::new(sessions, key.clone(), 1, "test".into()));
+
+        // A pipe smaller than the hello reply: the daemon is stuck writing
+        // the reply until the client reads, i.e. between its shutting-down
+        // check and installing the connection.
+        let (mut client, daemon_io) = tokio::io::duplex(16);
+        let srv = server.clone();
+        let conn_task = tokio::spawn(async move {
+            let sc = civet_transport::accept_stream(daemon_io, &srv.key)
+                .await
+                .unwrap();
+            srv.handle_connection(sc).await;
+        });
+        let client_id = ClientId::generate().unwrap();
+        let mut hello = encode_frame(&StreamOpen::Control).unwrap();
+        hello.extend(encode_frame(&ClientHello::new(key, client_id, "test", "0")).unwrap());
+        client.write_all(&hello).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !server.lock().contains_key(&client_id) {
+            assert!(Instant::now() < deadline, "the hello was never handled");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Shutdown begins while the connection is stuck there: goodbye_all
+        // does not see it, and waits for it to say goodbye itself.
+        let srv = server.clone();
+        let shutdown = tokio::spawn(async move { srv.goodbye_all("upgrade in progress").await });
+        while !server.is_shutting_down() {
+            assert!(Instant::now() < deadline, "shutdown never began");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let reply = read_raw_frame(&mut client).await.unwrap().unwrap();
+        assert!(matches!(
+            decode::<HelloReply>(&reply).unwrap(),
+            HelloReply::Accepted(_)
+        ));
+        let goodbye = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(Some(frame)) = read_raw_frame(&mut client).await {
+                if let Ok(ServerMessage::Goodbye { reason }) = decode(&frame) {
+                    return Some(reason);
+                }
+            }
+            None
+        })
+        .await
+        .expect("connection neither said goodbye nor closed");
+        assert_eq!(goodbye.as_deref(), Some("upgrade in progress"));
+        shutdown.await.unwrap();
+        assert_eq!(*server.hellos_in_flight.borrow(), 0);
+        tokio::time::timeout(Duration::from_secs(10), conn_task)
+            .await
+            .expect("connection handler did not end")
+            .unwrap();
     }
 }
