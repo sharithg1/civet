@@ -262,8 +262,9 @@ impl Files {
             })
     }
 
-    /// Tabs and expanded folders follow `from` → `to`.
+    /// Tabs, edits and expanded folders follow `from` → `to`.
     fn moved(&mut self, host: &str, wt: &str, from: &str, to: &str, cx: &mut Context<Self>) {
+        self.move_buffers(host, wt, from, to, cx);
         self.store
             .update(cx, |s, cx| s.retarget_file_tabs(host, wt, from, to, cx));
         self.move_expanded(host, wt, from, Some(to), cx);

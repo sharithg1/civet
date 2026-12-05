@@ -46,11 +46,15 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     Layers,
     ListEnd,
     Lock,
+    // The file tab's Save button.
+    Save,
     Send,
     Server,
     SquarePen,
     Terminal,
     Trash,
+    // The file tab's conflict banner.
+    TriangleAlert,
     X,
     // Phase 5a: the Files tab, file view and Ports tab.
     ChevronsDownUp,

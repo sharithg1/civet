@@ -204,7 +204,7 @@ pub fn init(cx: &mut App) {
     }
     crate::theme::init(cx);
     crate::keymap::init(cx);
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| quit(cx));
     cx.on_action(|_: &About, cx| crate::views::about::open(cx));
     cx.on_action(|_: &CheckForUpdates, cx| {
         crate::views::about::open(cx);
@@ -217,6 +217,96 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// ⌘Q: quits, asking first while file tabs have unsaved edits.
+fn quit(cx: &mut App) {
+    let asked = ask_before_discarding(
+        "Quit with unsaved changes?",
+        "Quitting",
+        "Quit",
+        std::rc::Rc::new(|_, cx| cx.quit()),
+        cx,
+    );
+    if !asked {
+        cx.quit();
+    }
+}
+
+/// The main window's close button: closing it quits (the last window), so
+/// it asks first, like ⌘Q, while file tabs have unsaved edits.
+pub fn guard_window_close(window: &mut Window, cx: &App) {
+    window.on_window_should_close(cx, |_, cx| {
+        !ask_before_discarding(
+            "Close with unsaved changes?",
+            "Closing the window",
+            "Close",
+            std::rc::Rc::new(|window, _| window.remove_window()),
+            cx,
+        )
+    });
+}
+
+/// "Restart to Update" (the status bar's pill, About): installs the update
+/// and relaunches, which quits, so it asks first while file tabs have
+/// unsaved edits. The question shows in the main window, brought forward.
+pub fn restart_to_update(updates: &gpui::Entity<crate::models::updates::Updates>, cx: &mut App) {
+    let u = updates.clone();
+    let asked = ask_before_discarding(
+        "Restart with unsaved changes?",
+        "Restarting to update",
+        "Restart",
+        std::rc::Rc::new(move |_, cx| u.update(cx, |u, cx| u.restart_to_update(cx))),
+        cx,
+    );
+    if !asked {
+        updates.update(cx, |u, cx| u.restart_to_update(cx));
+        return;
+    }
+    let main = cx
+        .windows()
+        .into_iter()
+        .filter_map(|w| w.downcast::<Root>())
+        .find(|w| root_view(*w, cx).is_some());
+    if let Some(main) = main {
+        let _ = main.update(cx, |_, window, _| activate_window(window));
+    }
+}
+
+/// While file tabs have unsaved edits, asks whether `doing` (e.g.
+/// "Quitting") may discard them, with `then` behind the `label` button;
+/// returns whether it asked (false: nothing to lose, go ahead).
+fn ask_before_discarding(
+    title: &str,
+    doing: &str,
+    label: &str,
+    then: crate::models::layout::ConfirmCallback,
+    cx: &mut App,
+) -> bool {
+    let Some(state) = crate::app_state::AppState::try_global(cx).cloned() else {
+        return false;
+    };
+    let n = state.store.read(cx).dirty_files.len();
+    if n == 0 {
+        return false;
+    }
+    let what = if n == 1 {
+        "A file has".to_owned()
+    } else {
+        format!("{n} files have")
+    };
+    let req = crate::models::layout::ConfirmRequest {
+        title: title.into(),
+        body: format!("{what} changes that are not saved. {doing} discards them."),
+        confirm_label: label.into(),
+        on_confirm: then,
+        focus_cancel: true,
+        safe: false,
+    };
+    state
+        .layout
+        .update(cx, |l, cx| l.set_confirm(Some(req), cx));
+    true
 }
 
 /// The menu bar: Tauri's default menu with About / Check for Updates… at

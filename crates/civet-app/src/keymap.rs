@@ -95,6 +95,13 @@ pub fn bindings() -> Vec<KeyBinding> {
         b.push(KeyBinding::new(key, ActivateTab(i), ws));
     }
     b.extend(terminal());
+    // An editable file tab: ⌘S saves (the editor's own keys come from
+    // gpui-component's `Input` context).
+    b.push(KeyBinding::new(
+        "cmd-s",
+        SaveFile,
+        Some(crate::views::file_view::FILE_VIEW),
+    ));
     // Settings (Phase 6): ⌘F focuses its search.
     b.push(KeyBinding::new(
         "cmd-f",

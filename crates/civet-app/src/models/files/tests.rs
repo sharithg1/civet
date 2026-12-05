@@ -7,7 +7,10 @@ use std::rc::Rc;
 
 use civet_client::error::CmdError;
 use civet_client::hosts::DroppedFile;
-use civet_proto::{DirListing, FileEntry, FileKind, FileList, FileOp, FileOpResult, FilePreview};
+use civet_proto::{
+    DirListing, FileEntry, FileKind, FileList, FileOp, FileOpResult, FilePreview, FileSaveResult,
+    content_hash,
+};
 use futures::channel::oneshot;
 use gpui::{Entity, TestAppContext};
 
@@ -73,6 +76,10 @@ pub(crate) struct FakeState {
     /// Replies held back: the next `list_files` waits for the front one.
     holds: VecDeque<oneshot::Receiver<DirListing>>,
     pub uploads: Vec<(String, Vec<String>)>,
+    /// Files saved, in order.
+    pub saves: Vec<String>,
+    /// Files read as truncated (too big to preview whole).
+    pub truncated: BTreeSet<String>,
 }
 
 /// An in-memory worktree for every host and worktree.
@@ -321,15 +328,14 @@ impl FileSource for FakeFs {
     }
 
     fn read_file(&self, _: &str, _: &str, path: &str, _: u64) -> SourceFuture<FilePreview> {
-        let r = self
-            .0
-            .borrow()
+        let s = self.0.borrow();
+        let r = s
             .files
             .get(path)
             .map(|b| FilePreview {
                 size: b.len() as u64,
                 binary: b.contains('\0'),
-                truncated: false,
+                truncated: s.truncated.contains(path),
                 text: if b.contains('\0') {
                     String::new()
                 } else {
@@ -384,6 +390,29 @@ impl FileSource for FakeFs {
         let n = self.0.borrow().files.get(path).map(|b| b.len() as u64);
         Box::pin(async move { n.ok_or_else(|| err("notFound", "gone")) })
     }
+
+    fn save_file(
+        &self,
+        _: &str,
+        _: &str,
+        path: &str,
+        data: Vec<u8>,
+        expected: Option<String>,
+    ) -> SourceFuture<FileSaveResult> {
+        let mut s = self.0.borrow_mut();
+        let now = s.files.get(path).map(|b| content_hash(b.as_bytes()));
+        let r = if expected.is_some() && expected != now {
+            FileSaveResult::Changed { hash: now }
+        } else {
+            let hash = content_hash(&data);
+            let size = data.len() as u64;
+            s.files
+                .insert(path.to_owned(), String::from_utf8(data).expect("UTF-8"));
+            s.saves.push(path.to_owned());
+            FileSaveResult::Saved { hash, size }
+        };
+        Box::pin(async move { Ok(r) })
+    }
 }
 
 const H: &str = "h";
@@ -397,14 +426,13 @@ fn key() -> String {
 pub(crate) fn files_over(cx: &mut TestAppContext, fs: &FakeFs) -> (AppState, Entity<Files>) {
     let state = app(cx);
     let files = cx.update(|cx| {
-        cx.new(|_| {
-            Files::new(
-                Rc::new(fs.clone()),
-                state.prefs.clone(),
-                state.store.clone(),
-                state.toaster.clone(),
-            )
-        })
+        Files::new_entity(
+            Rc::new(fs.clone()),
+            state.prefs.clone(),
+            state.store.clone(),
+            state.toaster.clone(),
+            cx,
+        )
     });
     (state, files)
 }

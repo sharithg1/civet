@@ -1431,6 +1431,37 @@ impl HostManager {
         self.request_file_op(host_id, worktree, op).await
     }
 
+    /// `save_file`: replace a worktree file's contents unless it no longer
+    /// hashes to `expected` (`content_hash` of what the client read; None:
+    /// overwrite). A conflict is `FileSaveResult::Changed`, not an error.
+    /// `unsupported` before civetd [`civet_proto::SAVE_FILE_MIN_DAEMON_VERSION`].
+    pub async fn save_file(
+        &self,
+        host_id: &str,
+        worktree: WorktreeId,
+        path: String,
+        data: Vec<u8>,
+        expected: Option<String>,
+    ) -> Result<civet_proto::FileSaveResult, CmdError> {
+        self.check_daemon_version(host_id, civet_proto::SAVE_FILE_MIN_DAEMON_VERSION)?;
+        if data.len() > civet_proto::MAX_UPLOAD_BYTES {
+            return Err(CmdError::new(
+                "invalidArgument",
+                format!(
+                    "{path}: larger than {} MiB",
+                    civet_proto::MAX_UPLOAD_BYTES >> 20
+                ),
+            ));
+        }
+        let req = Request::SaveFile {
+            worktree,
+            path,
+            data,
+            expected,
+        };
+        expect_response!(self.request(host_id, req).await?, Response::FileSaved(r) => r)
+    }
+
     async fn request_file_op(
         &self,
         host_id: &str,

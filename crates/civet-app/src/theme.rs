@@ -151,7 +151,14 @@ pub fn init(cx: &mut App) {
 /// - Focused inputs and textareas show a 1 px `border-ring` (#599de7).
 ///   gpui-component adds a second, translucent ring outside the border;
 ///   with `focus_ring` off it keeps only the ring-coloured border.
+/// - The file editor (`EditorState`) sits on the work area's background,
+///   gutter included, like the read-only source view; gpui-component's
+///   dark editor is a near-black #0a0a0a.
 pub fn apply_overrides(theme: &mut gpui_component::Theme) {
+    let background = kit::theme::Palette::dark().background;
+    let editor = &mut std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
+    editor.editor_background = Some(background);
+    editor.editor_gutter_background = Some(background);
     let destructive = kit::theme::Palette::dark().destructive;
     let c = &mut theme.colors;
     c.button_danger = destructive;

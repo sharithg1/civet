@@ -1,10 +1,12 @@
 //! Changing a worktree's files (the desktop's Files tab): create, rename /
-//! move, copy, write, trash and restore ([`FileOp`]).
+//! move, copy, write, trash and restore ([`FileOp`]), and saving an edited
+//! file over its old contents ([`save`]).
 //!
 //! Path rules are those of [`crate::files`], plus: no path may name `.git`
 //! or anything in it (checked on the canonical path too, so a symlink to
 //! `.git` does not get around it), the worktree root itself cannot be moved
-//! or trashed, and nothing is ever overwritten (`AlreadyExists`). Parents
+//! or trashed, and nothing is ever overwritten (`AlreadyExists`) except by
+//! [`save`], which checks first that the file is what the client read. Parents
 //! are resolved canonically; the last component is not followed, so moving
 //! or trashing a symlink acts on the link.
 //!
@@ -19,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use civet_proto::{FileOp, FileOpResult, MAX_UPLOAD_BYTES};
+use civet_proto::{FileOp, FileOpResult, FileSaveResult, MAX_UPLOAD_BYTES, content_hash};
 use serde::{Deserialize, Serialize};
 
 use crate::SessionError;
@@ -126,6 +128,152 @@ fn apply_sync(scope: &Scope, trash: &Path, op: FileOp) -> Result<FileOpResult, S
         }
         FileOp::Restore { trash_id } => restore(scope, trash, &trash_id),
     }
+}
+
+/// [`civet_proto::Request::SaveFile`]: `data` becomes the contents of `rel`,
+/// unless `expected` is set and the file's current bytes don't hash to it
+/// (or it is gone): then nothing is written and the answer is
+/// [`FileSaveResult::Changed`]. Without `expected` a missing file is
+/// created. A symlink is followed to its file (inside the scope, not in
+/// `.git`). The check and the write are not atomic together.
+pub(crate) async fn save(
+    scope: Scope,
+    rel: String,
+    data: Vec<u8>,
+    expected: Option<String>,
+) -> Result<FileSaveResult, SessionError> {
+    blocking(move || save_sync(&scope, &rel, &data, expected.as_deref())).await
+}
+
+fn save_sync(
+    scope: &Scope,
+    rel: &str,
+    data: &[u8],
+    expected: Option<&str>,
+) -> Result<FileSaveResult, SessionError> {
+    if data.len() > MAX_UPLOAD_BYTES {
+        return Err(SessionError::InvalidArgument(format!(
+            "{rel:?} would be {} bytes; the limit is {MAX_UPLOAD_BYTES}",
+            data.len()
+        )));
+    }
+    let path = save_target(scope, rel)?;
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io(rel, e)),
+    };
+    if meta.as_ref().is_some_and(|m| !m.is_file()) {
+        return Err(SessionError::InvalidArgument(format!(
+            "{rel:?} is not a regular file"
+        )));
+    }
+    if let Some(want) = expected {
+        let now = match &meta {
+            Some(_) => Some(hash_nofollow(&path).map_err(|e| io(rel, e))?),
+            None => None,
+        };
+        if now.as_deref() != Some(want) {
+            return Ok(FileSaveResult::Changed { hash: now });
+        }
+    }
+    match meta {
+        Some(m) => replace_contents(&path, data, m.permissions()),
+        None => write_new(&path, data),
+    }
+    .map_err(|e| io(rel, e))?;
+    Ok(FileSaveResult::Saved {
+        hash: content_hash(data),
+        size: data.len() as u64,
+    })
+}
+
+/// Where a save of `rel` writes: [`target`], or, for a symlink, the file it
+/// leads to (which must be inside the scope and not in `.git`).
+fn save_target(scope: &Scope, rel: &str) -> Result<PathBuf, SessionError> {
+    let path = target(scope, rel)?;
+    let is_link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+    if !is_link {
+        return Ok(path);
+    }
+    let canon = resolve(scope, rel)?;
+    if scope
+        .inside(&canon)
+        .components()
+        .any(|c| is_git(c.as_os_str()))
+    {
+        return Err(SessionError::InvalidArgument(format!(
+            "{rel:?} leads into .git, which is off limits"
+        )));
+    }
+    Ok(canon)
+}
+
+/// [`content_hash`] of a regular file whose path has no final symlink,
+/// read in chunks: the file may have grown to any size since the client
+/// read it.
+fn hash_nofollow(path: &Path) -> std::io::Result<String> {
+    use sha2::Digest as _;
+    use std::io::Read;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// New contents for an existing file: written to a temporary file in the
+/// same directory (with the file's permission bits) that is then renamed
+/// over it, so a reader sees the old file or the new one, never half of
+/// either. Where the directory refuses new files, the file is rewritten in
+/// place.
+fn replace_contents(path: &Path, data: &[u8], perms: std::fs::Permissions) -> std::io::Result<()> {
+    use std::io::Write;
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::other("no file name"));
+    };
+    let tmp = dir.join(format!(
+        ".{}.civet-save-{}-{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp);
+    let mut f = match created {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?;
+            return f.write_all(data).and_then(|()| f.sync_all());
+        }
+        Err(e) => return Err(e),
+    };
+    let r = f
+        .write_all(data)
+        .and_then(|()| f.set_permissions(perms))
+        .and_then(|()| f.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
 }
 
 /// `rel` without `.` components or doubled slashes.
@@ -464,6 +612,22 @@ mod tests {
     fn normalizes_paths() {
         assert_eq!(normalize("./a//b/"), "a/b");
         assert_eq!(normalize("a"), "a");
+    }
+
+    #[test]
+    fn hashes_a_file_in_chunks_like_content_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        // Over one 64 KiB chunk, and not a multiple of it.
+        let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(hash_nofollow(&path).unwrap(), content_hash(&data));
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(hash_nofollow(&path).unwrap(), content_hash(b""));
+        // A final symlink is refused, as before.
+        let link = dir.path().join("l");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(hash_nofollow(&link).is_err());
     }
 
     #[test]

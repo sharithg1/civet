@@ -912,6 +912,53 @@ async fn file_ops_uploads_and_downloads() {
     .await
     .unwrap();
     assert!(root.join("in/assets/img/a.png").is_file());
+
+    // The file editor's save: from what was read, then a conflict once the
+    // file changed underneath (nothing written), then an overwrite.
+    use civet_proto::{FileSaveResult, content_hash};
+    let p = m
+        .read_file(h, wt.clone(), "in/one.txt".into(), 1 << 20)
+        .await
+        .unwrap();
+    let r = m
+        .save_file(
+            h,
+            wt.clone(),
+            "in/one.txt".into(),
+            b"2".to_vec(),
+            Some(content_hash(p.text.as_bytes())),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(r, FileSaveResult::Saved { size: 1, .. }), "{r:?}");
+    std::fs::write(root.join("in/one.txt"), "3").unwrap();
+    let r = m
+        .save_file(
+            h,
+            wt.clone(),
+            "in/one.txt".into(),
+            b"4".to_vec(),
+            Some(content_hash(b"2")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r,
+        FileSaveResult::Changed {
+            hash: Some(content_hash(b"3"))
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("in/one.txt")).unwrap(),
+        "3"
+    );
+    m.save_file(h, wt.clone(), "in/one.txt".into(), b"4".to_vec(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("in/one.txt")).unwrap(),
+        "4"
+    );
     m.disconnect_host(h).await.unwrap();
 }
 

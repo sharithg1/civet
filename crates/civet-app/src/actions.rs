@@ -55,6 +55,8 @@ actions!(
         Dismiss,
         /// ⌘F in Settings: the search field.
         FocusSettingsSearch,
+        /// ⌘S in a file tab: save the edited file to the host.
+        SaveFile,
     ]
 );
 

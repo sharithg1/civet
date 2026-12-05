@@ -1022,6 +1022,129 @@ async fn browse_worktree_files() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn save_worktree_files() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use civet_proto::{FileSaveResult, MAX_UPLOAD_BYTES, content_hash};
+    let f = fixture();
+    let repo_dir = make_repo(&f.root);
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::write(repo_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::set_permissions(
+        repo_dir.join("src/main.rs"),
+        std::fs::Permissions::from_mode(0o751),
+    )
+    .unwrap();
+    std::fs::write(f.root.join("secret"), "s").unwrap();
+    std::os::unix::fs::symlink(f.root.join("secret"), repo_dir.join("escape")).unwrap();
+    std::os::unix::fs::symlink("src/main.rs", repo_dir.join("link.rs")).unwrap();
+    std::os::unix::fs::symlink(".git/config", repo_dir.join("gitconfig")).unwrap();
+    let repo = f.mgr.add_repo(&repo_dir.to_string_lossy()).await.unwrap();
+    let wt = f.mgr.list_worktrees(&repo.id).await.unwrap()[0].id.clone();
+    let save = |path: &'static str, data: &str, expected: Option<String>| {
+        f.mgr
+            .save_file(&wt, path, data.as_bytes().to_vec(), expected)
+    };
+    let read = |p: &str| std::fs::read_to_string(repo_dir.join(p)).unwrap();
+    let hash = |s: &str| content_hash(s.as_bytes());
+
+    // A save from what is on disk goes through, keeping the file's mode.
+    let r = save(
+        "src/main.rs",
+        "fn main() { run() }\n",
+        Some(hash("fn main() {}\n")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r,
+        FileSaveResult::Saved {
+            hash: hash("fn main() { run() }\n"),
+            size: 20
+        }
+    );
+    assert_eq!(read("src/main.rs"), "fn main() { run() }\n");
+    let mode = std::fs::metadata(repo_dir.join("src/main.rs"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o751);
+    // No temporary file is left behind.
+    let names: Vec<String> = std::fs::read_dir(repo_dir.join("src"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["main.rs"]);
+
+    // Changed underneath (an agent edited it): refused with the new hash,
+    // nothing written.
+    std::fs::write(repo_dir.join("src/main.rs"), "// agent\n").unwrap();
+    let r = save("src/main.rs", "mine\n", Some(hash("fn main() { run() }\n")))
+        .await
+        .unwrap();
+    assert_eq!(
+        r,
+        FileSaveResult::Changed {
+            hash: Some(hash("// agent\n"))
+        }
+    );
+    assert_eq!(read("src/main.rs"), "// agent\n");
+    // The user chose to overwrite.
+    let r = save("src/main.rs", "mine\n", None).await.unwrap();
+    assert!(matches!(r, FileSaveResult::Saved { size: 5, .. }));
+    assert_eq!(read("src/main.rs"), "mine\n");
+
+    // Deleted underneath: Changed without a hash; overwriting recreates it.
+    std::fs::remove_file(repo_dir.join("README")).unwrap();
+    let r = save("README", "hello\n", Some(hash("hi\n"))).await.unwrap();
+    assert_eq!(r, FileSaveResult::Changed { hash: None });
+    assert!(!repo_dir.join("README").exists());
+    save("README", "hello\n", None).await.unwrap();
+    assert_eq!(read("README"), "hello\n");
+
+    // A symlink inside the worktree saves its file and stays a link.
+    let r = save("link.rs", "linked\n", Some(hash("mine\n")))
+        .await
+        .unwrap();
+    assert!(matches!(r, FileSaveResult::Saved { .. }));
+    assert_eq!(read("src/main.rs"), "linked\n");
+    assert!(
+        std::fs::symlink_metadata(repo_dir.join("link.rs"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Off limits: outside the worktree (also through a link), .git (also
+    // through a link), directories, missing directories, too big.
+    for (path, data) in [
+        ("../secret", "x"),
+        ("escape", "x"),
+        (".git/config", "x"),
+        ("gitconfig", "x"),
+        ("src", "x"),
+        ("nowhere/new.rs", "x"),
+        ("", "x"),
+    ] {
+        let r = save(path, data, None).await;
+        assert!(
+            matches!(
+                r,
+                Err(SessionError::InvalidArgument(_) | SessionError::NotFound(_))
+            ),
+            "{path}: {r:?}"
+        );
+    }
+    let r = f
+        .mgr
+        .save_file(&wt, "big", vec![b'a'; MAX_UPLOAD_BYTES + 1], None)
+        .await;
+    assert!(matches!(r, Err(SessionError::InvalidArgument(_))), "{r:?}");
+    assert_eq!(std::fs::read_to_string(f.root.join("secret")).unwrap(), "s");
+    assert!(!repo_dir.join("big").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn change_worktree_files() {
     use civet_proto::{FileOp, MAX_UPLOAD_BYTES};
     let f = fixture();

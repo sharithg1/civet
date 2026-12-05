@@ -1166,6 +1166,19 @@ impl SessionManager {
         crate::fileops::apply(scope, trash, op).await
     }
 
+    /// Replace a worktree file's contents unless it changed since the
+    /// client read it (see [`crate::fileops::save`]).
+    pub async fn save_file(
+        &self,
+        worktree: &WorktreeId,
+        path: &str,
+        data: Vec<u8>,
+        expected: Option<String>,
+    ) -> Result<civet_proto::FileSaveResult, SessionError> {
+        let scope = self.file_scope(worktree).await?;
+        crate::fileops::save(scope, path.to_owned(), data, expected).await
+    }
+
     /// Every tracked and untracked, not ignored file of a worktree (every
     /// file of a folder project).
     pub async fn list_all_files(
