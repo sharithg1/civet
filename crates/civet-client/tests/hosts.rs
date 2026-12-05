@@ -1413,14 +1413,15 @@ async fn ports_are_watched_and_forwards_survive_a_daemon_restart() {
     })
     .await;
 
-    // Stopping closes the local listener.
+    // Stopping closes the local listener. It aborts the accept task, which
+    // drops the listener when a worker next polls it, so under load the port
+    // can still accept for a moment after stop_forward returns: wait for it.
     m.stop_forward(h, port).unwrap();
     assert_eq!(m.stop_forward(h, port).unwrap_err().code, "notFound");
-    assert!(
-        tokio::net::TcpStream::connect(("127.0.0.1", fwd.local_port))
-            .await
-            .is_err()
-    );
+    eventually("listener closed", || {
+        std::net::TcpStream::connect(("127.0.0.1", fwd.local_port)).is_err()
+    })
+    .await;
     m.disconnect_host(h).await.unwrap();
     daemon.shutdown("test done").await;
 }
