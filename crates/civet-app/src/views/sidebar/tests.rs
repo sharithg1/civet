@@ -814,3 +814,32 @@ fn disabled_menu_rows_are_drawn_at_half_opacity() {
     assert_eq!(menus::disabled_opacity(item("Clear label").disabled), 0.5);
     assert_eq!(menus::disabled_opacity(item("Archive").disabled), 1.);
 }
+
+#[gpui::test]
+fn a_rows_tooltip_waits_for_the_pointer_to_rest(cx: &mut TestAppContext) {
+    let _state = seeded(cx);
+    let (_view, vcx) = open(cx);
+    let wait = |vcx: &mut VisualTestContext, ms: u64| {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(ms));
+        draw(vcx);
+    };
+    let row = bounds(vcx, "wt:main").unwrap();
+    // Moving down the row: past GPUI's 500 ms, still no bubble.
+    for i in 0..10 {
+        let at = point(row.left() + px(20. + i as f32 * 8.), row.center().y);
+        vcx.simulate_mouse_move(at, None, Modifiers::none());
+        wait(vcx, 200);
+        assert!(bounds(vcx, "tooltip").is_none(), "no tooltip while moving");
+    }
+    // Resting: it shows.
+    wait(vcx, 800);
+    assert!(bounds(vcx, "tooltip").is_some(), "the tooltip once at rest");
+    // Off the row: gone, and the next row's waits again.
+    let other = bounds(vcx, "wt:smain").unwrap();
+    vcx.simulate_mouse_move(other.center(), None, Modifiers::none());
+    wait(vcx, 600);
+    assert!(bounds(vcx, "tooltip").is_none());
+    wait(vcx, 800);
+    assert!(bounds(vcx, "tooltip").is_some());
+}

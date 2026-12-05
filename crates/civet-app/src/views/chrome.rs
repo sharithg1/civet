@@ -10,7 +10,7 @@ use civet_client::events::HostState;
 use civet_transport::TransportKind;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -373,6 +373,15 @@ const TIP_LINE: f32 = 18.;
 /// A pointer-anchored tooltip (no trigger bounds, HTML `title=`) sits
 /// below the cursor, as the native one does.
 const POINTER_DY: f32 = 18.;
+/// HTML `title=` in the old (WebView) app: macOS shows the native tooltip
+/// only once the pointer has rested on the element for about a second, so
+/// passing over rows and labels shows nothing. GPUI opens a tooltip 500 ms
+/// after the pointer enters, moving or not, so ours then waits until the
+/// pointer has been still this long.
+pub const TITLE_REST: Duration = Duration::from_millis(700);
+/// How often a `title=` tooltip that is still waiting for the pointer to
+/// rest looks at it again.
+const REST_POLL: Duration = Duration::from_millis(100);
 
 /// Which side of the trigger the bubble is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,6 +475,20 @@ struct TooltipView {
     /// The pointer when the tooltip opened: GPUI paints a tooltip's root
     /// one pixel right of and below it.
     pointer: Point<Pixels>,
+    /// A pointer tooltip (`title=`) waiting for the pointer to rest
+    /// ([`TITLE_REST`]); None once it shows, and for `.tip()`.
+    rest: Option<Rest>,
+    /// Where a pointer tooltip's bubble goes: below the pointer where it
+    /// came to rest.
+    shown_at: Point<Pixels>,
+}
+
+/// Where the pointer was last seen, since when, and whether a re-check is
+/// already scheduled.
+struct Rest {
+    at: Point<Pixels>,
+    since: Instant,
+    polling: bool,
 }
 
 impl TooltipView {
@@ -503,8 +526,49 @@ impl TooltipView {
     }
 }
 
+impl TooltipView {
+    /// Whether a pointer tooltip may show yet: the pointer hasn't moved
+    /// for [`TITLE_REST`]. Until then the view draws nothing and looks
+    /// again shortly; GPUI still hides it when the pointer leaves.
+    fn rested(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(rest) = self.rest.as_mut() else {
+            return true;
+        };
+        let now = cx.background_executor().now();
+        let at = window.mouse_position();
+        if at != rest.at {
+            rest.at = at;
+            rest.since = now;
+        }
+        let waited = now.saturating_duration_since(rest.since);
+        if waited >= TITLE_REST {
+            self.shown_at = at;
+            self.rest = None;
+            return true;
+        }
+        if !rest.polling {
+            rest.polling = true;
+            let wait = (TITLE_REST - waited).min(REST_POLL);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(r) = v.rest.as_mut() {
+                        r.polling = false;
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        false
+    }
+}
+
 impl Render for TooltipView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.rested(window, cx) {
+            return div().size_0().into_any_element();
+        }
         let p = cx.palette();
         let (bg, fg) = (p.body, p.background);
         let bubble = self.bubble_size(window);
@@ -515,7 +579,7 @@ impl Render for TooltipView {
             .and_then(|(a, side)| Some((a.get()?, *side)));
         let place = match anchor {
             Some((anchor, side)) => place_tooltip(anchor, side, bubble, viewport),
-            None => place_at_pointer(self.pointer, bubble, viewport),
+            None => place_at_pointer(self.shown_at, bubble, viewport),
         };
         let origin = self.pointer + point(px(1.), px(1.));
         let b = place.bubble;
@@ -547,34 +611,47 @@ impl Render for TooltipView {
                     .child(SharedString::from(l.to_owned()))
             })
             .collect();
-        div().size_0().child(
-            div()
-                .absolute()
-                .left(b.origin.x - origin.x)
-                .top(b.origin.y - origin.y)
-                .w(b.size.width)
-                .h(b.size.height)
-                .px(px(TIP_PAD_X))
-                .py(px(TIP_PAD_Y))
-                .rounded(kit::theme::radius::MD)
-                .bg(bg)
-                .text_color(fg)
-                .font_family(crate::theme::UI_FONT)
-                .text_size(kit::theme::text::XS)
-                .line_height(px(TIP_LINE))
-                .font_weight(gpui::FontWeight::NORMAL)
-                .children(lines)
-                .children(arrow),
-        )
+        div()
+            .size_0()
+            .child(
+                div()
+                    .debug_selector(|| "tooltip".into())
+                    .absolute()
+                    .left(b.origin.x - origin.x)
+                    .top(b.origin.y - origin.y)
+                    .w(b.size.width)
+                    .h(b.size.height)
+                    .px(px(TIP_PAD_X))
+                    .py(px(TIP_PAD_Y))
+                    .rounded(kit::theme::radius::MD)
+                    .bg(bg)
+                    .text_color(fg)
+                    .font_family(crate::theme::UI_FONT)
+                    .text_size(kit::theme::text::XS)
+                    .line_height(px(TIP_LINE))
+                    .font_weight(gpui::FontWeight::NORMAL)
+                    .children(lines)
+                    .children(arrow),
+            )
+            .into_any_element()
     }
 }
 
 fn tooltip_with(text: SharedString, anchor: Option<(Anchor, TipSide)>) -> TooltipBuilder {
     Box::new(move |window, cx| {
+        let pointer = window.mouse_position();
         let view = TooltipView {
             text: text.clone(),
+            // `.tip()` (tooltip.tsx) opens on its own delay; only the
+            // `title=` ones wait for the pointer to rest.
+            rest: anchor.is_none().then(|| Rest {
+                at: pointer,
+                since: cx.background_executor().now(),
+                polling: false,
+            }),
             anchor: anchor.clone(),
-            pointer: window.mouse_position(),
+            pointer,
+            shown_at: pointer,
         };
         cx.new(|_| view).into()
     })
@@ -582,7 +659,8 @@ fn tooltip_with(text: SharedString, anchor: Option<(Anchor, TipSide)>) -> Toolti
 
 /// A tooltip builder for `.tooltip(…)`: tooltip.tsx's light bubble, below
 /// the pointer, as the native tooltip of an HTML `title=` is (a builder
-/// can't know its trigger's bounds). Use [`TooltipExt::tip`] for the TS's
+/// can't know its trigger's bounds), and like it only once the pointer
+/// rests on the element ([`TITLE_REST`]). Use [`TooltipExt::tip`] for the TS's
 /// `Tooltip` / `IconButton` tooltips, centred on the trigger with an arrow.
 pub fn tooltip(text: impl Into<SharedString>) -> TooltipBuilder {
     tooltip_with(text.into(), None)
