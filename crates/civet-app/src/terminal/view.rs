@@ -32,7 +32,7 @@ use gpui::{
 use super::element::{Geometry, GeometryCell, Padding, SliderLook, TerminalElement};
 use super::events::Toast;
 use super::keys::{self, KeyModes};
-use super::links::{FileResolver, Link, LinkTarget, link_at};
+use super::links::{FileResolver, Link, LinkTarget, link_at, pending_path_at};
 use super::options::{
     ALT_CLICK_MOVE_CURSOR_TIME, CURSOR_BLINK_IDLE, CURSOR_BLINK_INTERVAL, FAST_SCROLL_SENSITIVITY,
     FIND_REFRESH_DELAY, RESIZE_DEBOUNCE, SCROLL_SENSITIVITY,
@@ -308,9 +308,13 @@ pub struct TerminalView {
     /// that changes the screen (an agent's spinner) and scrolling look
     /// again there, so a resting pointer keeps its link.
     link_pointer: Option<gpui::Point<Pixels>>,
-    /// A [`link_modifier`] press on a link while the program reports the
-    /// mouse: the release over it opens it, and neither goes to the program.
-    link_press: Option<Link>,
+    /// A [`link_modifier`] press on a link (or on a path the host is still
+    /// being asked about) while the program reports the mouse: Civet's, so
+    /// neither it nor its release goes to the program.
+    link_press: bool,
+    /// Where such a click was released on a path the host hadn't answered
+    /// for yet: it opens once the answer says it is a file.
+    link_click_pending: Option<gpui::Point<Pixels>>,
     resolver: FileResolver,
     /// The pane's starting directory: relative file links resolve there.
     cwd: Option<String>,
@@ -377,7 +381,8 @@ impl TerminalView {
             find_refresh: None,
             hover_link: None,
             link_pointer: None,
-            link_press: None,
+            link_press: false,
+            link_click_pending: None,
             resolver: FileResolver::default(),
             cwd: None,
             file_links: true,
@@ -967,10 +972,14 @@ impl TerminalView {
             // ⌘-click on a link opens it even though the program has the
             // mouse (Claude Code's fullscreen mode), as iTerm2 and Ghostty do.
             if ev.button == MouseButton::Left && link_modifier(&ev.modifiers) {
+                self.link_click_pending = None;
                 self.update_hover_link(ev.position, cx);
                 let p = self.buffer_point(ev.position);
-                if let Some(link) = self.hover_link.clone().filter(|l| l.contains(p)) {
-                    self.link_press = Some(link);
+                let on_link = self.hover_link.as_ref().is_some_and(|l| l.contains(p));
+                // A path seen for the first time is asked about just now:
+                // it may be a file, so the click waits for the answer.
+                if on_link || pending_path_at(&self.screen, p, &self.resolver) {
+                    self.link_press = true;
                     return;
                 }
             }
@@ -1058,7 +1067,7 @@ impl TerminalView {
             return;
         }
         let mode = self.screen.modes().mouse;
-        if self.link_press.is_some() {
+        if self.link_press {
             return;
         }
         if self.reports_mouse(&ev.modifiers) {
@@ -1093,9 +1102,16 @@ impl TerminalView {
             self.update_slider(cx);
             return;
         }
-        if let Some(link) = self.link_press.take() {
-            if ev.button == MouseButton::Left && link.contains(self.buffer_point(ev.position)) {
-                self.activate(link, ev.position, cx);
+        if self.link_press {
+            self.link_press = false;
+            if ev.button == MouseButton::Left {
+                self.update_hover_link(ev.position, cx);
+                let p = self.buffer_point(ev.position);
+                if let Some(link) = self.hover_link.clone().filter(|l| l.contains(p)) {
+                    self.activate(link, ev.position, cx);
+                } else if pending_path_at(&self.screen, p, &self.resolver) {
+                    self.link_click_pending = Some(ev.position);
+                }
             }
             return;
         }
@@ -1227,6 +1243,17 @@ impl TerminalView {
                         let (link, _) = link_at(&view.screen, p, &view.resolver, Instant::now());
                         view.set_hover_link(link, cx);
                     }
+                    // A ⌘-click that came before the answer opens it now.
+                    if let Some(pos) = view.link_click_pending {
+                        let p = view.buffer_point(pos);
+                        if !pending_path_at(&view.screen, p, &view.resolver) {
+                            view.link_click_pending = None;
+                            let now = Instant::now();
+                            if let (Some(link), _) = link_at(&view.screen, p, &view.resolver, now) {
+                                view.activate(link, pos, cx);
+                            }
+                        }
+                    }
                 });
             })
             .detach();
@@ -1242,8 +1269,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.hovered || self.screen.modes().mouse == MouseMode::Off || self.link_press.is_some()
-        {
+        if !self.hovered || self.screen.modes().mouse == MouseMode::Off || self.link_press {
             return;
         }
         let pos = window.mouse_position();

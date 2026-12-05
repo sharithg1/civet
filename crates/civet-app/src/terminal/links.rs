@@ -187,6 +187,18 @@ pub fn link_at(
     (found, ask)
 }
 
+/// Whether `p` is on a printed path the host hasn't answered for yet (it
+/// was asked about for the first time).
+pub fn pending_path_at(screen: &Screen, p: Point, resolver: &FileResolver) -> bool {
+    let lc = screen.line_cells(p.line);
+    find_path_candidates(&lc.text).iter().any(|c| {
+        let (start, end) = (lc.cols[c.start], lc.ends[c.end - 1]);
+        p.col >= start
+            && p.col <= end
+            && matches!(resolver.cache.get(&c.path), Some((_, Resolved::Pending)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use civet_client::records::{RecordHeader, RecordKind, encode};

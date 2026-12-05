@@ -745,6 +745,18 @@ fn cmd_click_opens_a_link_while_the_program_reports_the_mouse(cx: &mut TestAppCo
     assert!(hovered(&mut h));
     h.click(at, cmd);
     assert_eq!(opened(&h), 1);
+    // A path seen for the first time: the click waits for the host's answer.
+    h.io.files.borrow_mut().insert(
+        "src/app.rs".into(),
+        HostFile {
+            path: "/w/src/app.rs".into(),
+            size: 2048,
+        },
+    );
+    h.show(b"\r\nerror at src/app.rs:12");
+    let path = h.cell(1., 12.);
+    h.click(path, cmd);
+    assert!(h.vcx.update(|_, cx| pane.read(cx).file_menu_open()));
     // Off the link, ⌘-click still goes to the program.
     let off = h.cell(0., 1.);
     h.click(off, cmd);
