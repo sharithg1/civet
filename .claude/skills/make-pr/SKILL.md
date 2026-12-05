@@ -30,6 +30,7 @@ Run only the groups that match what changed, and fix failures before going on:
 | Rust behaviour | `cargo nextest run -p <crate> --all-features --locked` for each crate you changed (`cargo test -p <crate>` if nextest is missing) |
 | daemon, session, transport or protocol behaviour, or the e2e tests themselves | also the e2e tests that cover it: `cargo nextest run -p civetd --test e2e <filter>` and/or `-p civet-e2e <filter>` |
 | versions | `scripts/check-version.sh` |
+| dependencies (`Cargo.toml` / `Cargo.lock`) | `cargo deny --locked check licenses` (`deny.toml`; replace a GPL / LGPL / AGPL dependency, never widen the allow list) |
 
 Don't run the whole workspace's tests (`--workspace`) locally: CI runs the
 full suite on macOS and Linux for every PR, and the e2e tests make it slow.
