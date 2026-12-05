@@ -734,17 +734,49 @@ fn cmd_click_opens_a_link_while_the_program_reports_the_mouse(cx: &mut TestAppCo
             .filter(|e| matches!(e, TerminalEvent::OpenUrl(_)))
             .count()
     };
+    // What the program received since \`from\`.
+    let sent_since = |h: &Harness<'_>, from: usize| h.io.sent_text()[from..].to_owned();
     // A plain hover and click go to the program.
     h.click(at, Modifiers::none());
     assert!(!hovered(&mut h));
     assert_eq!(opened(&h), 0);
-    // With ⌘ held the link shows and a click opens it.
+    assert_eq!(h.io.sent_text(), "\x1b[<0;9;1M\x1b[<0;9;1m");
+    // With ⌘ held the link shows and a click opens it; the program gets
+    // nothing.
     let cmd = Modifiers::command();
     h.vcx.simulate_mouse_move(at, None, cmd);
     h.vcx.run_until_parked();
     assert!(hovered(&mut h));
+    let n = h.io.sent_text().len();
     h.click(at, cmd);
     assert_eq!(opened(&h), 1);
+    assert_eq!(sent_since(&h, n), "");
+    // A double click opens it once.
+    h.vcx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: cmd,
+        click_count: 2,
+        first_mouse: false,
+    });
+    h.vcx.simulate_mouse_up(at, MouseButton::Left, cmd);
+    h.vcx.run_until_parked();
+    assert_eq!(opened(&h), 1);
+    assert_eq!(sent_since(&h, n), "");
+    // A press released outside the pane leaves nothing behind: the next
+    // plain click reaches the program whole.
+    h.vcx.simulate_mouse_down(at, MouseButton::Left, cmd);
+    let outside = h.cell(0., 1.);
+    h.vcx.simulate_mouse_move(outside, None, Modifiers::none());
+    h.click(at, Modifiers::none());
+    assert_eq!(opened(&h), 1);
+    assert_eq!(sent_since(&h, n), "\x1b[<0;9;1M\x1b[<0;9;1m");
+    // Off the link, ⌘-click goes to the program.
+    let n = h.io.sent_text().len();
+    let off = h.cell(0., 1.);
+    h.click(off, cmd);
+    assert_eq!(opened(&h), 1);
+    assert_eq!(sent_since(&h, n), "\x1b[<0;2;1M\x1b[<0;2;1m");
     // A path seen for the first time: the click waits for the host's answer.
     h.io.files.borrow_mut().insert(
         "src/app.rs".into(),
@@ -754,11 +786,9 @@ fn cmd_click_opens_a_link_while_the_program_reports_the_mouse(cx: &mut TestAppCo
         },
     );
     h.show(b"\r\nerror at src/app.rs:12");
+    let n = h.io.sent_text().len();
     let path = h.cell(1., 12.);
     h.click(path, cmd);
     assert!(h.vcx.update(|_, cx| pane.read(cx).file_menu_open()));
-    // Off the link, ⌘-click still goes to the program.
-    let off = h.cell(0., 1.);
-    h.click(off, cmd);
-    assert_eq!(opened(&h), 1);
+    assert_eq!(sent_since(&h, n), "");
 }
