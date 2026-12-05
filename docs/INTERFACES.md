@@ -1218,6 +1218,10 @@ impl SessionManager {
     /// trash lives in `<state_dir>/trash`.
     pub async fn file_op(&self, worktree: &WorktreeId, op: FileOp)
         -> Result<FileOpResult, SessionError>;
+    /// Replace a file's contents unless it no longer hashes to `expected`
+    /// (see the "Saving files" protocol row).
+    pub async fn save_file(&self, worktree: &WorktreeId, path: &str, data: Vec<u8>,
+        expected: Option<String>) -> Result<FileSaveResult, SessionError>;
     /// Subdirectories of any host directory, git repositories flagged
     /// (see the "Folder completion" protocol row).
     pub async fn list_dirs(&self, path: &str) -> Result<HostDirListing, SessionError>;

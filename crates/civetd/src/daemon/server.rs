@@ -614,6 +614,15 @@ impl Server {
             Request::FileOp { worktree, op } => {
                 s.file_op(&worktree, op).await.map(Response::FileOpDone)
             }
+            Request::SaveFile {
+                worktree,
+                path,
+                data,
+                expected,
+            } => s
+                .save_file(&worktree, &path, data, expected)
+                .await
+                .map(Response::FileSaved),
             Request::ReadFileChunk {
                 worktree,
                 path,

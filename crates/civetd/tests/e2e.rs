@@ -919,6 +919,119 @@ async fn file_ops_round_trip() {
     daemon.shutdown("test done").await;
 }
 
+/// Saving an edited file over the wire: a save from what is on disk, a
+/// conflict when the file changed underneath (nothing written), an
+/// overwrite, and the error codes for paths off limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn save_file_round_trip() {
+    use civet_proto::{ErrorCode, FileSaveResult, content_hash};
+    let (daemon, dir) = start_daemon().await;
+    let info = daemon.info().clone();
+    let repo = dir.path().join("proj");
+    std::fs::create_dir(&repo).unwrap();
+    let ok = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    std::fs::write(repo.join("notes.md"), "# Notes\n").unwrap();
+    let sock = tokio::net::UnixStream::connect(daemon.socket_path())
+        .await
+        .unwrap();
+    let mut c = Raw::new(
+        civet_transport::connect_stream(sock, hello(&info, ClientId::generate().unwrap()), vec![])
+            .await
+            .unwrap(),
+    );
+    let Response::Repo(r) = c
+        .request(Request::AddRepo {
+            path: repo.display().to_string(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("AddRepo")
+    };
+    let Response::Worktrees(w) = c
+        .request(Request::ListWorktrees { repo: r.id })
+        .await
+        .unwrap()
+    else {
+        panic!("ListWorktrees")
+    };
+    let worktree = w[0].id.clone();
+    let save = |path: &str, data: &str, expected: Option<&str>| Request::SaveFile {
+        worktree: worktree.clone(),
+        path: path.into(),
+        data: data.as_bytes().to_vec(),
+        expected: expected.map(|e| content_hash(e.as_bytes())),
+    };
+    let read = || std::fs::read_to_string(repo.join("notes.md")).unwrap();
+
+    // What ReadFile showed is still on disk: saved.
+    let Response::FilePreview(p) = c
+        .request(Request::ReadFile {
+            worktree: worktree.clone(),
+            path: "notes.md".into(),
+            max_bytes: 1 << 20,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("ReadFile")
+    };
+    let resp = c
+        .request(save("notes.md", "# Notes\n\n- one\n", Some(&p.text)))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp,
+        Response::FileSaved(FileSaveResult::Saved {
+            hash: content_hash(b"# Notes\n\n- one\n"),
+            size: 15,
+        })
+    );
+    assert_eq!(read(), "# Notes\n\n- one\n");
+
+    // An agent changed it since: refused, nothing written.
+    std::fs::write(repo.join("notes.md"), "# Agent\n").unwrap();
+    let resp = c
+        .request(save("notes.md", "# Mine\n", Some("# Notes\n\n- one\n")))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp,
+        Response::FileSaved(FileSaveResult::Changed {
+            hash: Some(content_hash(b"# Agent\n")),
+        })
+    );
+    assert_eq!(read(), "# Agent\n");
+    // Overwrite anyway.
+    let resp = c.request(save("notes.md", "# Mine\n", None)).await.unwrap();
+    assert!(
+        matches!(
+            resp,
+            Response::FileSaved(FileSaveResult::Saved { size: 7, .. })
+        ),
+        "{resp:?}"
+    );
+    assert_eq!(read(), "# Mine\n");
+
+    for (path, code) in [
+        (".git/config", ErrorCode::InvalidArgument),
+        ("../outside", ErrorCode::InvalidArgument),
+        ("missing/dir.txt", ErrorCode::NotFound),
+    ] {
+        let err = c.request(save(path, "x", None)).await.unwrap_err();
+        assert_eq!(err.code, code, "{path}: {err:?}");
+    }
+    c.conn.close().await;
+    daemon.shutdown("test done").await;
+}
+
 /// Folder projects over the wire: AddRepo still refuses a plain folder,
 /// AddProject registers it, ListRepos (old clients) leaves it out, its one
 /// worktree browses files, and git / panes in it are Unsupported.
