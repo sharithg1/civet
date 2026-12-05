@@ -26,6 +26,9 @@ use crate::logic::terminal_paths::{find_path_candidates, find_urls};
 pub const FILE_LINK_TTL: Duration = Duration::from_secs(5);
 /// file-links.ts `MAX_CACHED`.
 pub const MAX_CACHED: usize = 500;
+/// How long a link click on a path waits for the host's answer; a later
+/// answer opens nothing (the user has moved on).
+pub const LINK_CLICK_WAIT: Duration = Duration::from_secs(2);
 
 /// What a link opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +115,12 @@ impl FileResolver {
         true
     }
 
+    /// Whether `path` was asked about and has no answer yet (a first ask:
+    /// asking again keeps the last answer).
+    pub fn is_pending(&self, path: &str) -> bool {
+        matches!(self.cache.get(path), Some((_, Resolved::Pending)))
+    }
+
     /// The host's answer for `path`.
     pub fn finish(&mut self, path: &str, file: Option<HostFile>) {
         if let Some((_, r)) = self.cache.get_mut(path) {
@@ -185,6 +194,15 @@ pub fn link_at(
         }
     }
     (found, ask)
+}
+
+/// The printed path (a file or not) at `p`, if any.
+pub fn path_at(screen: &Screen, p: Point) -> Option<String> {
+    let lc = screen.line_cells(p.line);
+    find_path_candidates(&lc.text)
+        .into_iter()
+        .find(|c| p.col >= lc.cols[c.start] && p.col <= lc.ends[c.end - 1])
+        .map(|c| c.path)
 }
 
 #[cfg(test)]

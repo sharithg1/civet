@@ -23,16 +23,16 @@ use civet_term::{CursorShape, MouseMode};
 use futures::StreamExt as _;
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollDelta,
-    ScrollEvent, StatefulInteractiveElement as _, Styled, Subscription, Task, UTF16Selection,
-    Window, actions, div, px,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement as _,
+    Styled, Subscription, Task, UTF16Selection, Window, actions, div, px,
 };
 
 use super::element::{Geometry, GeometryCell, Padding, SliderLook, TerminalElement};
 use super::events::Toast;
 use super::keys::{self, KeyModes};
-use super::links::{FileResolver, Link, LinkTarget, link_at};
+use super::links::{FileResolver, LINK_CLICK_WAIT, Link, LinkTarget, link_at, path_at};
 use super::options::{
     ALT_CLICK_MOVE_CURSOR_TIME, CURSOR_BLINK_IDLE, CURSOR_BLINK_INTERVAL, FAST_SCROLL_SENSITIVITY,
     FIND_REFRESH_DELAY, RESIZE_DEBOUNCE, SCROLL_SENSITIVITY,
@@ -267,6 +267,26 @@ pub fn cursor_move_keys(
     out
 }
 
+/// A [`link_modifier`] press while the program reports the mouse
+/// ([`TerminalView::link_press`]).
+struct LinkPress {
+    /// The link pressed on, or None for a path not answered for yet.
+    link: Option<Link>,
+    /// The path pressed on when it had no answer yet.
+    path: Option<String>,
+    /// The first click of a series: a double click opens nothing again.
+    first: bool,
+}
+
+/// A link click waiting for the host's answer about `path`, printed at
+/// `cell` (buffer rows keep their numbers as output scrolls).
+struct PendingLinkClick {
+    path: String,
+    cell: CellPoint,
+    position: gpui::Point<Pixels>,
+    deadline: Instant,
+}
+
 /// A left press on the grid, for ⌥-click and link activation on release.
 #[derive(Debug, Clone)]
 struct Press {
@@ -308,6 +328,13 @@ pub struct TerminalView {
     /// that changes the screen (an agent's spinner) and scrolling look
     /// again there, so a resting pointer keeps its link.
     link_pointer: Option<gpui::Point<Pixels>>,
+    /// A [`link_modifier`] left press on a link (or on a path the host is
+    /// still being asked about) while the program reports the mouse: Civet's,
+    /// so neither it nor its left release goes to the program.
+    link_press: Option<LinkPress>,
+    /// Such a click released on a path the host hadn't answered for yet: it
+    /// opens once the answer says it is a file, if that comes soon enough.
+    link_click_pending: Option<PendingLinkClick>,
     resolver: FileResolver,
     /// The pane's starting directory: relative file links resolve there.
     cwd: Option<String>,
@@ -374,6 +401,8 @@ impl TerminalView {
             find_refresh: None,
             hover_link: None,
             link_pointer: None,
+            link_press: None,
+            link_click_pending: None,
             resolver: FileResolver::default(),
             cwd: None,
             file_links: true,
@@ -954,12 +983,39 @@ impl TerminalView {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        // A new press ends any link click before it (its release may have
+        // been outside the pane, where no mouse up reaches this view).
+        self.link_click_pending = None;
+        if ev.button == MouseButton::Left {
+            self.link_press = None;
+        }
         let g = self.geometry.get();
         if ev.button == MouseButton::Left && g.in_scrollbar(ev.position) {
             self.start_slider_drag(ev.position, cx);
             return;
         }
         if self.reports_mouse(&ev.modifiers) {
+            // ⌘-click on a link opens it even though the program has the
+            // mouse (Claude Code's fullscreen mode), as iTerm2 and Ghostty do.
+            if ev.button == MouseButton::Left && link_modifier(&ev.modifiers) {
+                self.update_hover_link(ev.position, cx);
+                let p = self.buffer_point(ev.position);
+                let link = self.hover_link.clone().filter(|l| l.contains(p));
+                // A path seen for the first time is asked about just now:
+                // it may be a file, so the click waits for the answer.
+                let path = match link {
+                    Some(_) => None,
+                    None => path_at(&self.screen, p).filter(|path| self.resolver.is_pending(path)),
+                };
+                if link.is_some() || path.is_some() {
+                    self.link_press = Some(LinkPress {
+                        link,
+                        path,
+                        first: ev.click_count <= 1,
+                    });
+                    return;
+                }
+            }
             let (row, col) = self.cell_at(ev.position);
             let button = match ev.button {
                 MouseButton::Left => 0,
@@ -1044,6 +1100,13 @@ impl TerminalView {
             return;
         }
         let mode = self.screen.modes().mouse;
+        if self.link_press.is_some() {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                return;
+            }
+            // Released outside the pane.
+            self.link_press = None;
+        }
         if self.reports_mouse(&ev.modifiers) {
             let dragging = ev.pressed_button.is_some() && mode == MouseMode::Drag;
             if mode == MouseMode::Motion || dragging {
@@ -1057,7 +1120,11 @@ impl TerminalView {
                 let bytes = self.mouse_report(32 + button, true, row, col, &ev.modifiers);
                 self.send(bytes, cx);
             }
-            self.clear_hover_link(cx);
+            if link_modifier(&ev.modifiers) && ev.pressed_button.is_none() {
+                self.update_hover_link(ev.position, cx);
+            } else {
+                self.clear_hover_link(cx);
+            }
             return;
         }
         if ev.pressed_button.is_none() && !self.geometry.get().in_scrollbar(ev.position) {
@@ -1070,6 +1137,12 @@ impl TerminalView {
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.slider_drag.take().is_some() {
             self.update_slider(cx);
+            return;
+        }
+        if ev.button == MouseButton::Left
+            && let Some(press) = self.link_press.take()
+        {
+            self.link_release(press, ev.position, cx);
             return;
         }
         let press = self.press.take();
@@ -1137,6 +1210,61 @@ impl TerminalView {
         self.send(bytes, cx);
     }
 
+    /// The left release of a [`LinkPress`]: a single click opens the link
+    /// it was pressed on, or waits for the host's answer about the path.
+    fn link_release(
+        &mut self,
+        press: LinkPress,
+        position: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !press.first {
+            return;
+        }
+        let p = self.buffer_point(position);
+        if let Some(link) = press.link {
+            if link.contains(p) {
+                self.activate(link, position, cx);
+            }
+            return;
+        }
+        let Some(path) = press.path else { return };
+        if path_at(&self.screen, p).as_ref() != Some(&path) {
+            return;
+        }
+        self.link_click_pending = Some(PendingLinkClick {
+            path,
+            cell: p,
+            position,
+            deadline: Instant::now() + LINK_CLICK_WAIT,
+        });
+        // The answer may have come between the press and the release.
+        if !self
+            .link_click_pending
+            .as_ref()
+            .is_some_and(|c| self.resolver.is_pending(&c.path))
+        {
+            self.finish_link_click(cx);
+        }
+    }
+
+    /// The host answered about a pending link click's path: it opens if the
+    /// path is a file, still printed where it was clicked, and the answer
+    /// came in time.
+    fn finish_link_click(&mut self, cx: &mut Context<Self>) {
+        let Some(c) = self.link_click_pending.take() else {
+            return;
+        };
+        if Instant::now() > c.deadline || path_at(&self.screen, c.cell).as_ref() != Some(&c.path) {
+            return;
+        }
+        if let (Some(link), _) = link_at(&self.screen, c.cell, &self.resolver, Instant::now())
+            && matches!(link.target, LinkTarget::File { .. })
+        {
+            self.activate(link, c.position, cx);
+        }
+    }
+
     fn activate(&mut self, link: Link, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
         match link.target {
             LinkTarget::Url(url) => cx.emit(ViewEvent::OpenUrl(url)),
@@ -1200,9 +1328,41 @@ impl TerminalView {
                         let (link, _) = link_at(&view.screen, p, &view.resolver, Instant::now());
                         view.set_hover_link(link, cx);
                     }
+                    // A ⌘-click that came before the answer opens it now.
+                    if view
+                        .link_click_pending
+                        .as_ref()
+                        .is_some_and(|c| c.path == path)
+                    {
+                        view.finish_link_click(cx);
+                    }
                 });
             })
             .detach();
+        }
+    }
+
+    /// While the program reports the mouse, links show only with
+    /// [`link_modifier`] held: pressing or releasing it shows or hides the
+    /// one under a resting pointer.
+    fn on_modifiers_changed(
+        &mut self,
+        ev: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.hovered || self.screen.modes().mouse == MouseMode::Off || self.link_press.is_some()
+        {
+            return;
+        }
+        let pos = window.mouse_position();
+        if self.geometry.get().in_scrollbar(pos) {
+            return;
+        }
+        if self.reports_mouse(&ev.modifiers) && !link_modifier(&ev.modifiers) {
+            self.clear_hover_link(cx);
+        } else {
+            self.update_hover_link(pos, cx);
         }
     }
 
@@ -1210,6 +1370,8 @@ impl TerminalView {
         self.hovered = *hovered;
         if !*hovered {
             self.clear_hover_link(cx);
+            self.link_press = None;
+            self.link_click_pending = None;
         }
         self.update_slider(cx);
     }
@@ -1499,7 +1661,18 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_hover(cx.listener(Self::on_hover))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .child(element)
+    }
+}
+
+/// The modifier that reaches links while the program reports the mouse:
+/// ⌘ on macOS, Ctrl elsewhere.
+fn link_modifier(m: &Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        m.platform
+    } else {
+        m.control
     }
 }
 

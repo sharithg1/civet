@@ -715,3 +715,80 @@ fn tab_reaches_the_program_inside_the_root(cx: &mut TestAppContext) {
     assert_eq!(io.sent_text(), "git ch\t\x1b[Z");
     assert!(vcx.update(|window, _| terminal.is_focused(window)));
 }
+
+#[gpui::test]
+fn cmd_click_opens_a_link_while_the_program_reports_the_mouse(cx: &mut TestAppContext) {
+    let mut h = open_pane(cx);
+    // Claude Code's fullscreen mode: button tracking, SGR encoding.
+    h.show(b"\x1b[?1002h\x1b[?1006hsee https://example.com/x now");
+    let at = h.cell(0., 8.);
+    let pane = h.pane.clone();
+    let hovered = |h: &mut Harness<'_>| {
+        h.vcx
+            .update(|_, cx| pane.read(cx).terminal().read(cx).hover_link.is_some())
+    };
+    let opened = |h: &Harness<'_>| {
+        h.events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, TerminalEvent::OpenUrl(_)))
+            .count()
+    };
+    // What the program received since \`from\`.
+    let sent_since = |h: &Harness<'_>, from: usize| h.io.sent_text()[from..].to_owned();
+    // A plain hover and click go to the program.
+    h.click(at, Modifiers::none());
+    assert!(!hovered(&mut h));
+    assert_eq!(opened(&h), 0);
+    assert_eq!(h.io.sent_text(), "\x1b[<0;9;1M\x1b[<0;9;1m");
+    // With ⌘ held the link shows and a click opens it; the program gets
+    // nothing.
+    let cmd = Modifiers::command();
+    h.vcx.simulate_mouse_move(at, None, cmd);
+    h.vcx.run_until_parked();
+    assert!(hovered(&mut h));
+    let n = h.io.sent_text().len();
+    h.click(at, cmd);
+    assert_eq!(opened(&h), 1);
+    assert_eq!(sent_since(&h, n), "");
+    // A double click opens it once.
+    h.vcx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: cmd,
+        click_count: 2,
+        first_mouse: false,
+    });
+    h.vcx.simulate_mouse_up(at, MouseButton::Left, cmd);
+    h.vcx.run_until_parked();
+    assert_eq!(opened(&h), 1);
+    assert_eq!(sent_since(&h, n), "");
+    // A press released outside the pane leaves nothing behind: the next
+    // plain click reaches the program whole.
+    h.vcx.simulate_mouse_down(at, MouseButton::Left, cmd);
+    let outside = h.cell(0., 1.);
+    h.vcx.simulate_mouse_move(outside, None, Modifiers::none());
+    h.click(at, Modifiers::none());
+    assert_eq!(opened(&h), 1);
+    assert_eq!(sent_since(&h, n), "\x1b[<0;9;1M\x1b[<0;9;1m");
+    // Off the link, ⌘-click goes to the program.
+    let n = h.io.sent_text().len();
+    let off = h.cell(0., 1.);
+    h.click(off, cmd);
+    assert_eq!(opened(&h), 1);
+    assert_eq!(sent_since(&h, n), "\x1b[<0;2;1M\x1b[<0;2;1m");
+    // A path seen for the first time: the click waits for the host's answer.
+    h.io.files.borrow_mut().insert(
+        "src/app.rs".into(),
+        HostFile {
+            path: "/w/src/app.rs".into(),
+            size: 2048,
+        },
+    );
+    h.show(b"\r\nerror at src/app.rs:12");
+    let n = h.io.sent_text().len();
+    let path = h.cell(1., 12.);
+    h.click(path, cmd);
+    assert!(h.vcx.update(|_, cx| pane.read(cx).file_menu_open()));
+    assert_eq!(sent_since(&h, n), "");
+}
