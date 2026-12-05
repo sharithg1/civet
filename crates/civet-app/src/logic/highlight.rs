@@ -4,6 +4,10 @@
 //! (gpui-component's `highlighter`, features in Cargo.toml) and
 //! [`GithubDark`] maps their capture names onto the same theme's colours.
 //!
+//! The file editor highlights as it is typed in through [`EditorHighlighter`]
+//! (gpui-component's editor asks it for styled runs; it reparses
+//! incrementally on every edit), with the same grammars and colours.
+//!
 //! Language ids stay Shiki's (`typescript`, `shellscript`…): the file and
 //! fence names map to them exactly as in the TS, then [`grammar_for`] picks
 //! the tree-sitter grammar. Shiki languages without a tree-sitter grammar
@@ -11,10 +15,17 @@
 //! grammar ([`grammar_for`]).
 
 use std::ops::Range;
+use std::rc::Rc;
 
-use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, StrikethroughStyle, UnderlineStyle, px};
+use gpui::{
+    Context, FontStyle, FontWeight, HighlightStyle, Hsla, SharedString, StrikethroughStyle,
+    UnderlineStyle, Window, px,
+};
 use gpui_component::highlighter::{LanguageRegistry, SyntaxHighlighter};
-use gpui_component::input::{HighlightStyleResolver, Rope};
+use gpui_component::input::{
+    EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter,
+    InputHighlighterFactory, Rope, RopeExt as _,
+};
 use kit::theme::hex;
 
 /// Text longer than this (characters) stays plain: tokenizing is slow and
@@ -478,6 +489,135 @@ pub fn highlight_runs(text: &str, lang: &str) -> Option<Vec<(Range<usize>, Highl
         })
         .collect();
     Some(runs)
+}
+
+/// Fills the gaps between `runs` (ordered, within `range`) with the
+/// theme's foreground, so they cover `range`; TOML keys outside table
+/// headers stay plain (see [`highlight_runs`]).
+fn cover(
+    text: &Rope,
+    grammar: &str,
+    range: &Range<usize>,
+    runs: Vec<(Range<usize>, HighlightStyle)>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let fg = plain_style();
+    let mut out = Vec::with_capacity(runs.len() * 2 + 1);
+    let mut at = range.start;
+    for (r, mut style) in runs {
+        let r = r.start.max(at)..r.end.min(range.end);
+        if r.is_empty() {
+            continue;
+        }
+        if r.start > at {
+            out.push((at..r.start, fg));
+        }
+        style.color.get_or_insert(colors::foreground());
+        if grammar == "toml" && style.color == Some(colors::entity()) {
+            let start = text.line_start_offset(text.offset_to_point(r.start).row);
+            let header = text
+                .chars_at(start)
+                .find(|c| !c.is_whitespace() || *c == '\n')
+                .is_some_and(|c| c == '[');
+            if !header {
+                style.color = Some(colors::foreground());
+            }
+        }
+        at = r.end;
+        out.push((r, style));
+    }
+    if at < range.end {
+        out.push((at..range.end, fg));
+    }
+    out
+}
+
+/// The file editor's highlighter: gpui-component's tree-sitter
+/// [`SyntaxHighlighter`] for the Shiki language's grammar, reparsed
+/// incrementally on each edit, its captures resolved with [`GithubDark`]
+/// (not the editor theme's resolver, so an edited file looks like a read
+/// one). Folding is off.
+pub struct EditorHighlighter {
+    lang: &'static str,
+    grammar: &'static str,
+    inner: SyntaxHighlighter,
+}
+
+impl std::fmt::Debug for EditorHighlighter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EditorHighlighter")
+            .field("lang", &self.lang)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EditorHighlighter {
+    /// The highlighter for Shiki language `lang`, None without a grammar.
+    pub fn new(lang: &str) -> Option<Self> {
+        let lang = LANGUAGES.iter().find(|l| **l == lang).copied()?;
+        let grammar = grammar_for(lang)?;
+        patch_grammars();
+        Some(Self {
+            lang,
+            grammar,
+            inner: SyntaxHighlighter::new(grammar),
+        })
+    }
+
+    /// The factory to install on a file's [`EditorState`] (its language is
+    /// the Shiki id). Text over [`MAX_HIGHLIGHT_CHARS`] stays plain, as in
+    /// a read-only tab: the editor asks once, when it first lays out.
+    pub fn factory(chars: usize) -> InputHighlighterFactory {
+        Rc::new(move |lang| {
+            if chars > MAX_HIGHLIGHT_CHARS {
+                return None;
+            }
+            Self::new(lang).map(|h| Box::new(h) as Box<dyn InputHighlighter>)
+        })
+    }
+}
+
+fn tree_sitter_edit(e: InputEdit) -> tree_sitter::InputEdit {
+    let point = |p: gpui_component::input::Point| tree_sitter::Point::new(p.row, p.column);
+    tree_sitter::InputEdit {
+        start_byte: e.start_byte,
+        old_end_byte: e.old_end_byte,
+        new_end_byte: e.new_end_byte,
+        start_position: point(e.start_position),
+        old_end_position: point(e.old_end_position),
+        new_end_position: point(e.new_end_position),
+    }
+}
+
+impl InputHighlighter for EditorHighlighter {
+    fn language(&self) -> SharedString {
+        SharedString::new_static(self.lang)
+    }
+
+    fn update(
+        &mut self,
+        edit: Option<InputEdit>,
+        text: &Rope,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<EditorState>,
+    ) {
+        // Files here are at most 256 KB: an unbounded incremental parse is
+        // a few milliseconds.
+        self.inner.update(edit.map(tree_sitter_edit), text, None);
+    }
+
+    fn styles(
+        &self,
+        range: &Range<usize>,
+        _: &dyn HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let runs = self.inner.styles(range, &GithubDark::new(self.lang));
+        cover(self.inner.text(), self.grammar, range, runs)
+    }
+
+    fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
+        Vec::new()
+    }
 }
 
 /// Whether byte `at` is on a line that opens with `[` (a TOML / INI table
