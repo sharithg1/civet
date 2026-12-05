@@ -887,6 +887,28 @@ fn closing_a_tab_with_edits_asks_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn closing_the_window_with_edits_asks_first(cx: &mut TestAppContext) {
+    let (state, _fs, _) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    can_save(&state, vcx);
+    let view = open_file(&state, &root, "Cargo.toml", vcx);
+    // Nothing to lose: the window just closes.
+    assert!(vcx.simulate_close());
+    vcx.update(|_, cx| assert!(state.layout.read(cx).confirm.is_none()));
+
+    type_at(&view, 0, "x", vcx);
+    assert!(!vcx.simulate_close());
+    let req = vcx
+        .update(|_, cx| state.layout.read(cx).confirm.clone())
+        .expect("asks first");
+    assert_eq!(req.title, "Close with unsaved changes?");
+    assert_eq!(req.confirm_label, "Close");
+    vcx.update(|window, cx| (req.on_confirm)(window, cx));
+    vcx.run_until_parked();
+    assert!(cx.update(|cx| cx.windows().is_empty()));
+}
+
+#[gpui::test]
 fn markdown_edits_in_the_source_and_the_preview_follows(cx: &mut TestAppContext) {
     let (state, _fs, _) = env(cx, Vec::new());
     let (root, vcx) = open_root(cx);

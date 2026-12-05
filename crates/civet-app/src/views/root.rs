@@ -80,6 +80,7 @@ impl std::fmt::Debug for RootView {
 impl RootView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = AppState::global(cx).clone();
+        crate::app::guard_window_close(window, cx);
         let toaster = state.toaster.clone();
         let subs = vec![
             cx.observe(&state.layout, |_, _, cx| cx.notify()),

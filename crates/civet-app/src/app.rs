@@ -221,12 +221,48 @@ pub fn init(cx: &mut App) {
 
 /// ⌘Q: quits, asking first while file tabs have unsaved edits.
 fn quit(cx: &mut App) {
+    let asked = ask_before_discarding(
+        "Quit with unsaved changes?",
+        "Quitting",
+        "Quit",
+        std::rc::Rc::new(|_, cx| cx.quit()),
+        cx,
+    );
+    if !asked {
+        cx.quit();
+    }
+}
+
+/// The main window's close button: closing it quits (the last window), so
+/// it asks first, like ⌘Q, while file tabs have unsaved edits.
+pub fn guard_window_close(window: &mut Window, cx: &App) {
+    window.on_window_should_close(cx, |_, cx| {
+        !ask_before_discarding(
+            "Close with unsaved changes?",
+            "Closing the window",
+            "Close",
+            std::rc::Rc::new(|window, _| window.remove_window()),
+            cx,
+        )
+    });
+}
+
+/// While file tabs have unsaved edits, asks whether `doing` (e.g.
+/// "Quitting") may discard them, with `then` behind the `label` button;
+/// returns whether it asked (false: nothing to lose, go ahead).
+fn ask_before_discarding(
+    title: &str,
+    doing: &str,
+    label: &str,
+    then: crate::models::layout::ConfirmCallback,
+    cx: &mut App,
+) -> bool {
     let Some(state) = crate::app_state::AppState::try_global(cx).cloned() else {
-        return cx.quit();
+        return false;
     };
     let n = state.store.read(cx).dirty_files.len();
     if n == 0 {
-        return cx.quit();
+        return false;
     }
     let what = if n == 1 {
         "A file has".to_owned()
@@ -234,16 +270,17 @@ fn quit(cx: &mut App) {
         format!("{n} files have")
     };
     let req = crate::models::layout::ConfirmRequest {
-        title: "Quit with unsaved changes?".into(),
-        body: format!("{what} changes that are not saved. Quitting discards them."),
-        confirm_label: "Quit".into(),
-        on_confirm: std::rc::Rc::new(|_, cx| cx.quit()),
+        title: title.into(),
+        body: format!("{what} changes that are not saved. {doing} discards them."),
+        confirm_label: label.into(),
+        on_confirm: then,
         focus_cancel: true,
         safe: false,
     };
     state
         .layout
         .update(cx, |l, cx| l.set_confirm(Some(req), cx));
+    true
 }
 
 /// The menu bar: Tauri's default menu with About / Check for Updates… at
