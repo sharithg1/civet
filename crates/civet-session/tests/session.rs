@@ -1804,14 +1804,20 @@ async fn status_from_osc() {
 async fn status_from_hook_file_disables_heuristics() {
     let f = fixture_with(Duration::from_millis(300));
     let mut events = f.mgr.subscribe_events();
-    let mut r = sh(
-        "sleep 0.2; printf 'needs_input\\nAllow Bash?\\n' > \"$CIVET_STATUS_FILE\"; sleep 0.5; printf '{\"status\":\"running\"}' > \"$CIVET_STATUS_FILE\"; printf '%0200d\\n' 0; sleep 30",
-    );
+    // The hook file is polled, so the script holds `needs_input` until the
+    // test has seen it (a fixed sleep can be shorter than a poll gap on a
+    // loaded machine) and only then reports `running`.
+    let go = f.root.join("go");
+    let mut r = sh(&format!(
+        "sleep 0.2; printf 'needs_input\\nAllow Bash?\\n' > \"$CIVET_STATUS_FILE\"; while [ ! -e '{}' ]; do sleep 0.05; done; printf '{{\"status\":\"running\"}}' > \"$CIVET_STATUS_FILE\"; printf '%0200d\\n' 0; sleep 30",
+        go.display()
+    ));
     r.agent = Some("fake".into());
     let info = f.mgr.spawn_pane(r).await.unwrap();
     let s = wait_status(&mut events, info.id, AgentStatus::NeedsInput).await;
     assert_eq!(s.source, AgentStatusSource::Hook);
     assert_eq!(s.message.as_deref(), Some("Allow Bash?"));
+    std::fs::write(&go, b"").unwrap();
     let s = wait_status(&mut events, info.id, AgentStatus::Running).await;
     assert_eq!(s.source, AgentStatusSource::Hook);
     // The idle heuristic (300 ms) must not fire for a hooked pane.
