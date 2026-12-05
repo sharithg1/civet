@@ -1187,8 +1187,23 @@ async fn graceful_shutdown_sends_goodbye() {
 
     assert!(!paths.daemon_json().exists());
     assert!(!paths.socket().exists());
-    // Lock released: a new daemon can start in the same dir.
-    let again = Daemon::start(opts(dir.path())).await.unwrap();
+    // Lock released: a new daemon can start in the same dir. A pane being
+    // spawned concurrently by another test (fork + exec) can briefly hold a
+    // copy of the lock fd until its exec closes it (O_CLOEXEC), so retry
+    // like bootstrap does instead of expecting the lock free immediately.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let again = loop {
+        match Daemon::start(opts(dir.path())).await {
+            Ok(d) => break d,
+            Err(e)
+                if e.downcast_ref::<ExitError>().map(|e| e.code) == Some(3)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("restart after shutdown: {e:#}"),
+        }
+    };
     assert_ne!(again.info().session_key, info.session_key);
     again.shutdown("test done").await;
     let _ = events;
