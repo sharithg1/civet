@@ -23,10 +23,10 @@ use civet_term::{CursorShape, MouseMode};
 use futures::StreamExt as _;
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollDelta,
-    ScrollEvent, StatefulInteractiveElement as _, Styled, Subscription, Task, UTF16Selection,
-    Window, actions, div, px,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement as _,
+    Styled, Subscription, Task, UTF16Selection, Window, actions, div, px,
 };
 
 use super::element::{Geometry, GeometryCell, Padding, SliderLook, TerminalElement};
@@ -308,6 +308,9 @@ pub struct TerminalView {
     /// that changes the screen (an agent's spinner) and scrolling look
     /// again there, so a resting pointer keeps its link.
     link_pointer: Option<gpui::Point<Pixels>>,
+    /// A [`link_modifier`] press on a link while the program reports the
+    /// mouse: the release over it opens it, and neither goes to the program.
+    link_press: Option<Link>,
     resolver: FileResolver,
     /// The pane's starting directory: relative file links resolve there.
     cwd: Option<String>,
@@ -374,6 +377,7 @@ impl TerminalView {
             find_refresh: None,
             hover_link: None,
             link_pointer: None,
+            link_press: None,
             resolver: FileResolver::default(),
             cwd: None,
             file_links: true,
@@ -960,6 +964,16 @@ impl TerminalView {
             return;
         }
         if self.reports_mouse(&ev.modifiers) {
+            // ⌘-click on a link opens it even though the program has the
+            // mouse (Claude Code's fullscreen mode), as iTerm2 and Ghostty do.
+            if ev.button == MouseButton::Left && link_modifier(&ev.modifiers) {
+                self.update_hover_link(ev.position, cx);
+                let p = self.buffer_point(ev.position);
+                if let Some(link) = self.hover_link.clone().filter(|l| l.contains(p)) {
+                    self.link_press = Some(link);
+                    return;
+                }
+            }
             let (row, col) = self.cell_at(ev.position);
             let button = match ev.button {
                 MouseButton::Left => 0,
@@ -1044,6 +1058,9 @@ impl TerminalView {
             return;
         }
         let mode = self.screen.modes().mouse;
+        if self.link_press.is_some() {
+            return;
+        }
         if self.reports_mouse(&ev.modifiers) {
             let dragging = ev.pressed_button.is_some() && mode == MouseMode::Drag;
             if mode == MouseMode::Motion || dragging {
@@ -1057,7 +1074,11 @@ impl TerminalView {
                 let bytes = self.mouse_report(32 + button, true, row, col, &ev.modifiers);
                 self.send(bytes, cx);
             }
-            self.clear_hover_link(cx);
+            if link_modifier(&ev.modifiers) && ev.pressed_button.is_none() {
+                self.update_hover_link(ev.position, cx);
+            } else {
+                self.clear_hover_link(cx);
+            }
             return;
         }
         if ev.pressed_button.is_none() && !self.geometry.get().in_scrollbar(ev.position) {
@@ -1070,6 +1091,12 @@ impl TerminalView {
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.slider_drag.take().is_some() {
             self.update_slider(cx);
+            return;
+        }
+        if let Some(link) = self.link_press.take() {
+            if ev.button == MouseButton::Left && link.contains(self.buffer_point(ev.position)) {
+                self.activate(link, ev.position, cx);
+            }
             return;
         }
         let press = self.press.take();
@@ -1203,6 +1230,30 @@ impl TerminalView {
                 });
             })
             .detach();
+        }
+    }
+
+    /// While the program reports the mouse, links show only with
+    /// [`link_modifier`] held: pressing or releasing it shows or hides the
+    /// one under a resting pointer.
+    fn on_modifiers_changed(
+        &mut self,
+        ev: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.hovered || self.screen.modes().mouse == MouseMode::Off || self.link_press.is_some()
+        {
+            return;
+        }
+        let pos = window.mouse_position();
+        if self.geometry.get().in_scrollbar(pos) {
+            return;
+        }
+        if self.reports_mouse(&ev.modifiers) && !link_modifier(&ev.modifiers) {
+            self.clear_hover_link(cx);
+        } else {
+            self.update_hover_link(pos, cx);
         }
     }
 
@@ -1499,7 +1550,18 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_hover(cx.listener(Self::on_hover))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .child(element)
+    }
+}
+
+/// The modifier that reaches links while the program reports the mouse:
+/// ⌘ on macOS, Ctrl elsewhere.
+fn link_modifier(m: &Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        m.platform
+    } else {
+        m.control
     }
 }
 

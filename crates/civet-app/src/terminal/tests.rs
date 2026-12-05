@@ -715,3 +715,38 @@ fn tab_reaches_the_program_inside_the_root(cx: &mut TestAppContext) {
     assert_eq!(io.sent_text(), "git ch\t\x1b[Z");
     assert!(vcx.update(|window, _| terminal.is_focused(window)));
 }
+
+#[gpui::test]
+fn cmd_click_opens_a_link_while_the_program_reports_the_mouse(cx: &mut TestAppContext) {
+    let mut h = open_pane(cx);
+    // Claude Code's fullscreen mode: button tracking, SGR encoding.
+    h.show(b"\x1b[?1002h\x1b[?1006hsee https://example.com/x now");
+    let at = h.cell(0., 8.);
+    let pane = h.pane.clone();
+    let hovered = |h: &mut Harness<'_>| {
+        h.vcx
+            .update(|_, cx| pane.read(cx).terminal().read(cx).hover_link.is_some())
+    };
+    let opened = |h: &Harness<'_>| {
+        h.events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, TerminalEvent::OpenUrl(_)))
+            .count()
+    };
+    // A plain hover and click go to the program.
+    h.click(at, Modifiers::none());
+    assert!(!hovered(&mut h));
+    assert_eq!(opened(&h), 0);
+    // With ⌘ held the link shows and a click opens it.
+    let cmd = Modifiers::command();
+    h.vcx.simulate_mouse_move(at, None, cmd);
+    h.vcx.run_until_parked();
+    assert!(hovered(&mut h));
+    h.click(at, cmd);
+    assert_eq!(opened(&h), 1);
+    // Off the link, ⌘-click still goes to the program.
+    let off = h.cell(0., 1.);
+    h.click(off, cmd);
+    assert_eq!(opened(&h), 1);
+}
