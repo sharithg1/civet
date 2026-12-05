@@ -204,7 +204,7 @@ pub fn init(cx: &mut App) {
     }
     crate::theme::init(cx);
     crate::keymap::init(cx);
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| quit(cx));
     cx.on_action(|_: &About, cx| crate::views::about::open(cx));
     cx.on_action(|_: &CheckForUpdates, cx| {
         crate::views::about::open(cx);
@@ -217,6 +217,33 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// ⌘Q: quits, asking first while file tabs have unsaved edits.
+fn quit(cx: &mut App) {
+    let Some(state) = crate::app_state::AppState::try_global(cx).cloned() else {
+        return cx.quit();
+    };
+    let n = state.store.read(cx).dirty_files.len();
+    if n == 0 {
+        return cx.quit();
+    }
+    let what = if n == 1 {
+        "A file has".to_owned()
+    } else {
+        format!("{n} files have")
+    };
+    let req = crate::models::layout::ConfirmRequest {
+        title: "Quit with unsaved changes?".into(),
+        body: format!("{what} changes that are not saved. Quitting discards them."),
+        confirm_label: "Quit".into(),
+        on_confirm: std::rc::Rc::new(|_, cx| cx.quit()),
+        focus_cancel: true,
+        safe: false,
+    };
+    state
+        .layout
+        .update(cx, |l, cx| l.set_confirm(Some(req), cx));
 }
 
 /// The menu bar: Tauri's default menu with About / Check for Updates… at

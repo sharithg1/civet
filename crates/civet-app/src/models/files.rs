@@ -2,7 +2,8 @@
 //! tree loaded one level at a time (`list_files`), the flat file list for
 //! quick-open (`list_all_files`) and the contents of files open in tabs
 //! (`read_file`, see `views::file_view`). File management (fileops.ts) is
-//! in [`super::fileops`], on the same entity.
+//! in [`super::fileops`], editing file tabs in [`editing`], on the same
+//! entity.
 //!
 //! - Expanded directories persist per worktree in the prefs
 //!   (`expandedDirs`, by wsKey); listings are a cache that
@@ -25,15 +26,19 @@ use std::rc::Rc;
 use civet_client::error::CmdError;
 use civet_client::hosts::DroppedFile;
 use civet_proto::{
-    DirListing, FileEntry, FileKind, FileList, FileOp, FileOpResult, FilePreview, WorktreeId,
+    DirListing, FileEntry, FileKind, FileList, FileOp, FileOpResult, FilePreview, FileSaveResult,
+    WorktreeId,
 };
 use gpui::{App, AppContext as _, Context, Entity, Task};
 
 use super::fileops::FileClip;
+
+pub mod editing;
 use super::prefs::Prefs;
 use super::store::{Store, ws_key};
 use super::toasts::Toaster;
 use crate::client::Client;
+pub use editing::{Conflict, FileBuffer, ReadOnly};
 
 /// Preview size cap (the daemon allows up to 1 MiB).
 pub const PREVIEW_BYTES: u64 = 256 * 1024;
@@ -94,6 +99,16 @@ pub trait FileSource {
     ) -> SourceFuture<Vec<DroppedFile>>;
     /// Saves a worktree file to `dest` on this Mac; the bytes written.
     fn download_file(&self, host: &str, wt: &str, path: &str, dest: String) -> SourceFuture<u64>;
+    /// Replaces a worktree file's contents unless it no longer hashes to
+    /// `expected` (the file editor's save).
+    fn save_file(
+        &self,
+        host: &str,
+        wt: &str,
+        path: &str,
+        data: Vec<u8>,
+        expected: Option<String>,
+    ) -> SourceFuture<FileSaveResult>;
 }
 
 impl FileSource for Client {
@@ -137,6 +152,18 @@ impl FileSource for Client {
     fn download_file(&self, host: &str, wt: &str, path: &str, dest: String) -> SourceFuture<u64> {
         let (h, w, p) = (host.to_owned(), WorktreeId::from(wt), path.to_owned());
         Box::pin(self.call(move |m| async move { m.download_file(&h, w, p, dest).await }))
+    }
+
+    fn save_file(
+        &self,
+        host: &str,
+        wt: &str,
+        path: &str,
+        data: Vec<u8>,
+        expected: Option<String>,
+    ) -> SourceFuture<FileSaveResult> {
+        let (h, w, p) = (host.to_owned(), WorktreeId::from(wt), path.to_owned());
+        Box::pin(self.call(move |m| async move { m.save_file(&h, w, p, data, expected).await }))
     }
 }
 
@@ -257,6 +284,8 @@ pub struct Files {
     pub pending_line: HashMap<String, u32>,
     /// Entries cut or copied, waiting for a paste (`useFileClipboard`).
     pub clip: Option<FileClip>,
+    /// [`file_key`] → a file being edited (see [`editing`]).
+    pub buffers: HashMap<String, FileBuffer>,
     latest: HashMap<String, u64>,
     seq: u64,
 }
@@ -289,6 +318,7 @@ impl Files {
             pending_anchor: HashMap::new(),
             pending_line: HashMap::new(),
             clip: None,
+            buffers: HashMap::new(),
             latest: HashMap::new(),
             seq: 0,
         }
@@ -301,7 +331,14 @@ impl Files {
         toaster: Toaster,
         cx: &mut App,
     ) -> Entity<Self> {
-        cx.new(|_| Self::new(source, prefs, store, toaster))
+        cx.new(|cx| {
+            // Edits go with their tab.
+            cx.observe(&store, |f: &mut Self, store, cx| {
+                f.prune_buffers(&store, cx)
+            })
+            .detach();
+            Self::new(source, prefs, store, toaster)
+        })
     }
 
     /// The daemon calls go here.

@@ -2,7 +2,7 @@
 //! file tabs, the Ports tab) over an in-memory worktree ([`FakeFs`]) and
 //! fake forwards ([`FakePorts`]), clicking the drawn elements; and one live
 //! run against the in-process daemon: list a worktree's files, open its
-//! README.
+//! README, edit and save a file.
 
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -16,13 +16,16 @@ use gpui::{
     TestAppContext, VisualTestContext, px, size,
 };
 
+use gpui_component::input::{EditorState, Position};
+
 use super::file_view::FileView;
 use super::files_tab::{Editing, FilesTab, MenuTarget};
 use super::right_panel::RightPanel;
 use crate::app_state::AppState;
 use crate::client::Client;
+use crate::models::files::editing::SAVE_FILE_MIN_DAEMON_VERSION;
 use crate::models::files::tests::FakeFs;
-use crate::models::files::{Files, file_key};
+use crate::models::files::{Conflict, Files, file_key};
 use crate::models::ports::Ports;
 use crate::models::ports::tests::{FakePorts, port};
 use crate::models::prefs::{PrefValues, Prefs, RightTab};
@@ -45,14 +48,13 @@ fn env(cx: &mut TestAppContext, ports: Vec<ListeningPort>) -> (AppState, FakeFs,
     let fake = FakePorts::default();
     fake.0.borrow_mut().ports = ports;
     cx.update(|cx| {
-        state.files = cx.new(|_| {
-            Files::new(
-                Rc::new(fs.clone()),
-                state.prefs.clone(),
-                state.store.clone(),
-                state.toaster.clone(),
-            )
-        });
+        state.files = Files::new_entity(
+            Rc::new(fs.clone()),
+            state.prefs.clone(),
+            state.store.clone(),
+            state.toaster.clone(),
+            cx,
+        );
         state.ports = Ports::new_entity(
             Rc::new(fake.clone()),
             state.store.clone(),
@@ -600,6 +602,308 @@ fn switching_worktrees_lists_files_without_a_frame(cx: &mut TestAppContext) {
     assert!(listed(vcx, "w2"));
 }
 
+// ── Editing ──────────────────────────────────────────────────────────────
+
+/// Host `h`'s daemon can save files.
+fn can_save(state: &AppState, vcx: &mut VisualTestContext) {
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            if let Some(h) = s.hosts.get_mut(H) {
+                h.daemon_version = Some(SAVE_FILE_MIN_DAEMON_VERSION.into());
+            }
+            cx.notify();
+        })
+    });
+    draw(vcx);
+}
+
+/// Opens `path` in a pinned tab and returns its view.
+fn open_file(
+    state: &AppState,
+    root: &Entity<RootView>,
+    path: &str,
+    vcx: &mut VisualTestContext,
+) -> Entity<FileView> {
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.open_file_tab(H, W, path, false, cx))
+    });
+    draw(vcx);
+    file_view(root, vcx)
+}
+
+fn editor(view: &Entity<FileView>, vcx: &mut VisualTestContext) -> Entity<EditorState> {
+    vcx.update(|_, cx| view.read(cx).editor().cloned())
+        .expect("the file is editable")
+}
+
+fn editor_text(view: &Entity<FileView>, vcx: &mut VisualTestContext) -> String {
+    let e = editor(view, vcx);
+    vcx.update(|_, cx| e.read(cx).value().to_string())
+}
+
+/// Types `text` at the start of `row`, as the keyboard would.
+fn type_at(view: &Entity<FileView>, row: u32, text: &str, vcx: &mut VisualTestContext) {
+    let e = editor(view, vcx);
+    vcx.update(|window, cx| {
+        e.update(cx, |e, cx| {
+            e.set_cursor_position(Position::new(row, 0), window, cx)
+        })
+    });
+    vcx.simulate_input(text);
+    draw(vcx);
+}
+
+fn buffer(
+    state: &AppState,
+    path: &str,
+    vcx: &mut VisualTestContext,
+) -> Option<(bool, Option<Conflict>)> {
+    let key = file_key(H, W, path);
+    vcx.update(|_, cx| {
+        state
+            .files
+            .read(cx)
+            .buffer(&key)
+            .map(|b| (b.dirty, b.conflict))
+    })
+}
+
+fn host_text(fs: &FakeFs, path: &str) -> String {
+    fs.0.borrow().files[path].clone()
+}
+
+#[gpui::test]
+fn edits_save_to_the_host_and_mark_the_tab(cx: &mut TestAppContext) {
+    let (state, fs, _) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    can_save(&state, vcx);
+    let view = open_file(&state, &root, "Cargo.toml", vcx);
+    vcx.update(|_, cx| assert!(view.read(cx).code().is_none()));
+    let original = host_text(&fs, "Cargo.toml");
+    assert_eq!(editor_text(&view, vcx), original);
+    assert_eq!(buffer(&state, "Cargo.toml", vcx), Some((false, None)));
+    assert!(vcx.debug_bounds("title-tab-dirty").is_none());
+
+    type_at(&view, 0, "# top", vcx);
+    assert_eq!(editor_text(&view, vcx), format!("# top{original}"));
+    assert_eq!(buffer(&state, "Cargo.toml", vcx), Some((true, None)));
+    assert!(vcx.debug_bounds("title-tab-dirty").is_some());
+    assert!(vcx.debug_bounds("file-view-edited").is_some());
+    vcx.update(|_, cx| {
+        assert!(
+            state
+                .store
+                .read(cx)
+                .is_file_dirty(&ws_key(H, W), "Cargo.toml")
+        );
+    });
+
+    // Undo goes back to the host's text: nothing to save.
+    vcx.simulate_keystrokes("cmd-z");
+    draw(vcx);
+    assert_eq!(editor_text(&view, vcx), original);
+    assert_eq!(buffer(&state, "Cargo.toml", vcx), Some((false, None)));
+    assert!(vcx.debug_bounds("title-tab-dirty").is_none());
+
+    // ⌘S writes the edit to the host.
+    type_at(&view, 1, "x", vcx);
+    vcx.simulate_keystrokes("cmd-s");
+    draw(vcx);
+    let saved = host_text(&fs, "Cargo.toml");
+    assert_eq!(saved, original.replacen("members", "xmembers", 1));
+    assert_eq!(fs.0.borrow().saves, vec!["Cargo.toml".to_owned()]);
+    assert_eq!(buffer(&state, "Cargo.toml", vcx), Some((false, None)));
+    assert!(vcx.debug_bounds("title-tab-dirty").is_none());
+    vcx.update(|_, cx| {
+        assert!(state.store.read(cx).dirty_files.is_empty());
+        let key = file_key(H, W, "Cargo.toml");
+        let p = state.files.read(cx).previews[&key].ok().cloned().unwrap();
+        assert_eq!(p.text, saved);
+    });
+    // Nothing more to save.
+    vcx.simulate_keystrokes("cmd-s");
+    draw(vcx);
+    assert_eq!(fs.0.borrow().saves.len(), 1);
+}
+
+#[gpui::test]
+fn an_old_daemon_or_a_truncated_file_stays_read_only(cx: &mut TestAppContext) {
+    let (state, fs, _) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    // env's daemon (0.9.0) predates SaveFile.
+    let view = open_file(&state, &root, "Cargo.toml", vcx);
+    vcx.update(|_, cx| {
+        assert!(view.read(cx).editor().is_none());
+        assert!(view.read(cx).code().is_some());
+    });
+    assert!(vcx.debug_bounds("file-view-read-only").is_some());
+    assert!(vcx.debug_bounds("file-view-save").is_none());
+    assert_eq!(buffer(&state, "Cargo.toml", vcx), None);
+
+    // A daemon that can save makes it editable…
+    can_save(&state, vcx);
+    vcx.update(|_, cx| assert!(view.read(cx).editor().is_some()));
+    assert!(vcx.debug_bounds("file-view-read-only").is_none());
+
+    // …but not a file too big to read whole.
+    fs.0.borrow_mut()
+        .truncated
+        .insert("crates/civetd/src/main.rs".into());
+    let view = open_file(&state, &root, "crates/civetd/src/main.rs", vcx);
+    vcx.update(|_, cx| {
+        assert!(view.read(cx).editor().is_none());
+        assert!(view.read(cx).code().is_some());
+    });
+    assert_eq!(buffer(&state, "crates/civetd/src/main.rs", vcx), None);
+}
+
+#[gpui::test]
+fn a_reload_keeps_edits_and_a_host_change_is_a_conflict(cx: &mut TestAppContext) {
+    const P: &str = "crates/civetd/src/main.rs";
+    let (state, fs, _) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    can_save(&state, vcx);
+    let view = open_file(&state, &root, P, vcx);
+    let reload = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.reload(cx)));
+        draw(vcx);
+    };
+
+    // Without edits, the editor follows the host.
+    fs.add_file(P, "fn main() {}\n");
+    reload(vcx);
+    assert_eq!(editor_text(&view, vcx), "fn main() {}\n");
+    assert_eq!(buffer(&state, P, vcx), Some((false, None)));
+
+    // A reload (as on focus) keeps the edits.
+    type_at(&view, 0, "// mine\n", vcx);
+    let mine = "// mine\nfn main() {}\n";
+    reload(vcx);
+    assert_eq!(editor_text(&view, vcx), mine);
+    assert_eq!(buffer(&state, P, vcx), Some((true, None)));
+    assert!(vcx.debug_bounds("file-view-conflict").is_none());
+
+    // The host's copy changes underneath them: a conflict, edits kept.
+    fs.add_file(P, "fn main() { theirs() }\n");
+    reload(vcx);
+    assert_eq!(editor_text(&view, vcx), mine);
+    assert_eq!(
+        buffer(&state, P, vcx),
+        Some((true, Some(Conflict::Changed)))
+    );
+    assert!(vcx.debug_bounds("file-view-conflict").is_some());
+
+    // A plain save refuses to write over the host's change…
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.save(false, cx)));
+    draw(vcx);
+    assert_eq!(host_text(&fs, P), "fn main() { theirs() }\n");
+    assert!(fs.0.borrow().saves.is_empty());
+    assert_eq!(
+        buffer(&state, P, vcx),
+        Some((true, Some(Conflict::Changed)))
+    );
+
+    // …Overwrite does.
+    click(vcx, "file-view-conflict-overwrite");
+    assert_eq!(host_text(&fs, P), mine);
+    assert_eq!(buffer(&state, P, vcx), Some((false, None)));
+    assert!(vcx.debug_bounds("file-view-conflict").is_none());
+
+    // Again, and this time take the host's copy.
+    type_at(&view, 0, "x", vcx);
+    fs.add_file(P, "fn main() { again() }\n");
+    reload(vcx);
+    assert_eq!(
+        buffer(&state, P, vcx),
+        Some((true, Some(Conflict::Changed)))
+    );
+    click(vcx, "file-view-conflict-reload");
+    assert_eq!(editor_text(&view, vcx), "fn main() { again() }\n");
+    assert_eq!(buffer(&state, P, vcx), Some((false, None)));
+    assert!(vcx.debug_bounds("file-view-conflict").is_none());
+
+    // Deleted on the host under edits: a conflict; Overwrite recreates it.
+    type_at(&view, 0, "y", vcx);
+    fs.0.borrow_mut().files.remove(P);
+    reload(vcx);
+    assert_eq!(
+        buffer(&state, P, vcx),
+        Some((true, Some(Conflict::Deleted)))
+    );
+    click(vcx, "file-view-conflict-overwrite");
+    assert_eq!(host_text(&fs, P), "yfn main() { again() }\n");
+    assert_eq!(buffer(&state, P, vcx), Some((false, None)));
+}
+
+#[gpui::test]
+fn closing_a_tab_with_edits_asks_first(cx: &mut TestAppContext) {
+    let (state, _fs, _) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    can_save(&state, vcx);
+    let tab_of = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            state.store.read(cx).workspaces[&ws_key(H, W)]
+                .active()
+                .map(|t| t.id())
+        })
+    };
+    let close = |vcx: &mut VisualTestContext| {
+        let tab = tab_of(vcx).expect("a tab");
+        vcx.update(|_, cx| {
+            state
+                .store
+                .update(cx, |s, cx| s.close_tab(&ws_key(H, W), tab, cx))
+        });
+        draw(vcx);
+    };
+
+    // Without edits a file tab just closes.
+    open_file(&state, &root, "Cargo.toml", vcx);
+    close(vcx);
+    assert_eq!(tab_of(vcx), None);
+    vcx.update(|_, cx| assert!(state.layout.read(cx).confirm.is_none()));
+
+    // A click-opened (preview) tab is pinned by its first edit, so another
+    // click can't replace it.
+    click(vcx, "tree-row:Cargo.toml");
+    assert_eq!(active_file(&state, vcx), Some(("Cargo.toml".into(), true)));
+    let view = file_view(&root, vcx);
+    type_at(&view, 0, "x", vcx);
+    assert_eq!(active_file(&state, vcx), Some(("Cargo.toml".into(), false)));
+
+    close(vcx);
+    let req = vcx
+        .update(|_, cx| state.layout.read(cx).confirm.clone())
+        .expect("asks first");
+    assert_eq!(req.title, "Discard changes to Cargo.toml?");
+    assert_eq!(active_file(&state, vcx), Some(("Cargo.toml".into(), false)));
+    vcx.update(|window, cx| (req.on_confirm)(window, cx));
+    draw(vcx);
+    assert_eq!(tab_of(vcx), None);
+    assert_eq!(buffer(&state, "Cargo.toml", vcx), None);
+    vcx.update(|_, cx| assert!(state.store.read(cx).dirty_files.is_empty()));
+}
+
+#[gpui::test]
+fn markdown_edits_in_the_source_and_the_preview_follows(cx: &mut TestAppContext) {
+    let (state, _fs, _) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    can_save(&state, vcx);
+    let view = open_file(&state, &root, "docs/INTERFACES.md", vcx);
+    vcx.update(|_, cx| assert!(!view.read(cx).showing_source(cx)));
+    assert!(vcx.debug_bounds("file-view-editor").is_none());
+    click(vcx, "file-view-source");
+    assert!(vcx.debug_bounds("file-view-editor").is_some());
+    type_at(&view, 0, "# New title\n\n", vcx);
+    click(vcx, "file-view-source");
+    let md = vcx
+        .update(|_, cx| view.read(cx).preview().cloned())
+        .expect("the preview shows");
+    vcx.update(|_, cx| assert_eq!(md.read(cx).anchors().next(), Some("new-title")));
+}
+
 // ── Live ─────────────────────────────────────────────────────────────────
 
 fn git(dir: &std::path::Path, args: &[&str]) {
@@ -766,6 +1070,52 @@ fn live_lists_a_worktrees_files_and_opens_its_readme(cx: &mut TestAppContext) {
         let p = f.previews[&key].ok().expect("read");
         assert_eq!(p.text, "# Demo\n\nSee [main](src/main.rs).\n");
         assert!(!p.binary && !p.truncated);
+    });
+
+    // src/main.rs opens in an editor; ⌘S writes the edit to the disk.
+    click(vcx, "tree-row:src/main.rs");
+    let main = repo_dir.join("src/main.rs");
+    let editor_of = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            let v = root.read(cx).workspace().read(cx).file_view()?.read(cx);
+            (v.path() == "src/main.rs").then(|| v.editor().cloned())?
+        })
+    };
+    wait_for(vcx, "the editor", |vcx| editor_of(vcx).is_some());
+    let editor = editor_of(vcx).unwrap();
+    let type_first = |text: &str, vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.set_cursor_position(Position::new(0, 0), window, cx)
+            })
+        });
+        vcx.simulate_input(text);
+        draw(vcx);
+    };
+    type_first("// edited\n", vcx);
+    vcx.simulate_keystrokes("cmd-s");
+    wait_for(vcx, "the save", |_| {
+        std::fs::read_to_string(&main).unwrap() == "// edited\nfn main() {}\n"
+    });
+    let key = file_key("local", &wt_id, "src/main.rs");
+    wait_for(vcx, "the saved state", |vcx| {
+        vcx.update(|_, cx| state.files.read(cx).buffer(&key).is_some_and(|b| !b.dirty))
+    });
+
+    // The file changes on the host: the next save is refused, and kept.
+    std::fs::write(&main, "fn main() { theirs() }\n").unwrap();
+    type_first("x", vcx);
+    vcx.simulate_keystrokes("cmd-s");
+    wait_for(vcx, "the conflict", |vcx| {
+        vcx.debug_bounds("file-view-conflict").is_some()
+    });
+    assert_eq!(
+        std::fs::read_to_string(&main).unwrap(),
+        "fn main() { theirs() }\n"
+    );
+    click(vcx, "file-view-conflict-overwrite");
+    wait_for(vcx, "the overwrite", |_| {
+        std::fs::read_to_string(&main).unwrap() == "x// edited\nfn main() {}\n"
     });
 
     vcx.update(|window, _| window.remove_window());

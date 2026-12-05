@@ -570,17 +570,107 @@ impl Store {
         }
     }
 
-    /// `closeTab`: a pane tab closes its panes; a file tab just closes.
+    /// `closeTab`: a pane tab closes its panes; a file tab just closes,
+    /// unless it has unsaved edits: then it asks first.
     pub fn close_tab(&mut self, key: &str, tab: TabId, cx: &mut Context<Self>) {
         let host_id = super::split_key(key).0.to_owned();
         let Some(t) = self.workspaces.get(key).and_then(|w| w.tab(tab)) else {
             return;
         };
-        if let Tab::Panes(pt) = t {
-            let leaves = pt.root.leaves();
-            self.close_panes(&host_id, leaves, cx);
+        match t {
+            Tab::Panes(pt) => {
+                let leaves = pt.root.leaves();
+                self.close_panes(&host_id, leaves, cx);
+            }
+            Tab::File(f) if f.diff.is_none() && self.is_file_dirty(key, &f.path) => {
+                let name = crate::models::files::base_name(&f.path).to_owned();
+                let k = key.to_owned();
+                let req = ConfirmRequest {
+                    title: format!("Discard changes to {name}?"),
+                    body: "Your changes to this file are not saved. Closing the tab discards them."
+                        .into(),
+                    confirm_label: "Discard".into(),
+                    on_confirm: Rc::new(move |_, cx| {
+                        if let Some(store) = crate::app_state::AppState::try_store(cx) {
+                            store.update(cx, |s, cx| s.close_tab_now(&k, tab, cx));
+                        }
+                    }),
+                    focus_cancel: true,
+                    safe: false,
+                };
+                self.layout.update(cx, |l, cx| l.set_confirm(Some(req), cx));
+            }
+            Tab::File(_) => self.close_tab_now(key, tab, cx),
+        }
+    }
+
+    /// Whether `path` of worktree `worktree` is open in a file tab (not a
+    /// diff).
+    pub fn is_file_open(&self, host_id: &str, worktree: &str, path: &str) -> bool {
+        self.workspaces
+            .get(&ws_key(host_id, worktree))
+            .is_some_and(|w| {
+                w.tabs
+                    .iter()
+                    .any(|t| matches!(t, Tab::File(f) if f.diff.is_none() && f.path == path))
+            })
+    }
+
+    /// Whether the file `path` of worktree `key` (a wsKey) has unsaved
+    /// edits.
+    pub fn is_file_dirty(&self, key: &str, path: &str) -> bool {
+        self.dirty_files.contains(&format!("{key}\0{path}"))
+    }
+
+    /// Marks a file (by `fileKey`) as having unsaved edits or not.
+    pub fn set_file_dirty(&mut self, file_key: &str, dirty: bool, cx: &mut Context<Self>) {
+        let changed = if dirty {
+            self.dirty_files.insert(file_key.to_owned())
+        } else {
+            self.dirty_files.remove(file_key)
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Pins the file tab (not a diff) of `path`: an edited file must not be
+    /// replaced by the next preview.
+    pub fn pin_file_tab(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ws_key(host_id, worktree);
+        let preview = self.workspaces.get(&key).is_some_and(|w| {
+            w.tabs.iter().any(|t| {
+                t.as_file()
+                    .is_some_and(|f| f.preview && f.diff.is_none() && f.path == path)
+            })
+        });
+        if !preview {
             return;
         }
+        self.update_workspace(
+            &key,
+            |w| {
+                for t in &mut w.tabs {
+                    if let Tab::File(f) = t
+                        && f.diff.is_none()
+                        && f.path == path
+                    {
+                        f.preview = false;
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Closes a tab without asking (a pane tab's panes stay).
+    fn close_tab_now(&mut self, key: &str, tab: TabId, cx: &mut Context<Self>) {
         self.update_workspace(
             key,
             |w| {

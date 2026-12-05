@@ -213,6 +213,10 @@ impl TitleBar {
         let strip = tabs.iter().enumerate().filter_map(|(i, t)| {
             let id = t.id?;
             let is_active = Some(id) == active_tab;
+            let dirty = !t.diff
+                && t.file
+                    .as_deref()
+                    .is_some_and(|path| store.is_file_dirty(&key, path));
             let group = SharedString::from(format!("tab-{id}"));
             let label = SharedString::from(t.label.clone());
             let k = key.clone();
@@ -304,6 +308,19 @@ impl TitleBar {
                             .text_size(kit::theme::text::SM)
                             .text_color(p.dim)
                             .child(t.pane_count.to_string()),
+                    )
+                })
+                .when(dirty, |d| {
+                    // Unsaved edits (closing asks first).
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("title-tab-dirty-{id}")))
+                            .debug_selector(|| "title-tab-dirty".into())
+                            .flex_none()
+                            .size(px(7.))
+                            .rounded_full()
+                            .bg(p.soft)
+                            .tooltip(chrome::tooltip("Unsaved changes")),
                     )
                 })
                 .child(close),

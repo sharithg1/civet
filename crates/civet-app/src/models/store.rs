@@ -325,6 +325,10 @@ pub struct Store {
     pub ports: HashMap<String, PortsEvent>,
     /// host → its port forwards.
     pub forwards: HashMap<String, Vec<ForwardView>>,
+    /// `fileKey`s (wsKey + `\0` + path) of files with unsaved edits (kept
+    /// by [`crate::models::files::Files`]): their tabs show a dot and ask
+    /// before closing.
+    pub dirty_files: HashSet<String>,
     sync: SyncState,
 }
 
@@ -365,6 +369,7 @@ impl Store {
             dismissed_upgrades: HashMap::new(),
             ports: HashMap::new(),
             forwards: HashMap::new(),
+            dirty_files: HashSet::new(),
             sync: SyncState::default(),
         }
     }
