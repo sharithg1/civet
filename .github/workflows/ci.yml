@@ -33,6 +33,21 @@ jobs:
         run: rustup toolchain install
       - run: cargo fmt --all --check
 
+  # Licences of every dependency on the shipped targets (deny.toml): no GPL /
+  # AGPL / LGPL. cargo-deny only reads cargo metadata, so Linux is fine.
+  deny:
+    name: cargo deny (licences)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22
+      - run: cargo deny --locked check licenses
+
   # The whole workspace, including the desktop app (civet-app, GPUI,
   # macOS-only) and the civet-e2e hardening harness. The one macOS job: GitHub's hosted
   # macOS runners are scarce, and a job that waits too long for one is
