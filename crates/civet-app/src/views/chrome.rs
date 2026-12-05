@@ -718,7 +718,55 @@ pub fn icon_button_side(
     cx: &App,
 ) -> Stateful<Div> {
     let p = cx.palette();
-    let (fg, hover_fg, hover_bg) = (p.quiet, p.body, p.hover_strong);
+    icon_button_styled(
+        id,
+        name,
+        icon_size,
+        label,
+        side,
+        (p.quiet, p.body, None),
+        cx,
+    )
+}
+
+/// [`icon_button`] for a toggle: while `on`, `on_color` on a highlighted
+/// background, hover included (`bg-hover text-<on> hover:text-<on>`).
+pub fn icon_toggle_button(
+    id: impl Into<ElementId>,
+    name: IconName,
+    icon_size: f32,
+    label: impl Into<SharedString>,
+    on: bool,
+    on_color: Hsla,
+    cx: &App,
+) -> Stateful<Div> {
+    let p = cx.palette();
+    if on {
+        icon_button_styled(
+            id,
+            name,
+            icon_size,
+            label,
+            TipSide::Top,
+            (on_color, on_color, Some(p.hover)),
+            cx,
+        )
+    } else {
+        icon_button(id, name, icon_size, label, cx)
+    }
+}
+
+/// The icon button with `(fg, hover_fg, bg)`.
+fn icon_button_styled(
+    id: impl Into<ElementId>,
+    name: IconName,
+    icon_size: f32,
+    label: impl Into<SharedString>,
+    side: TipSide,
+    (fg, hover_fg, bg): (Hsla, Hsla, Option<Hsla>),
+    cx: &App,
+) -> Stateful<Div> {
+    let hover_bg = cx.palette().hover_strong;
     div()
         .id(id)
         .flex_none()
@@ -729,6 +777,7 @@ pub fn icon_button_side(
         .justify_center()
         .cursor_pointer()
         .text_color(fg)
+        .when_some(bg, |d, bg| d.bg(bg))
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(Icon::new(name).size(px(icon_size)))

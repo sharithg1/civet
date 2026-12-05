@@ -1,7 +1,7 @@
 //! StatusBar.tsx: the main column's footer (32 px). The worktree's branch,
 //! the active host with its state and latency (click: the host popover),
-//! the focused session on the right and, once a newer Civet is downloaded,
-//! the "Restart to update" pill.
+//! the focused session on the right, once a newer Civet is downloaded, the
+//! "Restart to update" pill and, at the right end, the Keep Mac Awake cup.
 
 use civet_client::events::HostState;
 use civet_transport::TransportKind;
@@ -14,8 +14,9 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::popover::{Popover, PopoverState};
 
-use super::chrome::{IconName, host_meta, host_state_dot, icon, tooltip};
+use super::chrome::{IconName, host_meta, host_state_dot, icon, icon_toggle_button, tooltip};
 use crate::app_state::AppState;
+use crate::awake;
 use crate::logic::worktree_view::{
     agent_name, dot_label, duration, now_ms, pane_dot, worktree_branch,
 };
@@ -220,6 +221,28 @@ impl StatusBar {
                 .child(updater::update_pill_label(&version, installing))
                 .into_any_element(),
         )
+    }
+
+    /// Keep Mac Awake (like `caffeinate -i`, [`awake`]): a cup, dim while
+    /// off, blue on a highlighted background while on. Off at every launch.
+    fn keep_awake_toggle(cx: &mut Context<Self>) -> AnyElement {
+        let on = awake::is_on();
+        let run = cx.palette().status_run;
+        icon_toggle_button(
+            "keep-awake",
+            IconName::Coffee,
+            14.,
+            awake::label(on),
+            on,
+            run,
+            cx,
+        )
+        .debug_selector(|| "keep-awake".into())
+        .on_click(cx.listener(|_, _, _, cx| {
+            awake::toggle();
+            cx.notify();
+        }))
+        .into_any_element()
     }
 }
 
@@ -437,5 +460,6 @@ impl Render for StatusBar {
                     .child(Self::right_text(store)),
             )
             .children(self.update_pill(cx))
+            .child(Self::keep_awake_toggle(cx))
     }
 }

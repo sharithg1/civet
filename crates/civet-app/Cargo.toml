@@ -71,6 +71,11 @@ tracing-subscriber.workspace = true
 # Native notifications (notifications.rs) through NSUserNotificationCenter,
 # the backend tauri-plugin-notification (notify-rust) used. MIT / Apache-2.0.
 mac-notification-sys = "0.6.15"
+# Keep Mac Awake (awake.rs): an NSProcessInfo activity, i.e. a
+# PreventUserIdleSystemSleep power assertion. Already in the graph via GPUI;
+# only features are added.
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSString"] }
 
 [features]
 # Environment-driven development hooks (CIVET_DEV_*): the background mode,

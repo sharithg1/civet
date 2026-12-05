@@ -14,12 +14,14 @@
 //!   the content views (code, Markdown, diffs).
 //! - [`updater`] / [`models::updates`]: in-app updates on `kit::updater`;
 //!   [`notifications`]: native notifications; [`bundle`]: the `.app`
-//!   bundle's identity and Resources (the bundled daemons).
+//!   bundle's identity and Resources (the bundled daemons); [`awake`]: Keep
+//!   Mac Awake (no idle sleep while on, like `caffeinate`).
 
 pub mod actions;
 pub mod app;
 pub mod app_state;
 pub mod assets;
+pub mod awake;
 #[cfg(feature = "screenshot")]
 pub mod bench;
 pub mod bundle;
