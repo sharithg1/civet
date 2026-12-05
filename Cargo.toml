@@ -8,6 +8,8 @@ members = [
     "crates/civetd",
     "crates/civet-client",
     "crates/civet-app",
+    # Signs the app's update bundles (scripts/bundle.sh); not a default member.
+    "crates/civet-update-signer",
     # Hardening / end-to-end harness (impairment proxy, resume, throughput,
     # memory). Not a default member: `cargo test -p civet-e2e`.
     "tests/e2e",
@@ -98,6 +100,14 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-fe
 gpui-component = { version = "=0.11.0", default-features = false }
 gpui-component-assets = { package = "gpui-kit-assets", version = "=0.11.0" }
 rust-embed = { version = "8", features = ["include-exclude"] }
+
+# --- release tooling (only used by civet-update-signer, not a default member) ---
+# minisign 0.9.1 (MIT): the version tauri-cli 2.12.3's `signer` was built
+# with, so keys and signatures are the same format byte for byte.
+minisign = "=0.9.1"
+# What kit::updater verifies downloads with (MIT).
+minisign-verify = "0.3"
+base64 = "0.22"
 
 # --- test helpers ---
 tempfile = "3.27"

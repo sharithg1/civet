@@ -26,9 +26,10 @@
 # Environment:
 #   TAURI_SIGNING_PRIVATE_KEY (+ _PASSWORD), or TAURI_SIGNING_PRIVATE_KEY_PATH:
 #       the updater's minisign key; when set, the .app.tar.gz gets its .sig
-#       (`tauri signer sign --app-version <v>`, the format installed apps,
-#       Tauri and GPUI, verify)
-#   TAURI_CLI: how to run the Tauri CLI (default: npx --yes @tauri-apps/cli@2.12.3)
+#       (crates/civet-update-signer: the `tauri signer sign --app-version <v>`
+#       format installed apps, Tauri and GPUI, verify), checked against
+#       CIVET_UPDATER_SIGNING_PUBKEY (default: the updater key the build trusts;
+#       the old key for a release that rotates it)
 #   CIVET_UPDATER_PUBKEY: build with this updater public key instead of the
 #       production one (local rehearsals with a throwaway key ONLY)
 #   CIVET_COMMIT / CIVET_COMMIT_DATE: shown in the About window (default: git HEAD)
@@ -41,7 +42,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
-usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 die() { echo "error: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
 
@@ -159,10 +160,12 @@ plutil -lint -s "$app/Contents/Info.plist"
 cp crates/civet-app/bundle/icon.icns "$app/Contents/Resources/icon.icns"
 plist_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
 [ "$plist_version" = "$version" ] || die "Info.plist version $plist_version != $version"
-if [ -z "${CIVET_UPDATER_PUBKEY:-}" ]; then
+trusted_pubkey=${CIVET_UPDATER_PUBKEY:-}
+if [ -z "$trusted_pubkey" ]; then
     # A release build trusts the production updater key (updater::PRODUCTION_PUBKEY).
     pubkey=$(sed -n 's/^pub const PRODUCTION_PUBKEY: &str = "\([A-Za-z0-9+\/=]*\)";$/\1/p' crates/civet-app/src/updater/mod.rs)
     [ -n "$pubkey" ] || die "PRODUCTION_PUBKEY not found in crates/civet-app/src/updater/mod.rs"
+    trusted_pubkey=$pubkey
     if grep -aqF " (updater)" "$exe"; then
         grep -aqF "$pubkey" "$exe" || die "$exe does not carry the production updater key"
     elif [ "${CIVET_ALLOW_NO_UPDATER:-0}" = 1 ]; then
@@ -249,9 +252,11 @@ fi
 ditto -c -k --keepParent "$app" "$out/$name.app.zip"
 
 if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || [ -n "${TAURI_SIGNING_PRIVATE_KEY_PATH:-}" ]; then
-    step "updater signature (tauri signer sign --app-version $version)"
-    read -r -a tauri_cli <<<"${TAURI_CLI:-npx --yes @tauri-apps/cli@2.12.3}"
-    "${tauri_cli[@]}" signer sign --app-version "$version" "$tgz" >/dev/null
+    step "updater signature (civet-update-signer sign --app-version $version)"
+    # The Tauri CLI's `signer sign` format, from the same environment
+    # variables; it refuses a key whose public key installed apps don't trust.
+    cargo run --release --locked -q -p civet-update-signer -- sign --app-version "$version" \
+        --pubkey "${CIVET_UPDATER_SIGNING_PUBKEY:-$trusted_pubkey}" "$tgz" >/dev/null
     [ -s "$tgz.sig" ] || die "no signature written to $tgz.sig"
 else
     echo "note: no TAURI_SIGNING_PRIVATE_KEY: the update tarball is not signed (no .sig, no latest.json)" >&2

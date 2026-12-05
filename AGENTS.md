@@ -17,6 +17,7 @@ crates/civet-session/    PTYs, repos/worktrees (git CLI), agent status
 crates/civetd/           the daemon, the client bootstrap library, civet-cli
 crates/civet-client/     the app's client core (no UI toolkit)
 crates/civet-app/        the GPUI desktop app (macOS only; not a default member)
+crates/civet-update-signer/ signs update bundles for scripts/bundle.sh (not a default member)
 tests/e2e/               civet-e2e hardening harness (not a default member)
 scripts/                 dev fixtures, remote builds, bundling, releases
 docs/                    ARCHITECTURE, INTERFACES (the binding contract), RELEASING, …
