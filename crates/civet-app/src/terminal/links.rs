@@ -64,6 +64,9 @@ pub enum Resolved {
 
 /// file-links.ts `FileResolver`: asks the host about a path once per
 /// [`FILE_LINK_TTL`]; the oldest answers go first past [`MAX_CACHED`].
+/// While a path is asked again its last answer still counts, so a link
+/// under a resting pointer doesn't blink off each time its answer expires
+/// (the view looks again on every screen change).
 #[derive(Debug, Default)]
 pub struct FileResolver {
     cache: HashMap<String, (Instant, Resolved)>,
@@ -73,10 +76,15 @@ pub struct FileResolver {
 impl FileResolver {
     /// The fresh answer for `path`, if any.
     pub fn get(&self, path: &str, now: Instant) -> Option<&Resolved> {
+        self.lookup(path, now)
+            .and_then(|(r, fresh)| fresh.then_some(r))
+    }
+
+    /// The last answer for `path`, fresh or not.
+    fn lookup(&self, path: &str, now: Instant) -> Option<(&Resolved, bool)> {
         self.cache
             .get(path)
-            .filter(|(at, _)| now.duration_since(*at) < FILE_LINK_TTL)
-            .map(|(_, r)| r)
+            .map(|(at, r)| (r, now.duration_since(*at) < FILE_LINK_TTL))
     }
 
     /// Marks `path` as asked unless a fresh answer exists; true when the
@@ -87,7 +95,12 @@ impl FileResolver {
         }
         self.order.retain(|p| p != path);
         self.order.push_back(path.to_owned());
-        self.cache.insert(path.to_owned(), (now, Resolved::Pending));
+        // The last answer stands until the new one comes.
+        let last = self
+            .cache
+            .remove(path)
+            .map_or(Resolved::Pending, |(_, r)| r);
+        self.cache.insert(path.to_owned(), (now, last));
         while self.cache.len() > MAX_CACHED {
             match self.order.pop_front() {
                 Some(old) => {
@@ -152,23 +165,23 @@ pub fn link_at(
     let mut ask = Vec::new();
     let mut found = None;
     for c in find_path_candidates(&lc.text) {
-        match resolver.get(&c.path, now) {
-            None => ask.push(c.path.clone()),
-            Some(Resolved::Found(file)) => {
-                let (start, end) = span(c.start, c.end);
-                if found.is_none() && p.col >= start && p.col <= end {
-                    found = Some(Link {
-                        line: p.line,
-                        start,
-                        end,
-                        target: LinkTarget::File {
-                            file: file.clone(),
-                            line: c.line,
-                        },
-                    });
-                }
+        let answer = resolver.lookup(&c.path, now);
+        if !answer.is_some_and(|(_, fresh)| fresh) {
+            ask.push(c.path.clone());
+        }
+        if let Some((Resolved::Found(file), _)) = answer {
+            let (start, end) = span(c.start, c.end);
+            if found.is_none() && p.col >= start && p.col <= end {
+                found = Some(Link {
+                    line: p.line,
+                    start,
+                    end,
+                    target: LinkTarget::File {
+                        file: file.clone(),
+                        line: c.line,
+                    },
+                });
             }
-            Some(_) => {}
         }
     }
     (found, ask)
@@ -260,10 +273,17 @@ mod tests {
             }
         );
         assert!(link_at(&s, pt(&s, 26), &r, now).0.is_none(), "not a file");
-        // Expired answers are asked again.
+        // Expired answers are asked again, and still link until the new
+        // answer comes.
         let later = now + FILE_LINK_TTL;
         assert!(r.get("src/app.ts", later).is_none());
+        let (l, ask) = link_at(&s, pt(&s, 12), &r, later);
+        assert!(l.is_some(), "the last answer still links");
+        assert_eq!(ask, ["src/app.ts", "and/or"]);
         assert!(r.start("src/app.ts", later));
+        assert!(link_at(&s, pt(&s, 12), &r, later).0.is_some());
+        r.finish("src/app.ts", None);
+        assert!(link_at(&s, pt(&s, 12), &r, later).0.is_none(), "gone now");
     }
 
     #[test]

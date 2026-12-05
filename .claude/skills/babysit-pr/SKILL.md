@@ -102,7 +102,7 @@ the command from `.github/workflows/ci.yml`:
 | rustfmt + version check | `cargo fmt --all --check`, `scripts/check-version.sh` |
 | clippy (macOS, all crates) | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` |
 | clippy (Linux, daemon crates) | same with `--exclude civet-app` (Linux-only `cfg` code: read the log carefully, it may not reproduce on macOS) |
-| test | `cargo nextest run --workspace --all-features --locked` (`cargo test` if nextest is missing) |
+| test | only the failing tests: `cargo nextest run -p <crate> --all-features --locked <test name>` (`cargo test -p <crate> <test name>` if nextest is missing) |
 | doctests | `cargo test --doc --workspace --all-features --locked` |
 
 Fix the cause, not the symptom: no `#[ignore]`, `allow(...)`, skipped
@@ -115,7 +115,10 @@ if it is, say so rather than retrying CI until it passes. Re-run a job
 
 ## 5. Verify, commit, push
 
-Run the local checks that cover what you changed (step 4 table). Commit in
+Run the local checks that cover what you changed (step 4 table): the
+failing tests plus `-p <crate>` for each crate you touched. Don't run the
+whole workspace's tests (`--workspace`) locally; CI runs the full suite on
+the push. Commit in
 the repo's style (imperative subject, area prefix, ≤ 72 chars), e.g.
 `Address review: saturating numstat sums` or `Fix clippy on Linux`. One
 commit per pass is fine. Then `git push` (never force-push a PR branch
