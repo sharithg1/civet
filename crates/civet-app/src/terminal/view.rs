@@ -304,6 +304,10 @@ pub struct TerminalView {
     find_refresh: Option<Task<()>>,
     /// The link under the pointer (underlined, pointer cursor).
     pub(super) hover_link: Option<Link>,
+    /// Where the pointer rests while links are looked up under it: output
+    /// that changes the screen (an agent's spinner) and scrolling look
+    /// again there, so a resting pointer keeps its link.
+    link_pointer: Option<gpui::Point<Pixels>>,
     resolver: FileResolver,
     /// The pane's starting directory: relative file links resolve there.
     cwd: Option<String>,
@@ -369,6 +373,7 @@ impl TerminalView {
             find: Find::default(),
             find_refresh: None,
             hover_link: None,
+            link_pointer: None,
             resolver: FileResolver::default(),
             cwd: None,
             file_links: true,
@@ -462,8 +467,7 @@ impl TerminalView {
             Ok(applied) => {
                 self.stats.record_applied(applied.changed, received);
                 if applied.changed {
-                    // Links are found again on the next pointer move.
-                    self.hover_link = None;
+                    self.refresh_hover_link(cx);
                     self.schedule_find_refresh(cx);
                     cx.notify();
                 }
@@ -969,7 +973,9 @@ impl TerminalView {
         }
         let p = self.buffer_point(ev.position);
         match ev.button {
-            MouseButton::Left => {}
+            // The link under the press, looked up now: the screen may have
+            // changed since the pointer last moved.
+            MouseButton::Left => self.update_hover_link(ev.position, cx),
             // xterm's `rightClickSelectsWord` (on by default on macOS):
             // the word under the pointer, unless it is in the selection.
             MouseButton::Right => {
@@ -1033,6 +1039,7 @@ impl TerminalView {
         if self.selecting && ev.pressed_button == Some(MouseButton::Left) {
             let p = self.buffer_point(ev.position);
             self.screen.extend_selection(p);
+            self.link_pointer = None;
             cx.notify();
             return;
         }
@@ -1050,13 +1057,13 @@ impl TerminalView {
                 let bytes = self.mouse_report(32 + button, true, row, col, &ev.modifiers);
                 self.send(bytes, cx);
             }
-            self.set_hover_link(None, cx);
+            self.clear_hover_link(cx);
             return;
         }
         if ev.pressed_button.is_none() && !self.geometry.get().in_scrollbar(ev.position) {
             self.update_hover_link(ev.position, cx);
         } else {
-            self.set_hover_link(None, cx);
+            self.clear_hover_link(cx);
         }
     }
 
@@ -1148,12 +1155,28 @@ impl TerminalView {
         }
     }
 
+    /// No link under the pointer, and none looked up until it moves.
+    fn clear_hover_link(&mut self, cx: &mut Context<Self>) {
+        self.link_pointer = None;
+        self.set_hover_link(None, cx);
+    }
+
+    /// The screen or the viewport changed: the link under a resting pointer
+    /// again.
+    fn refresh_hover_link(&mut self, cx: &mut Context<Self>) {
+        match self.link_pointer {
+            Some(pos) => self.update_hover_link(pos, cx),
+            None => self.set_hover_link(None, cx),
+        }
+    }
+
     /// The link under the pointer; asks the host about printed paths not
     /// asked yet.
     fn update_hover_link(&mut self, pos: gpui::Point<Pixels>, cx: &mut Context<Self>) {
         if self.read_only {
             return;
         }
+        self.link_pointer = Some(pos);
         let p = self.buffer_point(pos);
         let now = Instant::now();
         let (link, ask) = link_at(&self.screen, p, &self.resolver, now);
@@ -1171,8 +1194,9 @@ impl TerminalView {
                 let r = stat.await;
                 let _ = this.update(cx, |view, cx| {
                     view.resolver.finish(&path, r.ok());
-                    // Show it as a link if the pointer is still there.
-                    if view.hover_link.is_none() && view.hovered {
+                    // The answer may change the link under a resting pointer.
+                    if let Some(pos) = view.link_pointer {
+                        let p = view.buffer_point(pos);
                         let (link, _) = link_at(&view.screen, p, &view.resolver, Instant::now());
                         view.set_hover_link(link, cx);
                     }
@@ -1185,7 +1209,7 @@ impl TerminalView {
     fn on_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
         self.hovered = *hovered;
         if !*hovered {
-            self.set_hover_link(None, cx);
+            self.clear_hover_link(cx);
         }
         self.update_slider(cx);
     }
@@ -1234,6 +1258,7 @@ impl TerminalView {
         } else {
             if self.screen.scroll_by(n) {
                 self.scrolled(cx);
+                self.refresh_hover_link(cx);
             }
             // Scrolling up at the top (or with no local scrollback yet):
             // older history comes from the daemon.

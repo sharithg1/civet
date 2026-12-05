@@ -248,6 +248,45 @@ fn a_file_link_opens_its_menu_once_the_host_knows_the_file(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_resting_pointer_keeps_its_link_while_output_changes(cx: &mut TestAppContext) {
+    let mut h = open_pane(cx);
+    h.io.files.borrow_mut().insert(
+        "src/app.rs".into(),
+        HostFile {
+            path: "/w/src/app.rs".into(),
+            size: 2048,
+        },
+    );
+    h.show(b"error at src/app.rs:12\r\n\r\ntick 1");
+    let at = h.cell(0., 12.);
+    h.vcx.simulate_mouse_move(at, None, Modifiers::none());
+    h.vcx.run_until_parked();
+    let pane = h.pane.clone();
+    let hovered = |h: &mut Harness<'_>| {
+        h.vcx
+            .update(|_, cx| pane.read(cx).terminal().read(cx).hover_link.is_some())
+    };
+    assert!(hovered(&mut h));
+    // An agent's spinner redraws another row while the pointer rests.
+    for (state, tick) in [(3, "2"), (4, "3")] {
+        let mut rec = RecordHeader::new(RecordKind::Screen);
+        (rec.cols, rec.rows, rec.state) = (60, 10, state);
+        let payload = format!("\x1b[3;1Htick {tick}");
+        h.tx.unbounded_send(encode(&rec, payload.as_bytes()))
+            .unwrap();
+        h.vcx.run_until_parked();
+        assert!(hovered(&mut h), "still underlined after tick {tick}");
+    }
+    // A click that comes with no pointer move still opens the menu.
+    h.vcx
+        .simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    h.vcx
+        .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    h.vcx.run_until_parked();
+    assert!(h.vcx.update(|_, cx| pane.read(cx).file_menu_open()));
+}
+
+#[gpui::test]
 fn paste_as_file_uploads_the_clipboard_and_types_its_path(cx: &mut TestAppContext) {
     let h = open_pane(cx);
     h.vcx
