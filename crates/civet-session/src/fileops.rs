@@ -170,7 +170,7 @@ fn save_sync(
     }
     if let Some(want) = expected {
         let now = match &meta {
-            Some(_) => Some(content_hash(&read_nofollow(&path).map_err(|e| io(rel, e))?)),
+            Some(_) => Some(hash_nofollow(&path).map_err(|e| io(rel, e))?),
             None => None,
         };
         if now.as_deref() != Some(want) {
@@ -209,16 +209,27 @@ fn save_target(scope: &Scope, rel: &str) -> Result<PathBuf, SessionError> {
     Ok(canon)
 }
 
-/// The bytes of a regular file whose path has no final symlink.
-fn read_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+/// [`content_hash`] of a regular file whose path has no final symlink,
+/// read in chunks: the file may have grown to any size since the client
+/// read it.
+fn hash_nofollow(path: &Path) -> std::io::Result<String> {
+    use sha2::Digest as _;
     use std::io::Read;
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    Ok(buf)
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// New contents for an existing file: written to a temporary file in the
@@ -601,6 +612,22 @@ mod tests {
     fn normalizes_paths() {
         assert_eq!(normalize("./a//b/"), "a/b");
         assert_eq!(normalize("a"), "a");
+    }
+
+    #[test]
+    fn hashes_a_file_in_chunks_like_content_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        // Over one 64 KiB chunk, and not a multiple of it.
+        let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(hash_nofollow(&path).unwrap(), content_hash(&data));
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(hash_nofollow(&path).unwrap(), content_hash(b""));
+        // A final symlink is refused, as before.
+        let link = dir.path().join("l");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(hash_nofollow(&link).is_err());
     }
 
     #[test]
