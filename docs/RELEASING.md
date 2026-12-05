@@ -71,7 +71,8 @@ The workflow then:
    `Civet.app` (`Info.plist` from `crates/civet-app/bundle/`, the icon, the
    two Linux daemons and the matching Mac daemon in
    `Contents/Resources/civet-dist`), signs it (Developer ID from a throwaway
-   keychain, or ad-hoc), notarizes and staples when the Apple secrets allow,
+   keychain, or ad-hoc), notarizes and staples the app and the DMG when the
+   Apple secrets allow (see [The signed path](#the-signed-path)),
    and writes the `.app.tar.gz` (+ `.sig` with the updater key), `.app.zip`
    and `.dmg`. Because the bundled daemons are the files from step 3, they are
    the release version: the app refuses a `civetd` from another version ("is
@@ -115,10 +116,11 @@ ad-hoc signature otherwise. To publish unsigned stable releases on purpose
 `ALLOW_UNSIGNED_RELEASES` to `true` (Settings → Secrets and variables →
 Actions → Variables); the run summary then says "signing: optional".
 
-With an ad-hoc signature (`APPLE_SIGNING_IDENTITY=-`) the bundle is sealed
-but not from an identified developer, so macOS blocks the downloaded app
-("cannot be opened" / "is damaged"). Users clear the quarantine flag once
-after installing:
+**Today** `ALLOW_UNSIGNED_RELEASES` is `true` and no `APPLE_*` secret
+exists, so every release so far is ad-hoc signed (with the hardened
+runtime). The bundle is sealed but not from an identified developer, so
+macOS blocks the downloaded app ("cannot be opened" / "is damaged"). Users
+clear the quarantine flag once after installing:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Civet.app
@@ -128,24 +130,160 @@ xattr -dr com.apple.quarantine /Applications/Civet.app
 Anyway, depending on the macOS version). The standalone `civetd` downloads
 are not affected when fetched with `curl`/`wget`; if downloaded with a
 browser, run `xattr -d com.apple.quarantine civetd-*-apple-darwin`.
+[Switching to Developer ID](#switching-to-developer-id) is adding the
+secrets and deleting the variable.
 
 Repository secrets (Settings → Secrets and variables → Actions):
 
 | Secret | Value |
 |---|---|
-| `APPLE_CERTIFICATE` | base64 of the "Developer ID Application" certificate + key exported as `.p12` (`base64 -i cert.p12 \| pbcopy`) |
+| `APPLE_CERTIFICATE` | base64 of the "Developer ID Application" certificate + private key exported as `.p12` (`base64 -i cert.p12 \| pbcopy`) |
 | `APPLE_CERTIFICATE_PASSWORD` | the `.p12` export password |
-| `APPLE_SIGNING_IDENTITY` | e.g. `Developer ID Application: Your Name (TEAMID)` |
+| `APPLE_SIGNING_IDENTITY` | the identity's full name, e.g. `Developer ID Application: Your Name (TEAMID)` (`security find-identity -v -p codesigning`) |
 | `APPLE_ID` | Apple ID email used for notarization |
 | `APPLE_PASSWORD` | an app-specific password for that Apple ID |
 | `APPLE_TEAM_ID` | the 10-character team ID |
 
-With the first three the app (and the Mac daemons, with the hardened runtime
-and a timestamp) are signed; with all six `scripts/bundle.sh` also notarizes
-(`xcrun notarytool submit --wait`) and staples the app. The run summary says which mode was used. The signed path has not
-been exercised yet: check the first signed release with
-`spctl -a -vv /Applications/Civet.app` and
-`codesign -dv --verbose=4 /Applications/Civet.app`.
+With the first three the app and the Mac daemons are signed; with all six
+they are also notarized. The run summary says which mode was used.
+
+### The signed path
+
+1. **daemons** (macOS targets): the certificate goes into a throwaway
+   keychain (deleted at the end of the job) and each Mac `civetd` is signed
+   with the Developer ID, the hardened runtime and a secure timestamp
+   (`codesign --options runtime --timestamp`). These are the files published
+   standalone and copied into the app, byte for byte.
+2. **app**: the same throwaway keychain, then `scripts/bundle.sh --notarize`:
+   - Signs inside-out: the bundled Mac daemon (kept as the daemons job signed
+     it; signed here only if ad-hoc, i.e. a local build), then `Civet.app`
+     (`--options runtime --timestamp`, no entitlements), and checks it with
+     `codesign --verify --deep --strict`. The Linux daemons in
+     `Contents/Resources/civet-dist` are ELF, not code to macOS: they are
+     plain resources, hashed into the app's seal like the icon.
+   - Checks every Mach-O has a Developer ID authority, the hardened runtime
+     and a timestamp (what notarization requires), so a mistake fails at once
+     instead of as "Invalid" ten minutes later.
+   - Notarizes the app (a `ditto` zip, `notarytool submit --wait --timeout
+     45m --output-format json`). The status in the JSON result decides, not
+     the exit code: anything but `Accepted` fails the build and prints the
+     notary log (`notarytool log <id>`), which names each problem. A failed
+     upload (no submission id) is retried.
+   - Staples the ticket to the app (retried while the ticket reaches Apple's
+     CDN), `stapler validate`s it and runs `spctl --assess`
+     (informational). Only then are the `.app.tar.gz`, `.app.zip` and DMG
+     made, so all three carry the ticket (it lives in
+     `Contents/CodeResources`, a plain file, so `tar --no-xattrs` keeps it).
+   - Signs the DMG, notarizes it the same way, staples and validates it.
+3. The job's check step unpacks the `.app.tar.gz` (what installed apps put
+   over themselves) and verifies its signature and, when notarized, its
+   stapled ticket and the DMG's.
+
+**Hardened runtime, no entitlements.** Neither the app nor `civetd` needs
+an entitlement: GPUI draws with Metal (no JIT or unsigned executable memory),
+the app loads only system frameworks (library validation), spawning
+`civetd`, `ssh` and shells and opening PTYs (in `civetd`) are not
+restricted, and the updater's swap and `open -n` relaunch are plain file
+operations and LaunchServices. Every release since 0.9.0 already runs the
+app with the hardened runtime (ad-hoc). The one visible effect: dyld drops
+`DYLD_*` variables from a hardened process's environment, so shells in a
+pane don't inherit `DYLD_*` from the daemon's launch environment (set them in
+the shell's rc file). Tested locally with ad-hoc hardened signatures on the
+app and the bundled daemon (a hidden run: panes render, a new pane's shell
+runs commands); an ad-hoc test can't show a Developer ID-only difference
+(library validation then also admits libraries of the same team, which Civet
+has none of; Gatekeeper and notarization checks), so the dry run below is
+the real test.
+
+### Switching to Developer ID
+
+Once, by the maintainer (needs the Apple Developer Program, as Account
+Holder or Admin):
+
+1. **Certificate.** Xcode → Settings → Accounts → (team) → Manage
+   Certificates → **+** → *Developer ID Application*; or Keychain Access →
+   Certificate Assistant → Request a Certificate From a Certificate
+   Authority (saved to disk), then developer.apple.com → Certificates →
+   **+** → *Developer ID Application* (G2 Sub-CA), upload the request,
+   download the `.cer` and open it. The certificate and its private key are
+   now in the login keychain; `security find-identity -v -p codesigning`
+   prints the identity name. It is valid 5 years; signatures made before it
+   expires stay valid (timestamped). Renewing it keeps the team ID, so
+   installed apps don't notice.
+2. **Export.** Keychain Access → login → My Certificates → the
+   "Developer ID Application: …" entry (with its key) → Export → `.p12`
+   with a strong password. `base64 -i DeveloperID.p12 | pbcopy` is
+   `APPLE_CERTIFICATE`. Keep the `.p12` and password in a password manager.
+3. **App-specific password.** account.apple.com → Sign-In and Security →
+   App-Specific Passwords → generate one ("civet-notary"). The team ID is
+   under developer.apple.com → Account → Membership details.
+4. Optional, on a Mac with the certificate: a local signed, notarized build.
+   ```sh
+   xcrun notarytool store-credentials civet-notary --apple-id <id> --team-id <TEAMID> --password <app-specific>
+   NOTARY_PROFILE=civet-notary scripts/bundle.sh --sign "Developer ID Application: … (TEAMID)" --dmg --notarize
+   ```
+5. **Secrets.** Add the six secrets above (Settings → Secrets and variables
+   → Actions, or `gh secret set APPLE_CERTIFICATE < cert.b64` and so on).
+6. **Dry run** before tagging: Actions → **Release** → Run workflow, on
+   `main` or a branch (not a tag). Branch runs sign whenever the secrets
+   exist, publish nothing and keep the artifacts. The app job's summary must
+   say "Signing with Developer ID and notarizing."; download the
+   `app-aarch64` artifact and run the checks below on it.
+7. **Delete the variable** `ALLOW_UNSIGNED_RELEASES` (Settings → Secrets
+   and variables → Actions → Variables, or
+   `gh variable delete ALLOW_UNSIGNED_RELEASES`). From then on a stable tag
+   without all six secrets fails before publishing.
+8. Cut the release, ideally one without other risky changes.
+9. **Check the release** on a Mac (download with a browser, so it is
+   quarantined like a user's):
+   ```sh
+   spctl -a -vv /Applications/Civet.app         # accepted, source=Notarized Developer ID
+   codesign -dv --verbose=4 /Applications/Civet.app   # Authority=Developer ID Application: …, TeamIdentifier, flags=…(runtime), Timestamp=
+   codesign --verify --deep --strict --verbose=2 /Applications/Civet.app
+   codesign -dv --verbose=4 /Applications/Civet.app/Contents/Resources/civet-dist/civetd-*-apple-darwin
+   xcrun stapler validate /Applications/Civet.app
+   xcrun stapler validate Civet_X.Y.Z_macos-aarch64.dmg
+   spctl -a -vv -t open --context context:primary-signature Civet_X.Y.Z_macos-aarch64.dmg
+   ```
+   The DMG opens and the app starts with only the "downloaded from the
+   Internet" prompt (no `xattr`). Then **update from the previous ad-hoc
+   build**: install it (e.g. 0.12.0's `.app.zip`), Civet → Check for
+   Updates… → Restart to update; it must come back as the new version with
+   its sessions, and the checks above pass on the swapped bundle.
+
+### What changes for installed apps
+
+Going from ad-hoc to Developer ID changes the app's designated requirement
+from `cdhash H"…"` (a different one for every build) to
+`identifier "dev.civet.desktop" and anchor apple generic and … certificate
+leaf[subject.OU] = TEAMID` (the same for every release from then on):
+
+- **The update itself** works as any other: `kit::updater` checks only the
+  minisign signature and the signed version, not the code signature or
+  team (its `verify.rs` / `install.rs`), then swaps the bundle and
+  relaunches with `open -n`. The app downloads the tarball itself, so it
+  carries no quarantine flag: no Gatekeeper dialog after the swap, before
+  or after the switch. macOS's App Management protection allows it as it
+  allowed earlier updates (the app replaces its own bundle), and later ones
+  come from the same team.
+- **Privacy permissions** (TCC: Files and Folders such as Desktop,
+  Documents, Downloads and network or removable volumes, Local Network,
+  Full Disk Access) are stored against the code requirement. Ad-hoc grants
+  match one build only, so users may see these prompts once more on the
+  first signed version (shells in "This Mac" panes run under the local
+  `civetd` the app started, so their prompts name Civet); a Full Disk
+  Access grant may have to be switched off and on again in System Settings. From
+  then on grants survive updates.
+- **Notifications** are keyed by bundle id (`dev.civet.desktop`, unchanged)
+  and keep their settings. Civet keeps nothing in the keychain (ssh's own
+  keychain use belongs to `/usr/bin/ssh`), so there are no keychain prompts.
+- **Daemons**: a local `civetd` started by the ad-hoc build keeps running
+  with its panes across the update, as on any update. Mac hosts get the
+  Developer ID `civetd` with their next daemon upgrade; if the macOS
+  firewall is on there, it may ask once more to accept incoming connections
+  for it.
+- **New installs** from the DMG or `.app.zip` need no `xattr`; keep the
+  workaround above for older releases.
 
 ## In-app updates
 

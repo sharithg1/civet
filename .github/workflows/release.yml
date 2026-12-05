@@ -151,7 +151,12 @@ jobs:
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           f=dist/civetd-${{ matrix.target }}
           codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$f"
-          codesign --verify --verbose "$f"
+          codesign --verify --strict --verbose=2 "$f"
+      - name: remove signing keychain
+        if: always() && contains(matrix.target, '-apple-darwin')
+        run: |
+          keychain="$RUNNER_TEMP/civet-signing.keychain-db"
+          if [ -f "$keychain" ]; then security delete-keychain "$keychain"; fi
       - uses: actions/upload-artifact@v4
         with:
           name: daemon-${{ matrix.target }}
@@ -307,7 +312,19 @@ jobs:
             [ "$v" = "$VERSION" ] || { echo "::error::$f is civetd '$v', expected $VERSION"; exit 1; }
           done
           codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv --verbose=2 "$app"
           name="Civet_${VERSION}_macos-${{ matrix.arch }}"
+          # The update tarball is what installed apps unpack over themselves:
+          # it must hold the same sealed (and, when notarized, stapled) app.
+          unpacked="$RUNNER_TEMP/update-check"
+          rm -rf "$unpacked" && mkdir -p "$unpacked"
+          tar -xzf "out/$name.app.tar.gz" -C "$unpacked"
+          codesign --verify --deep --strict --verbose=2 "$unpacked/Civet.app"
+          if [ "${NOTARIZE:-}" = 1 ]; then
+            xcrun stapler validate "$unpacked/Civet.app"
+            xcrun stapler validate "out/$name.dmg"
+          fi
+          rm -rf "$unpacked"
           mkdir -p assets
           for f in "$name.dmg" "$name.app.zip" "$name.app.tar.gz"; do
             [ -f "out/$f" ] || { echo "::error::missing out/$f"; exit 1; }
@@ -320,6 +337,11 @@ jobs:
           name: app-${{ matrix.arch }}
           path: assets/*
           if-no-files-found: error
+      - name: remove signing keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/civet-signing.keychain-db"
+          if [ -f "$keychain" ]; then security delete-keychain "$keychain"; fi
 
   publish:
     name: publish GitHub Release

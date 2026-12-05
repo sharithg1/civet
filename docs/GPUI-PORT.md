@@ -676,8 +676,10 @@ the production key.
    bridge works either way (the Tauri updater checks only the minisign
    signature), but going from ad-hoc to Developer ID changes the app's
    designated requirement, so macOS may ask again for permissions it had
-   granted (notifications, folder access). Do that switch in its own release
-   if possible, not in the bridge.
+   granted (folder access, Local Network). Do that switch in its own release,
+   not in the bridge: the checklist and what users see are in
+   `docs/RELEASING.md` ("Switching to Developer ID", "What changes for
+   installed apps").
 
 **Rehearsed locally** (hidden, throwaway key, scratch copies):
 
@@ -702,4 +704,5 @@ the production key.
 - DMG: opens, `Civet.app` + Applications link (plain layout, no custom
   window layout).
 - Signed builds: `spctl -a -vv` and `codesign -dv --verbose=4` on the
-  installed app, `xcrun stapler validate`.
+  installed app, `xcrun stapler validate`, and an update from the last
+  ad-hoc build (`docs/RELEASING.md`, "Switching to Developer ID", step 9).
