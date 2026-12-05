@@ -26,7 +26,7 @@
 # What it does not cover: the Tauri app's UI ("Restart to update") and its
 # relaunch (`open -n` on the bundle; tauri 2.12 process::restart), nor the
 # production key (rehearsals never use it).
-# Needs: the Tauri CLI (TAURI_CLI), python3, rsync. SKIP_BUILD=1 reuses WORKDIR/gpui.
+# Needs: python3, rsync. SKIP_BUILD=1 reuses WORKDIR/gpui.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -41,7 +41,6 @@ case "$work" in /Applications*) echo "error: the work folder must be a scratch f
 port=${REHEARSAL_PORT:-18766}
 base="http://127.0.0.1:$port"
 arch=$(uname -m); [ "$arch" = arm64 ] && arch=aarch64
-read -r -a tauri_cli <<<"${TAURI_CLI:-npx --yes @tauri-apps/cli@2.12.3}"
 step() { echo; echo "==> $*"; }
 fail() { echo "BRIDGE REHEARSAL FAILED: $*" >&2; exit 1; }
 
@@ -74,7 +73,8 @@ fi
 step "throwaway key in $work/key"
 mkdir -p "$work/key"
 if [ ! -f "$work/key/bridge.key" ]; then
-    "${tauri_cli[@]}" signer generate --ci -f -p throwaway -w "$work/key/bridge.key" >/dev/null
+    cargo run --release --locked -q -p civet-update-signer -- \
+        generate --force -p throwaway -w "$work/key/bridge.key" >/dev/null
 fi
 pubkey=$(cat "$work/key/bridge.key.pub")
 
