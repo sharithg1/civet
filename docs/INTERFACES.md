@@ -44,6 +44,18 @@ Naming: the product is **Civet**. "Orca" means the existing Electron app at
   0.9, crossterm 0.29, libc, notify 8, dirs 7, tempfile, proptest, and for
   civet-app only gpui (`gpui-pre` 0.3.14), gpui_platform, gpui-component
   0.11, gpui-component-assets, rust-embed.
+
+  **Exception: civet-app** may declare a dependency directly in
+  `crates/civet-app/Cargo.toml` when no other crate uses it: kit (a git
+  dependency pinned by `rev`, in both `[dependencies]` and
+  `[dev-dependencies]`), crates that must match the exact version gpui /
+  gpui-component pin (`gpui-base`, `tree-sitter`, written `=x.y.z`), the
+  macOS-only crates under `[target.'cfg(target_os = "macos")'.dependencies]`
+  (`mac-notification-sys`, `objc2`, `objc2-foundation`), and other app-only
+  crates (`chrono`, `markdown`, `regex`, `rusqlite`; `base64` in
+  dev-dependencies). Give each one a comment saying what it is for and its
+  licence. A crate another workspace member also needs goes in the root
+  table. `deny.toml`'s licence rules apply to every dependency.
 - **No git2/gix.** Repos and worktrees are managed by running the `git` CLI.
 - **civet-app is not a default member.** `cargo check` at the root skips
   it; `cargo check --workspace` includes it. It pulls in GPUI and builds on
