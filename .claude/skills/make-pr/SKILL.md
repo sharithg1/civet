@@ -27,8 +27,15 @@ Run only the groups that match what changed, and fix failures before going on:
 | Changed | Run |
 | --- | --- |
 | any Rust | `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` |
-| Rust behaviour | `cargo nextest run --workspace --all-features --locked` (falls back to `cargo test` if nextest is missing) |
+| Rust behaviour | `cargo nextest run -p <crate> --all-features --locked` for each crate you changed (`cargo test -p <crate>` if nextest is missing) |
+| daemon, session, transport or protocol behaviour, or the e2e tests themselves | also the e2e tests that cover it: `cargo nextest run -p civetd --test e2e <filter>` and/or `-p civet-e2e <filter>` |
 | versions | `scripts/check-version.sh` |
+
+Don't run the whole workspace's tests (`--workspace`) locally: CI runs the
+full suite on macOS and Linux for every PR, and the e2e tests make it slow.
+Clippy and fmt still cover the whole workspace (they are fast and incremental).
+Under **Testing** in the PR body, list the crates/tests you ran and note
+"full suite: CI".
 
 If a check can't be run here (no toolchain, too slow, needs a real
 Claude/Codex session), say so under **Testing** in the PR body.
