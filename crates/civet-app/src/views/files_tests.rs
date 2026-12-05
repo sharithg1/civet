@@ -909,6 +909,68 @@ fn closing_the_window_with_edits_asks_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_crlf_file_saves_with_crlf_and_comes_back_clean(cx: &mut TestAppContext) {
+    let (state, fs, _) = env(cx, Vec::new());
+    fs.add_file("win.txt", "a\r\nb\r\n");
+    let (root, vcx) = open_root(cx);
+    can_save(&state, vcx);
+    let view = open_file(&state, &root, "win.txt", vcx);
+    // Enter types a bare LF; the save gives it the file's CRLF…
+    type_at(&view, 1, "x\n", vcx);
+    assert_eq!(buffer(&state, "win.txt", vcx), Some((true, None)));
+    vcx.simulate_keystrokes("cmd-s");
+    draw(vcx);
+    assert_eq!(host_text(&fs, "win.txt"), "a\r\nx\r\nb\r\n");
+    // …and the buffer is clean, though the editor still holds the LF.
+    assert_eq!(buffer(&state, "win.txt", vcx), Some((false, None)));
+    assert!(vcx.debug_bounds("title-tab-dirty").is_none());
+    let reload = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.reload(cx)));
+        draw(vcx);
+    };
+    reload(vcx);
+    assert_eq!(buffer(&state, "win.txt", vcx), Some((false, None)));
+}
+
+#[gpui::test]
+fn a_rename_during_a_save_does_not_strand_it(cx: &mut TestAppContext) {
+    let (state, fs, _) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    can_save(&state, vcx);
+    let view = open_file(&state, &root, "Cargo.toml", vcx);
+    type_at(&view, 0, "x", vcx);
+    // The save goes out, then the file is renamed before its reply lands.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| v.save(false, cx));
+        state.files.update(cx, |f, cx| {
+            f.move_buffers(H, W, "Cargo.toml", "Renamed.toml", cx)
+        });
+        state.store.update(cx, |s, cx| {
+            s.retarget_file_tabs(H, W, "Cargo.toml", "Renamed.toml", cx)
+        });
+    });
+    {
+        let mut s = fs.0.borrow_mut();
+        let body = s.files.remove("Cargo.toml").unwrap();
+        s.files.insert("Renamed.toml".into(), body);
+    }
+    draw(vcx);
+    let key = file_key(H, W, "Renamed.toml");
+    vcx.update(|_, cx| {
+        let f = state.files.read(cx);
+        let b = f.buffer(&key).expect("the buffer moved");
+        assert!(!b.saving && !b.dirty && b.conflict.is_none());
+    });
+    // The next edit saves to the new name.
+    let view = file_view(&root, vcx);
+    type_at(&view, 0, "y", vcx);
+    vcx.simulate_keystrokes("cmd-s");
+    draw(vcx);
+    assert!(host_text(&fs, "Renamed.toml").starts_with("yx[workspace]"));
+    assert_eq!(buffer(&state, "Renamed.toml", vcx), Some((false, None)));
+}
+
+#[gpui::test]
 fn markdown_edits_in_the_source_and_the_preview_follows(cx: &mut TestAppContext) {
     let (state, _fs, _) = env(cx, Vec::new());
     let (root, vcx) = open_root(cx);

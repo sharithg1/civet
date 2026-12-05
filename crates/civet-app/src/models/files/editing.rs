@@ -108,9 +108,15 @@ impl std::fmt::Debug for FileBuffer {
 }
 
 impl FileBuffer {
-    /// Whether the editor's text is `base`.
+    /// Whether saving the editor's text would write `base`: the same text,
+    /// or (in a CRLF file) the same once [`with_line_endings`] gives the
+    /// lines typed since a save their CRLF.
     fn matches_base(&self, cx: &App) -> bool {
-        *self.editor.read(cx).text() == *self.base.as_str()
+        let editor = self.editor.read(cx);
+        if *editor.text() == *self.base.as_str() {
+            return true;
+        }
+        self.base.contains('\r') && with_line_endings(&self.base, &editor.value()) == self.base
     }
 }
 
@@ -269,16 +275,26 @@ impl Files {
         let typed = b.editor.read(cx).value().to_string();
         let text = with_line_endings(&b.base, &typed).into_owned();
         let expected = (!overwrite).then(|| b.base_hash.clone());
+        // The buffer, by its editor: a rename while the save is in flight
+        // moves it to another key.
+        let id = b.editor.entity_id();
         let (host, wt, path) = split_file_key(key);
         let call = self
             .source
             .save_file(host, wt, path, text.clone().into_bytes(), expected);
         let name = super::base_name(path).to_owned();
-        let key = key.to_owned();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = call.await;
             let _ = this.update(cx, |f, cx| {
+                let Some(key) = f
+                    .buffers
+                    .iter()
+                    .find(|(_, b)| b.editor.entity_id() == id)
+                    .map(|(k, _)| k.clone())
+                else {
+                    return;
+                };
                 // A read that started before the save is stale now.
                 f.begin(format!("file\0{key}"));
                 let Some(b) = f.buffers.get_mut(&key) else {
