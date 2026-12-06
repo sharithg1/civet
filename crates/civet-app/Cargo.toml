@@ -19,7 +19,7 @@ required-features = ["screenshot"]
 
 [dependencies]
 anyhow.workspace = true
-# Local days for the usage roll-ups (logic/usage.rs).
+# Local days for the usage roll-ups (logic/usage.rs). MIT / Apache-2.0.
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 civet-client.workspace = true
 civet-proto.workspace = true
@@ -77,7 +77,7 @@ tracing-subscriber.workspace = true
 mac-notification-sys = "0.6.15"
 # Keep Mac Awake (awake.rs): an NSProcessInfo activity, i.e. a
 # PreventUserIdleSystemSleep power assertion. Already in the graph via GPUI;
-# only features are added.
+# only features are added. Both MIT.
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSString"] }
 
@@ -97,6 +97,7 @@ kit = { git = "https://github.com/sharithg1/kit", rev = "185ba5d8936c7ed2fd15b71
 civetd = { workspace = true, features = ["server"] }
 tempfile.workspace = true
 # Reading the published latest.json's signatures (updater/tests.rs).
+# MIT / Apache-2.0.
 base64 = "0.22"
 
 [lints]
