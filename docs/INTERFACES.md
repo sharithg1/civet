@@ -30,32 +30,30 @@ Naming: the product is **Civet**. "Orca" means the existing Electron app at
 
 ## 0. Ground rules
 
-- **Workspace.** Rust 2024 edition, `rust-version = 1.85`, stable toolchain.
+- **Workspace.** Rust 2024 edition, `rust-version = 1.85` (civet-app: 1.88,
+  which kit and GPUI need), stable toolchain.
   Rust is not on PATH in agent shells: prefix commands with
   `source ~/.cargo/env &&`.
 - **Dependencies** come only from `[workspace.dependencies]` in the root
   `Cargo.toml` (`foo.workspace = true`). Versions there are pinned and verified
-  to resolve. If you need a new crate, add it to the root table (append under
-  the right comment heading; do not edit other entries) and mention it in your
-  hand-off. Available: tokio, tokio-util, futures, quinn 0.11, rustls 0.23
-  (ring), rustls-pki-types, rcgen 0.14, sha2 0.11, getrandom, rand, subtle,
-  serde, serde_json, serde_bytes, postcard, bytes, hex, thiserror, anyhow,
-  tracing, tracing-subscriber, clap 4, alacritty_terminal 0.26, portable-pty
-  0.9, crossterm 0.29, libc, notify 8, dirs 7, tempfile, proptest, and for
-  civet-app only gpui (`gpui-pre` 0.3.14), gpui_platform, gpui-component
-  0.11, gpui-component-assets, rust-embed.
+  to resolve; that table, grouped under comment headings, is the list of
+  what's available. If you need a new crate, add it to the root table (append
+  under the right comment heading; do not edit other entries) and mention it
+  in your hand-off.
 
   **Exception: civet-app** may declare a dependency directly in
-  `crates/civet-app/Cargo.toml` when no other crate uses it: kit (a git
-  dependency pinned by `rev`, in both `[dependencies]` and
-  `[dev-dependencies]`), crates that must match the exact version gpui /
-  gpui-component pin (`gpui-base`, `tree-sitter`, written `=x.y.z`), the
-  macOS-only crates under `[target.'cfg(target_os = "macos")'.dependencies]`
-  (`mac-notification-sys`, `objc2`, `objc2-foundation`), and other app-only
-  crates (`chrono`, `markdown`, `regex`, `rusqlite`; `base64` in
-  dev-dependencies). Give each one a comment saying what it is for and its
-  licence. A crate another workspace member also needs goes in the root
-  table. `deny.toml`'s licence rules apply to every dependency.
+  `crates/civet-app/Cargo.toml` when no other workspace member uses it.
+  Today that is kit (a git dependency pinned by `rev`, in both
+  `[dependencies]` and `[dev-dependencies]`), crates that must match the
+  exact version gpui / gpui-component pin (`gpui-base`, `tree-sitter`,
+  written `=x.y.z`), the macOS-only crates under
+  `[target.'cfg(target_os = "macos")'.dependencies]` (`mac-notification-sys`,
+  `objc2`, `objc2-foundation`), and other app-only crates (currently
+  `chrono`, `markdown`, `regex`, `rusqlite`; `base64` in
+  dev-dependencies). A new app-only crate can go there too. Give each one a
+  comment saying what it is for and its licence. A crate another workspace
+  member also needs goes in the root table. `deny.toml`'s licence rules
+  apply to every dependency.
 - **No git2/gix.** Repos and worktrees are managed by running the `git` CLI.
 - **civet-app is not a default member.** `cargo check` at the root skips
   it; `cargo check --workspace` includes it. It pulls in GPUI and builds on
