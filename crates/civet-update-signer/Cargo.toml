@@ -1,0 +1,28 @@
+[package]
+name = "civet-update-signer"
+description = "Signs Civet's update bundles (.app.tar.gz -> .sig) the way the Tauri CLI's signer did"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "civet-update-signer"
+path = "src/main.rs"
+
+[dependencies]
+# minisign: the Tauri signer's format (see the root Cargo.toml).
+minisign.workspace = true
+# minisign-verify: every signature is checked the way kit::updater checks
+# downloads before it is written.
+minisign-verify.workspace = true
+base64.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

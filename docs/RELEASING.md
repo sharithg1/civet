@@ -169,16 +169,26 @@ The update bundles are signed with a minisign key separate from Apple's:
 
 | Secret | Value |
 |---|---|
-| `TAURI_SIGNING_PRIVATE_KEY` | contents of the private key file (`npx @tauri-apps/cli signer generate -w ~/.tauri/civet-updater.key`) |
+| `TAURI_SIGNING_PRIVATE_KEY` | contents of the private key file (`cargo run --release -p civet-update-signer -- generate -w ~/.tauri/civet-updater.key`) |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | its password |
 
-Tag runs fail without them. `scripts/bundle.sh` signs with the Tauri CLI's
-signer (`npx --yes @tauri-apps/cli@2.12.3 signer sign --app-version`, or
-`$TAURI_CLI`), which also signs the version into the signature (installed
-apps refuse a tarball announced under another version). **Keep a backup of the private key**: installed
+Tag runs fail without them. `scripts/bundle.sh` signs with
+`crates/civet-update-signer` (`civet-update-signer sign --app-version`),
+which writes what the Tauri CLI's `signer sign` did (the same `minisign`
+crate version, key files, environment variables and `.sig` format; its
+tests check it against signatures the Tauri CLI made) and also signs the
+version into the signature (installed apps refuse a tarball announced under
+another version). It refuses a private key whose public key is not the one
+the build trusts, and checks the new signature as installed apps do;
+`civet-update-signer verify --pubkey <key> --app-version <v> <file>` checks a
+tarball against its `.sig` the same way. `generate` makes a key pair in the
+Tauri CLI's format (`-p ''` for no password; the Tauri CLI's keys work as they
+are). **Keep a backup of the private key**: installed
 apps only accept updates signed by it, so losing it means users must
 reinstall by hand once a new key ships. Rotating the key takes two releases:
-one signed with the old key that carries the new public key, then the rest.
+one signed with the old key that carries the new public key (build it with
+`CIVET_UPDATER_SIGNING_PUBKEY` set to the old public key, which is what
+`bundle.sh` then checks the signing key against), then the rest.
 
 `scripts/bridge-rehearsal` (its own workspace) uses `tauri-plugin-updater`,
 which depends on `zip` 4 on Windows only, and every `zip` 4.x release is
@@ -227,7 +237,10 @@ or `--sign` names an identity, writes the update `.sig` only when
 `TAURI_SIGNING_PRIVATE_KEY(_PATH)` is set, and `latest.json` only with
 `--base-url`. Nothing is uploaded. `scripts/bundle.sh --help` lists the rest.
 It refuses a build without the updater linked in ("no updater linked in");
-`CIVET_ALLOW_NO_UPDATER=1` builds one anyway, for local tests only.
+`CIVET_ALLOW_NO_UPDATER=1` builds one anyway, for local tests only. Such a
+build trusts no updater key, so its tarball is signed with whatever key
+`TAURI_SIGNING_PRIVATE_KEY(_PATH)` holds (a throwaway one is fine) without
+the trusted-key check, unless `CIVET_UPDATER_SIGNING_PUBKEY` names a key.
 
 ### Rehearsing updates
 

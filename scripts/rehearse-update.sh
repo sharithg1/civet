@@ -6,7 +6,7 @@
 #
 #   scripts/rehearse-update.sh [WORKDIR]     # default: a new mktemp -d folder
 #
-# 1. generates a throwaway updater key (tauri signer generate);
+# 1. generates a throwaway updater key (civet-update-signer generate);
 # 2. builds version N and N+1 (copies of this tree, the second with the patch
 #    version bumped) with scripts/bundle.sh --features dev-hooks --no-daemons,
 #    trusting the throwaway key (CIVET_UPDATER_PUBKEY), sharing target/;
@@ -19,8 +19,7 @@
 # The relaunch is the dev driver's (the swapped bundle's executable, started
 # directly and hidden), not a release build's `open -n`, so nothing goes
 # through LaunchServices. Never touches /Applications or ~/.civet.
-# Needs: the Tauri CLI (TAURI_CLI, default npx --yes @tauri-apps/cli@2.12.3),
-# python3, rsync. SKIP_BUILD=1 reuses WORKDIR/n and WORKDIR/next.
+# Needs: python3, rsync. SKIP_BUILD=1 reuses WORKDIR/n and WORKDIR/next.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -31,7 +30,6 @@ mkdir -p "$work"
 work=$(cd "$work" && pwd)
 port=${REHEARSAL_PORT:-18765}
 arch=$(uname -m); [ "$arch" = arm64 ] && arch=aarch64
-read -r -a tauri_cli <<<"${TAURI_CLI:-npx --yes @tauri-apps/cli@2.12.3}"
 step() { echo; echo "==> $*"; }
 fail() { echo "REHEARSAL FAILED: $*" >&2; exit 1; }
 
@@ -52,7 +50,8 @@ trap cleanup EXIT
 step "throwaway key in $work/key"
 mkdir -p "$work/key"
 if [ ! -f "$work/key/rehearsal.key" ]; then
-    "${tauri_cli[@]}" signer generate --ci -f -p throwaway -w "$work/key/rehearsal.key" >/dev/null
+    cargo run --release --locked -q -p civet-update-signer -- \
+        generate --force -p throwaway -w "$work/key/rehearsal.key" >/dev/null
 fi
 export CIVET_UPDATER_PUBKEY
 CIVET_UPDATER_PUBKEY=$(cat "$work/key/rehearsal.key.pub")
