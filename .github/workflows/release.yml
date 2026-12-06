@@ -119,8 +119,9 @@ jobs:
           v=$(perl -0777 -ne 'print $1 if /\0CIVETD_VERSION=([^\0]{1,64})\0/' "$f")
           [ "$v" = "$VERSION" ] || { echo "::error::$f is civetd '$v', expected $VERSION"; exit 1; }
           if [ "${{ matrix.run }}" = true ]; then
-            "$f" version
-            "$f" version | grep -q "civetd $VERSION "
+            out=$("$f" version)
+            echo "$out"
+            grep -q "civetd $VERSION " <<<"$out"
           fi
       - name: sign
         if: contains(matrix.target, '-apple-darwin')
@@ -151,13 +152,24 @@ jobs:
           # shellcheck disable=SC2046
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           f=dist/civetd-${{ matrix.target }}
-          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$f"
-          codesign --verify --verbose "$f"
+          # Apple's timestamp server fails now and then.
+          for n in 1 2 3; do
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$f" && break
+            [ "$n" -lt 3 ] || exit 1
+            echo "codesign failed (attempt $n/3), retrying in 10s"
+            sleep 10
+          done
+          codesign --verify --strict --verbose=2 "$f"
       - uses: actions/upload-artifact@v4
         with:
           name: daemon-${{ matrix.target }}
           path: dist/civetd-${{ matrix.target }}
           if-no-files-found: error
+      - name: remove signing keychain
+        if: always() && contains(matrix.target, '-apple-darwin')
+        run: |
+          keychain="$RUNNER_TEMP/civet-signing.keychain-db"
+          if [ -f "$keychain" ]; then security delete-keychain "$keychain" || true; fi
 
   # The GPUI app (crates/civet-app), built, signed and packaged by
   # scripts/bundle.sh with the same bundle identity, artefact names, updater
@@ -167,7 +179,9 @@ jobs:
     name: Civet.app (${{ matrix.arch }})
     needs: [version, daemons]
     runs-on: macos-latest
-    timeout-minutes: 90
+    # The build (~10-30 min) plus up to two notarizations (app, DMG) of at
+    # most 30 min each (bundle.sh's notary_wait_s), with retries and margin.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -302,7 +316,19 @@ jobs:
             [ "$v" = "$VERSION" ] || { echo "::error::$f is civetd '$v', expected $VERSION"; exit 1; }
           done
           codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv --verbose=2 "$app"
           name="Civet_${VERSION}_macos-${{ matrix.arch }}"
+          # The update tarball is what installed apps unpack over themselves:
+          # it must hold the same sealed (and, when notarized, stapled) app.
+          unpacked="$RUNNER_TEMP/update-check"
+          rm -rf "$unpacked" && mkdir -p "$unpacked"
+          tar -xzf "out/$name.app.tar.gz" -C "$unpacked"
+          codesign --verify --deep --strict --verbose=2 "$unpacked/Civet.app"
+          if [ "${NOTARIZE:-}" = 1 ]; then
+            xcrun stapler validate "$unpacked/Civet.app"
+            xcrun stapler validate "out/$name.dmg"
+          fi
+          rm -rf "$unpacked"
           mkdir -p assets
           for f in "$name.dmg" "$name.app.zip" "$name.app.tar.gz"; do
             [ -f "out/$f" ] || { echo "::error::missing out/$f"; exit 1; }
@@ -315,6 +341,11 @@ jobs:
           name: app-${{ matrix.arch }}
           path: assets/*
           if-no-files-found: error
+      - name: remove signing keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/civet-signing.keychain-db"
+          if [ -f "$keychain" ]; then security delete-keychain "$keychain" || true; fi
 
   publish:
     name: publish GitHub Release
