@@ -23,7 +23,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long to wait for a started daemon to become ready.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a SIGTERMed daemon gets to release the lock.
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the state dir says about a daemon.
 #[derive(Debug)]
