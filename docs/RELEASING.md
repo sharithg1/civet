@@ -237,7 +237,10 @@ or `--sign` names an identity, writes the update `.sig` only when
 `TAURI_SIGNING_PRIVATE_KEY(_PATH)` is set, and `latest.json` only with
 `--base-url`. Nothing is uploaded. `scripts/bundle.sh --help` lists the rest.
 It refuses a build without the updater linked in ("no updater linked in");
-`CIVET_ALLOW_NO_UPDATER=1` builds one anyway, for local tests only.
+`CIVET_ALLOW_NO_UPDATER=1` builds one anyway, for local tests only. Such a
+build trusts no updater key, so its tarball is signed with whatever key
+`TAURI_SIGNING_PRIVATE_KEY(_PATH)` holds (a throwaway one is fine) without
+the trusted-key check, unless `CIVET_UPDATER_SIGNING_PUBKEY` names a key.
 
 ### Rehearsing updates
 

@@ -6,6 +6,7 @@
 //!   civet-update-signer verify --pubkey <base64> --app-version 0.12.0 <file>
 //!   civet-update-signer generate -w ~/.tauri/civet-updater.key
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -35,9 +36,12 @@ enum Command {
             hide_env_values = true
         )]
         private_key: Option<String>,
-        /// A file holding the private key (wins over --private-key).
+        /// A file holding the private key (wins over --private-key; empty:
+        /// unset).
+        // An OsString, not a PathBuf: clap's PathBuf parser rejects an empty
+        // value, and CI maps an unset secret to an empty variable.
         #[arg(short = 'f', long, env = "TAURI_SIGNING_PRIVATE_KEY_PATH")]
-        private_key_path: Option<PathBuf>,
+        private_key_path: Option<OsString>,
         /// The private key's password (unset: asked for on a terminal, else
         /// the empty password).
         #[arg(
@@ -83,13 +87,13 @@ enum Command {
     },
 }
 
-fn private_key(key: Option<String>, path: Option<PathBuf>) -> Result<String> {
+fn private_key(key: Option<String>, path: Option<OsString>) -> Result<String> {
     let read = |p: &std::path::Path| {
         std::fs::read_to_string(p)
             .with_context(|| format!("could not read the private key file {}", p.display()))
     };
-    if let Some(path) = path.filter(|p| !p.as_os_str().is_empty()) {
-        return read(&path);
+    if let Some(path) = path.filter(|p| !p.is_empty()) {
+        return read(std::path::Path::new(&path));
     }
     match key.filter(|k| !k.trim().is_empty()) {
         // `tauri build` also took a path here (`tauri signer sign` did not).
@@ -113,25 +117,10 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let sk =
                 civet_update_signer::secret_key(&private_key(key, private_key_path)?, password)?;
-            let own = civet_update_signer::public_key_of(&sk)?;
-            if let Some(trusted) = &pubkey {
-                let (own_id, trusted_id) = (
-                    civet_update_signer::key_id(&own)?,
-                    civet_update_signer::key_id(trusted)?,
-                );
-                if own_id != trusted_id {
-                    bail!(
-                        "the private key (key id {own_id}) is not the one the app trusts (key id {trusted_id}): \
-                         installed apps would refuse this update"
-                    );
-                }
-            }
-            let sig = civet_update_signer::sign_file(&sk, &file, &app_version)
+            // Checks the key and the signature against --pubkey before it
+            // writes the .sig.
+            let sig = civet_update_signer::sign_file(&sk, &file, &app_version, pubkey.as_deref())
                 .with_context(|| format!("could not sign {}", file.display()))?;
-            if let Some(trusted) = &pubkey {
-                civet_update_signer::verify_file(&file, trusted, &app_version)
-                    .context("the signature does not verify with the trusted public key")?;
-            }
             println!("{}", sig.display());
         }
         Command::Verify {
@@ -152,12 +141,8 @@ fn run(cli: Cli) -> Result<()> {
             password,
             force,
         } => {
-            if !force && write_keys.exists() {
-                bail!(
-                    "{} already exists (--force replaces it)",
-                    write_keys.display()
-                );
-            }
+            // Before asking for the password.
+            civet_update_signer::check_key_paths(&write_keys, force)?;
             let key = civet_update_signer::generate(password)?;
             let pub_path = civet_update_signer::save_key(&key, &write_keys, force)?;
             println!(

@@ -163,7 +163,7 @@ fn signs_and_verifies_files() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("Civet_1.2.3_macos-aarch64.app.tar.gz");
     fs::write(&file, PAYLOAD).unwrap();
-    let sig = sign_file(&tauri_key(), &file, "1.2.3").unwrap();
+    let sig = sign_file(&tauri_key(), &file, "1.2.3", Some(TAURI_PUB)).unwrap();
     assert_eq!(
         sig,
         dir.path().join("Civet_1.2.3_macos-aarch64.app.tar.gz.sig")
@@ -200,6 +200,74 @@ fn saves_keys_like_the_tauri_cli() {
     assert_eq!(fs::read_to_string(&path).unwrap(), key.secret);
     save_key(&other, &path, true).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), other.secret);
+    assert_eq!(fs::read_to_string(&pub_path).unwrap(), other.public);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    // Written through temporary files, none left over.
+    assert_eq!(fs::read_dir(dir.path().join("keys")).unwrap().count(), 2);
+    // Either file existing is enough to refuse, before anything is written.
+    fs::remove_file(&path).unwrap();
+    assert!(check_key_paths(&path, false).is_err());
+    assert!(save_key(&key, &path, false).is_err());
+    assert!(!path.exists());
+    check_key_paths(&path, true).unwrap();
+}
+
+#[test]
+fn debug_hides_the_secret_key() {
+    let key = generate(Some(String::new())).unwrap();
+    let shown = format!("{key:?}");
+    assert!(!shown.contains(&key.secret), "{shown}");
+    assert!(shown.contains(&key.public), "{shown}");
+}
+
+/// TAURI_PUB with the same key id but other key bytes.
+fn lookalike_public_key() -> String {
+    let text = decode_box("pub", TAURI_PUB).unwrap();
+    let (comment, b64) = text.split_once('\n').unwrap();
+    let mut bytes = STANDARD.decode(b64.trim()).unwrap();
+    // "Ed", the 8-byte key id, then the 32-byte key.
+    assert_eq!(bytes.len(), 42);
+    bytes[20] ^= 0xff;
+    let text = format!("{comment}\n{}\n", STANDARD.encode(bytes));
+    STANDARD.encode(text)
+}
+
+#[test]
+fn writes_no_signature_the_trusted_key_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Civet_1.2.3_macos-aarch64.app.tar.gz");
+    fs::write(&file, PAYLOAD).unwrap();
+    let sig = signature_path(&file);
+    let lookalike = lookalike_public_key();
+    assert_eq!(key_id(&lookalike).unwrap(), key_id(TAURI_PUB).unwrap());
+    // An older run's .sig goes too: it is not for this file.
+    fs::write(&sig, "stale").unwrap();
+    let err = sign_file(&tauri_key(), &file, "1.2.3", Some(&lookalike)).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("does not verify with the trusted public key"),
+        "{err:#}"
+    );
+    assert!(!sig.exists());
+    // Another key id: refused before signing.
+    fs::write(&sig, "stale").unwrap();
+    let err = sign_file(&tauri_key(), &file, "1.2.3", Some(TAURI_NOPW_PUB)).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("not the one the app trusts"),
+        "{err:#}"
+    );
+    assert!(!sig.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    // Without a trusted key, only the key's own check.
+    sign_file(&tauri_key(), &file, "1.2.3", None).unwrap();
+    verify_file(&file, TAURI_PUB, "1.2.3").unwrap();
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[test]

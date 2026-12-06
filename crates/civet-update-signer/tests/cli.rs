@@ -150,6 +150,40 @@ fn reads_a_key_file_and_a_passwordless_key() {
 }
 
 #[test]
+fn an_empty_key_path_is_unset() {
+    // As CI passes an unset secret: TAURI_SIGNING_PRIVATE_KEY_PATH="".
+    let dir = tempfile::tempdir().unwrap();
+    let file = tarball(dir.path());
+    let env = [
+        ("TAURI_SIGNING_PRIVATE_KEY", TAURI_KEY),
+        ("TAURI_SIGNING_PRIVATE_KEY_PATH", ""),
+        ("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "throwaway"),
+    ];
+    ok(&signer(
+        &env,
+        &[
+            "sign",
+            "--app-version",
+            "1.2.3",
+            "--pubkey",
+            TAURI_PUB,
+            &file,
+        ],
+    ));
+    ok(&signer(
+        &[],
+        &[
+            "verify",
+            "--pubkey",
+            TAURI_PUB,
+            "--app-version",
+            "1.2.3",
+            &file,
+        ],
+    ));
+}
+
+#[test]
 fn refuses_a_key_the_app_does_not_trust() {
     let dir = tempfile::tempdir().unwrap();
     let file = tarball(dir.path());
@@ -212,6 +246,14 @@ fn generates_keys_it_signs_with() {
         &["generate", "--force", "-p", "throwaway", "-w", key],
     ));
     let public = std::fs::read_to_string(format!("{key}.pub")).unwrap();
+    // An existing .pub alone is refused too, before the password prompt.
+    let other = dir.path().join("other.key");
+    std::fs::write(dir.path().join("other.key.pub"), &public).unwrap();
+    let out = signer(&[], &["generate", "-w", other.to_str().unwrap()]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("other.key.pub already exists"), "{err}");
+    assert!(!other.exists());
     let env = [
         ("TAURI_SIGNING_PRIVATE_KEY_PATH", key),
         ("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "throwaway"),

@@ -135,8 +135,41 @@ pub fn signature_path(file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Fails unless `sk`'s public key has the key id of `trusted` (base64 of
+/// a public key file): the cheap check, with a message naming both ids.
+/// [`sign_file`] also verifies the signature itself with `trusted`.
+pub fn ensure_trusted(sk: &SecretKey, trusted: &str) -> Result<()> {
+    let (own_id, trusted_id) = (key_id(&public_key_of(sk)?)?, key_id(trusted)?);
+    ensure!(
+        own_id == trusted_id,
+        "the private key (key id {own_id}) is not the one the app trusts (key id {trusted_id}): \
+         installed apps would refuse this update"
+    );
+    Ok(())
+}
+
 /// Signs `file` for `version` into `<file>.sig`; returns that path.
-pub fn sign_file(sk: &SecretKey, file: &Path, version: &str) -> Result<PathBuf> {
+///
+/// With `trusted` (base64 of the public key file the app trusts), the key
+/// must be that key ([`ensure_trusted`]) and the signature must verify with
+/// it. The `.sig` is written (through a temporary file) only once every
+/// check passed, and an older `.sig` is removed first, so a failed run
+/// leaves none behind.
+pub fn sign_file(
+    sk: &SecretKey,
+    file: &Path,
+    version: &str,
+    trusted: Option<&str>,
+) -> Result<PathBuf> {
+    let out = signature_path(file);
+    match fs::remove_file(&out) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("could not remove {}", out.display())),
+    }
+    if let Some(trusted) = trusted {
+        ensure_trusted(sk, trusted)?;
+    }
     let file_name = file
         .file_name()
         .with_context(|| format!("{} is not a file path", file.display()))?
@@ -144,9 +177,65 @@ pub fn sign_file(sk: &SecretKey, file: &Path, version: &str) -> Result<PathBuf> 
         .into_owned();
     let data = read(file)?;
     let sig = sign(sk, &data, &file_name, version)?;
-    let out = signature_path(file);
-    fs::write(&out, sig).with_context(|| format!("could not write {}", out.display()))?;
+    if let Some(trusted) = trusted {
+        verify(&data, &sig, trusted, version)
+            .context("the signature does not verify with the trusted public key")?;
+    }
+    write_replacing(&out, sig.as_bytes(), false)?;
     Ok(out)
+}
+
+/// `<path>.tmp-<pid>`, next to `path` (so a rename moves it into place).
+fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".tmp-{}", std::process::id()));
+    PathBuf::from(name)
+}
+
+/// Writes `contents` to a temporary file next to `path` (owner-only when
+/// `private`); returns its path, or removes it on failure.
+fn write_temp(path: &Path, contents: &[u8], private: bool) -> Result<PathBuf> {
+    use std::io::Write as _;
+    #[cfg(not(unix))]
+    let _ = private;
+    let tmp = temp_path(path);
+    let result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if private {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        let mut f = options.open(&tmp)?;
+        // The mode above only applies to a new file (a leftover temp file).
+        #[cfg(unix)]
+        if private {
+            f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        }
+        f.write_all(contents)?;
+        f.sync_all()
+    })();
+    match result {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e).with_context(|| format!("could not write {}", tmp.display()))
+        }
+    }
+}
+
+/// Moves `tmp` over `path`, or removes it on failure.
+fn rename_into_place(tmp: &Path, path: &Path) -> Result<()> {
+    fs::rename(tmp, path).or_else(|e| {
+        let _ = fs::remove_file(tmp);
+        Err(e).with_context(|| format!("could not write {}", path.display()))
+    })
+}
+
+/// Replaces `path` with `contents` all at once (temporary file + rename).
+fn write_replacing(path: &Path, contents: &[u8], private: bool) -> Result<()> {
+    let tmp = write_temp(path, contents, private)?;
+    rename_into_place(&tmp, path)
 }
 
 fn read(file: &Path) -> Result<Vec<u8>> {
@@ -195,12 +284,21 @@ pub fn verify_file(file: &Path, public_key: &str, version: &str) -> Result<()> {
 /// A new key pair, as `tauri signer generate` makes it: the secret key
 /// scrypt-encrypted with `password` (asked for on the terminal when
 /// `None`; `Some("")` for no password), both base64 of their key files.
-#[derive(Debug)]
 pub struct GeneratedKey {
     /// For `TAURI_SIGNING_PRIVATE_KEY`.
     pub secret: String,
     /// For `updater::PRODUCTION_PUBKEY` / `CIVET_UPDATER_PUBKEY`.
     pub public: String,
+}
+
+impl std::fmt::Debug for GeneratedKey {
+    // Never the secret key: an empty-password key can be used as it is.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedKey")
+            .field("secret", &"<redacted>")
+            .field("public", &self.public)
+            .finish()
+    }
 }
 
 pub fn generate(password: Option<String>) -> Result<GeneratedKey> {
@@ -217,14 +315,19 @@ pub fn generate(password: Option<String>) -> Result<GeneratedKey> {
     })
 }
 
-/// Writes `key` to `path` (owner-only) and `<path>.pub`, refusing to
-/// replace either unless `force`.
-pub fn save_key(key: &GeneratedKey, path: &Path, force: bool) -> Result<PathBuf> {
+/// `<path>.pub`, where [`save_key`] writes the public key.
+pub fn public_key_path(path: &Path) -> PathBuf {
     let mut pub_path = path.as_os_str().to_owned();
     pub_path.push(".pub");
-    let pub_path = PathBuf::from(pub_path);
+    PathBuf::from(pub_path)
+}
+
+/// Fails if [`save_key`] would refuse to write `path` / `<path>.pub`
+/// (either exists, without `force`), so callers can check before asking
+/// for a password.
+pub fn check_key_paths(path: &Path, force: bool) -> Result<()> {
     if !force {
-        for p in [path, pub_path.as_path()] {
+        for p in [path, public_key_path(path).as_path()] {
             ensure!(
                 !p.exists(),
                 "{} already exists (--force replaces it)",
@@ -232,29 +335,32 @@ pub fn save_key(key: &GeneratedKey, path: &Path, force: bool) -> Result<PathBuf>
             );
         }
     }
+    Ok(())
+}
+
+/// Writes `key` to `path` (owner-only) and `<path>.pub`, refusing to
+/// replace either unless `force`. Both are written to temporary files
+/// first and then renamed into place, so a failed write leaves the old pair.
+pub fn save_key(key: &GeneratedKey, path: &Path, force: bool) -> Result<PathBuf> {
+    let pub_path = public_key_path(path);
+    check_key_paths(path, force)?;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     }
-    write_private(path, &key.secret)?;
-    fs::write(&pub_path, &key.public)
-        .with_context(|| format!("could not write {}", pub_path.display()))?;
+    let secret_tmp = write_temp(path, key.secret.as_bytes(), true)?;
+    let public_tmp = match write_temp(&pub_path, key.public.as_bytes(), false) {
+        Ok(tmp) => tmp,
+        Err(e) => {
+            let _ = fs::remove_file(&secret_tmp);
+            return Err(e);
+        }
+    };
+    if let Err(e) = rename_into_place(&secret_tmp, path) {
+        let _ = fs::remove_file(&public_tmp);
+        return Err(e);
+    }
+    rename_into_place(&public_tmp, &pub_path)?;
     Ok(pub_path)
-}
-
-fn write_private(path: &Path, contents: &str) -> Result<()> {
-    use std::io::Write as _;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut f = options
-        .open(path)
-        .with_context(|| format!("could not write {}", path.display()))?;
-    // The mode above only applies to a new file.
-    #[cfg(unix)]
-    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    f.write_all(contents.as_bytes())?;
-    Ok(())
 }
 
 #[cfg(test)]

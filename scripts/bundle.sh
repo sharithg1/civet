@@ -29,7 +29,8 @@
 #       (crates/civet-update-signer: the `tauri signer sign --app-version <v>`
 #       format installed apps, Tauri and GPUI, verify), checked against
 #       CIVET_UPDATER_SIGNING_PUBKEY (default: the updater key the build trusts;
-#       the old key for a release that rotates it)
+#       the old key for a release that rotates it; a CIVET_ALLOW_NO_UPDATER=1
+#       build trusts none, so any key signs it unless that variable is set)
 #   CIVET_UPDATER_PUBKEY: build with this updater public key instead of the
 #       production one (local rehearsals with a throwaway key ONLY)
 #   CIVET_COMMIT / CIVET_COMMIT_DATE: shown in the About window (default: git HEAD)
@@ -42,7 +43,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
-usage() { sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 die() { echo "error: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
 
@@ -171,6 +172,9 @@ if [ -z "$trusted_pubkey" ]; then
     elif [ "${CIVET_ALLOW_NO_UPDATER:-0}" = 1 ]; then
         echo "warning: $exe has no updater linked in (updater::init is not called):" \
             "this build could never update itself" >&2
+        # It trusts no key, so there is none to check the signing key against
+        # (local tests sign it with a throwaway key).
+        trusted_pubkey=
     else
         # Shipping it would strand every install on this version.
         die "$exe has no updater linked in (is updater::init called at launch?);" \
@@ -255,8 +259,16 @@ if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || [ -n "${TAURI_SIGNING_PRIVATE_KEY_
     step "updater signature (civet-update-signer sign --app-version $version)"
     # The Tauri CLI's `signer sign` format, from the same environment
     # variables; it refuses a key whose public key installed apps don't trust.
+    signing_pubkey=${CIVET_UPDATER_SIGNING_PUBKEY:-$trusted_pubkey}
+    pubkey_args=()
+    if [ -n "$signing_pubkey" ]; then
+        pubkey_args=(--pubkey "$signing_pubkey")
+    else
+        echo "note: no updater key to check the signing key against (CIVET_ALLOW_NO_UPDATER=1)" >&2
+    fi
+    # (${a[@]+...}: bash 3.2 calls an empty array unbound under set -u.)
     cargo run --release --locked -q -p civet-update-signer -- sign --app-version "$version" \
-        --pubkey "${CIVET_UPDATER_SIGNING_PUBKEY:-$trusted_pubkey}" "$tgz" >/dev/null
+        ${pubkey_args[@]+"${pubkey_args[@]}"} "$tgz" >/dev/null
     [ -s "$tgz.sig" ] || die "no signature written to $tgz.sig"
 else
     echo "note: no TAURI_SIGNING_PRIVATE_KEY: the update tarball is not signed (no .sig, no latest.json)" >&2
