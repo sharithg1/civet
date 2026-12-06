@@ -156,7 +156,8 @@ they are also notarized. The run summary says which mode was used.
    standalone and copied into the app, byte for byte.
 2. **app**: the same throwaway keychain, then `scripts/bundle.sh --notarize`:
    - Signs inside-out: the bundled Mac daemon (kept as the daemons job signed
-     it; signed here only if ad-hoc, i.e. a local build), then `Civet.app`
+     it; signed here only if it has no Developer ID signature, i.e. a local
+     build), then `Civet.app`
      (`--options runtime --timestamp`, no entitlements), and checks it with
      `codesign --verify --deep --strict`. The Linux daemons in
      `Contents/Resources/civet-dist` are ELF, not code to macOS: they are
@@ -164,11 +165,14 @@ they are also notarized. The run summary says which mode was used.
    - Checks every Mach-O has a Developer ID authority, the hardened runtime
      and a timestamp (what notarization requires), so a mistake fails at once
      instead of as "Invalid" ten minutes later.
-   - Notarizes the app (a `ditto` zip, `notarytool submit --wait --timeout
-     45m --output-format json`). The status in the JSON result decides, not
-     the exit code: anything but `Accepted` fails the build and prints the
-     notary log (`notarytool log <id>`), which names each problem. A failed
-     upload (no submission id) is retried.
+   - Notarizes the app (a `ditto` zip): `notarytool submit` (retried only
+     while the upload returns no submission id, so nothing is uploaded
+     twice), then `notarytool wait <id>` and `notarytool info <id>`
+     (retried on errors such as a dropped connection), all within 30 minutes
+     per submission. The status in `info`'s JSON decides, not an exit code:
+     anything but `Accepted` fails the build and prints the notary log
+     (`notarytool log <id>`), which names each problem. The app job's
+     120-minute timeout covers the build and both notarizations.
    - Staples the ticket to the app (retried while the ticket reaches Apple's
      CDN), `stapler validate`s it and runs `spctl --assess`
      (informational). Only then are the `.app.tar.gz`, `.app.zip` and DMG

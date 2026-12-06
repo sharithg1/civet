@@ -97,6 +97,8 @@ if [ "$notarize" = 1 ]; then
     else
         die "--notarize needs NOTARY_PROFILE, or APPLE_ID + APPLE_PASSWORD + APPLE_TEAM_ID"
     fi
+    python3 -c '' 2>/dev/null ||
+        die "--notarize needs python3 (it reads notarytool's JSON; the Xcode Command Line Tools have it)"
 fi
 
 version=$(scripts/check-version.sh)
@@ -124,7 +126,7 @@ target_dir=${CARGO_TARGET_DIR:-target}
 bins=()
 for triple in "${triples[@]}"; do
     if [ "$build" = 1 ]; then
-        rustup target list --installed | grep -qx "$triple" || rustup target add "$triple"
+        grep -qx "$triple" <<<"$(rustup target list --installed)" || rustup target add "$triple"
         step "cargo build --release --target $triple"
         cargo build --release --locked -p civet-app --target "$triple" ${features:+--features "$features"}
     fi
@@ -207,9 +209,10 @@ xattr -cr "$app"
 # see docs/RELEASING.md). Only Mach-O is code: the Linux daemons in
 # Resources/civet-dist are plain resources, hashed into the app's seal. The
 # Mac daemons are Mach-O, so notarization needs them signed too, before the
-# app (inside-out): an ad-hoc one (a local build) gets the identity; one the
-# release's daemons job already signed with a Developer ID is kept as is (the
-# same file as the standalone download).
+# app (inside-out): one without a Developer ID signature (ad-hoc or unsigned:
+# a local build) gets the identity; one the release's daemons job already
+# signed with a Developer ID is kept as is (the same file as the standalone
+# download).
 sign_flags=(--force --options runtime)
 [ "$identity" = - ] || sign_flags+=(--timestamp)
 
@@ -228,7 +231,7 @@ retry() { # <tries> <delay s> <command...>
 # error instead of an "Invalid" from Apple ten minutes later.
 check_notarizable() { # <code>
     local d
-    d=$(codesign -dv --verbose=2 "$1" 2>&1)
+    d=$(codesign -dv --verbose=2 "$1" 2>&1) || die "$1 is not signed: $d"
     grep -q '^Authority=Developer ID Application' <<<"$d" ||
         die "$1 is not signed with a Developer ID Application certificate"
     grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]*\([^)]*runtime' <<<"$d" ||
@@ -242,7 +245,9 @@ if [ -n "$staged" ]; then
 fi
 if [ "$identity" != - ]; then
     for f in ${mac_daemons[@]+"${mac_daemons[@]}"}; do
-        if codesign -dv "$f" 2>&1 | grep -q 'Signature=adhoc'; then
+        # Captured first: grep -q in a pipeline can SIGPIPE codesign (pipefail).
+        sig=$(codesign -dv --verbose=2 "$f" 2>&1 || true)
+        if ! grep -q '^Authority=Developer ID Application' <<<"$sig"; then
             step "codesign $f"
             retry 3 10 codesign "${sign_flags[@]}" --sign "$identity" "$f"
         fi
@@ -256,32 +261,68 @@ fi
 retry 3 10 codesign "${sign_flags[@]}" --sign "$identity" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
-# Submits <file>, waits, and fails unless Apple accepted it, printing the
-# notary log (which names each problem). The status is read from the JSON
-# result rather than trusted to the exit code.
+# Prints <key>'s string value from the JSON notarytool printed (stdin), or
+# nothing. The whole input is tried, then each line from the last, so stray
+# non-JSON lines don't matter. python3, not `plutil -extract … raw` (macOS 12+).
+json_field() { # <key>
+    python3 -I -c '
+import json, sys
+key, text = sys.argv[1], sys.stdin.read()
+for c in [text] + text.splitlines()[::-1]:
+    try:
+        v = json.loads(c)
+    except ValueError:
+        continue
+    if isinstance(v, dict) and isinstance(v.get(key), str):
+        print(v[key])
+        break
+' "$1" 2>/dev/null || true
+}
+# How long one submission may take, waits and their retries included. Two of
+# these (app, DMG) plus the build fit in the app job's timeout-minutes
+# (.github/workflows/release.yml); Apple usually answers within minutes.
+notary_wait_s=1800
+notary_retry_delay=30
+# Notarizes <file> and fails unless Apple accepted it, printing the notary log
+# (which names each problem). Upload, wait and status are separate steps, so a
+# dropped connection while waiting retries the wait, never the upload (which
+# would queue a duplicate submission). The status is read from `notarytool
+# info`'s JSON rather than trusted to an exit code.
 notarize() { # <file>
-    local out="" id="" status="" rc n
+    local file=$1 out id="" status="" n left
     for n in 1 2 3; do
-        rc=0
-        out=$(xcrun notarytool submit "$1" "${notary_auth[@]}" --wait --timeout 45m \
-            --output-format json) || rc=$?
-        out=$(printf '%s\n' "$out" | grep '^{' | tail -n 1 || true)
-        id=$(plutil -extract id raw -o - - <<<"$out" 2>/dev/null || true)
-        status=$(plutil -extract status raw -o - - <<<"$out" 2>/dev/null || true)
-        # No submission id: the upload itself failed; anything else is final.
+        out=$(xcrun notarytool submit "$file" "${notary_auth[@]}" --output-format json || true)
+        id=$(json_field id <<<"$out")
         [ -z "$id" ] || break
-        echo "notarytool submit $1 failed (exit $rc, attempt $n/3): ${out:-no output}" >&2
-        [ "$n" = 3 ] || sleep 30
+        echo "notarytool submit $file: no submission id (attempt $n/3): ${out:-no output}" >&2
+        [ "$n" != 3 ] || die "notarization of $file failed: the upload failed 3 times"
+        sleep "$notary_retry_delay"
     done
-    echo "notarization of $1: ${status:-no result} (submission ${id:-none})"
-    if [ "$status" != Accepted ]; then
+    echo "notarization of $file: submission $id"
+    local deadline=$((SECONDS + notary_wait_s))
+    for n in 1 2 3 4 5; do
+        left=$((deadline - SECONDS))
+        [ "$left" -gt 0 ] || break
+        xcrun notarytool wait "$id" "${notary_auth[@]}" --timeout "$left" --output-format json >/dev/null ||
+            echo "notarytool wait $id failed or timed out (attempt $n/5)" >&2
+        out=$(retry 3 "$notary_retry_delay" xcrun notarytool info "$id" "${notary_auth[@]}" \
+            --output-format json || true)
+        status=$(json_field status <<<"$out")
+        case "$status" in
+            "" | "In Progress") [ "$n" = 5 ] || sleep "$notary_retry_delay" ;;
+            *) break ;;
+        esac
+    done
+    echo "notarization of $file: ${status:-no result} (submission $id)"
+    [ "$status" != Accepted ] || return 0
+    if [ "$status" = "In Progress" ]; then
+        echo "still in progress after ${notary_wait_s}s: xcrun notarytool info $id" >&2
+    else
         [ -z "$out" ] || echo "$out" >&2
-        if [ -n "$id" ]; then
-            echo "notary log for $id:" >&2
-            xcrun notarytool log "$id" "${notary_auth[@]}" >&2 || true
-        fi
-        die "notarization of $1 failed (${status:-no result})"
+        echo "notary log for $id:" >&2
+        xcrun notarytool log "$id" "${notary_auth[@]}" >&2 || true
     fi
+    die "notarization of $file failed (${status:-no result})"
 }
 # The ticket can take a moment to reach the CDN after "Accepted".
 staple() { # <file>
@@ -308,10 +349,12 @@ fi
 step "$name.app.tar.gz"
 tgz="$out/$name.app.tar.gz"
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -czf "$tgz" -C "$out" Civet.app
-if tar -tzf "$tgz" | grep -Ev '^Civet\.app(/|$)' | grep -q .; then
+# Listed first: grep -q in a pipeline can SIGPIPE tar (pipefail), hiding a match.
+entries=$(tar -tzf "$tgz")
+if grep -Evq '^Civet\.app(/|$)' <<<"$entries"; then
     die "$tgz has entries outside Civet.app/"
 fi
-if tar -tzf "$tgz" | grep -q '/\._'; then
+if grep -q '/\._' <<<"$entries"; then
     die "$tgz has AppleDouble (._) entries"
 fi
 ditto -c -k --keepParent "$app" "$out/$name.app.zip"
