@@ -41,7 +41,9 @@ app.
 
 The theme, fonts, chrome, toasts, platform hooks, the generic updater and the
 dev input / screenshot tooling come from [kit](https://github.com/sharithg1/kit),
-a git dependency pinned by `rev` in `crates/civet-app/Cargo.toml` (both the
+a git dependency pinned by release tag (`tag = "vX.Y.Z"`, see kit's
+[releases](https://github.com/sharithg1/kit/releases)) in
+`crates/civet-app/Cargo.toml` (both the
 `[dependencies]` and `[dev-dependencies]` lines). kit pins gpui /
 gpui-component with `=`, and the workspace `Cargo.toml` must pin exactly the
 same versions.
@@ -57,8 +59,9 @@ kit = { path = "kit" }   # relative to the directory holding .cargo/
 ```
 
 That applies to every repo under that directory (Boa too), so remove it when
-done. Land the change in kit first (its own CI and PR), then bump the `rev`
-here in a Civet PR.
+done. Land the change in kit first (its own CI and PR) and release it (kit's
+README, "Releases"), then bump the `tag` here and run `cargo update -p kit`
+in a Civet PR.
 
 ## Protocol compatibility
 

@@ -43,7 +43,7 @@ Naming: the product is **Civet**. "Orca" means the existing Electron app at
 
   **Exception: civet-app** may declare a dependency directly in
   `crates/civet-app/Cargo.toml` when no other workspace member uses it.
-  Today that is kit (a git dependency pinned by `rev`, in both
+  Today that is kit (a git dependency pinned by release tag, in both
   `[dependencies]` and `[dev-dependencies]`), crates that must match the
   exact version gpui / gpui-component pin (`gpui-base`, `tree-sitter`,
   written `=x.y.z`), the macOS-only crates under

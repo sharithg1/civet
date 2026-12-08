@@ -3911,7 +3911,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 [[package]]
 name = "kit"
 version = "0.1.0"
-source = "git+https://github.com/sharithg1/kit?rev=2732c849c854c28bf89268ed4d0ef22e24f52a3f#2732c849c854c28bf89268ed4d0ef22e24f52a3f"
+source = "git+https://github.com/sharithg1/kit?tag=v0.1.0#2732c849c854c28bf89268ed4d0ef22e24f52a3f"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
