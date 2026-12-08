@@ -25,7 +25,7 @@ use gpui::{
 };
 
 use super::glyphs::{self, Prim};
-use super::options::{ExtraColors, SCROLLBAR_WIDTH, SLIDER_RADIUS};
+use super::options::{SCROLLBAR_WIDTH, SLIDER_RADIUS};
 use super::screen::{Point as CellPoint, Screen};
 use super::search::Match;
 use super::view::TerminalView;
@@ -292,7 +292,9 @@ fn style_of(cell: &Cell, mark: Mark, link: bool, colors: &TerminalColors) -> Cel
         Mark::None => {}
         Mark::Selected => {
             bg = Some(colors.selection_background);
-            fg = colors.selection_foreground;
+            if let Some(selected) = colors.selection_foreground {
+                fg = selected;
+            }
         }
         // Find decorations paint their background over the cell's (the
         // text keeps its colour).
@@ -643,7 +645,6 @@ impl gpui::Element for TerminalElement {
         };
 
         let colors = cx.palette().term.clone();
-        let extra = ExtraColors::dark();
         let focused = self.focus.is_focused(window);
         let view = self.view.read(cx);
         let screen = &view.screen;
@@ -801,9 +802,9 @@ impl gpui::Element for TerminalElement {
             });
         let slider_color = match view.slider_look {
             SliderLook::Hidden => None,
-            SliderLook::Visible => Some(extra.slider),
-            SliderLook::Hover => Some(extra.slider_hover),
-            SliderLook::Dragging => Some(extra.slider_active),
+            SliderLook::Visible => Some(colors.slider),
+            SliderLook::Hover => Some(colors.slider_hover),
+            SliderLook::Dragging => Some(colors.slider_active),
         };
         if let (Some(b), Some(c)) = (slider, slider_color) {
             out.slider = Some((b, c));
@@ -831,14 +832,17 @@ impl gpui::Element for TerminalElement {
                 last_line = Some(m.start.line);
                 let i = m.start.line.saturating_sub(first) as f32;
                 let y = track.origin.y + th * (i / total as f32) - mark_h / 2.;
-                marks.push((Bounds::new(point(x, y), size(w, mark_h)), extra.match_ruler));
+                marks.push((
+                    Bounds::new(point(x, y), size(w, mark_h)),
+                    colors.match_ruler,
+                ));
             }
             if let Some(a) = view.find.active {
                 let i = a.start.line.saturating_sub(first) as f32;
                 let y = track.origin.y + th * (i / total as f32) - mark_h / 2.;
                 marks.push((
                     Bounds::new(point(x, y), size(w, mark_h)),
-                    extra.active_match_ruler,
+                    colors.active_match_ruler,
                 ));
             }
             out.ruler = marks;

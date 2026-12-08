@@ -17,8 +17,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, Context, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement,
     ListAlignment, ListHorizontalSizingBehavior, ListState, ParentElement as _, Pixels, Render,
-    ScrollStrategy, SharedString, Styled as _, StyledText, Task, UniformListScrollHandle, Window,
-    div, font, list, px, uniform_list,
+    ScrollStrategy, SharedString, Styled as _, StyledText, Subscription, Task,
+    UniformListScrollHandle, Window, div, font, list, px, uniform_list,
 };
 use gpui_component::scroll::Scrollbar;
 
@@ -90,6 +90,8 @@ pub struct HighlightedText {
     /// The line [`Self::reveal_line`] marked (0-based).
     marked: Option<usize>,
     _highlight: Option<Task<()>>,
+    /// Re-highlights when the theme changes.
+    _theme: Subscription,
 }
 
 impl HighlightedText {
@@ -110,6 +112,7 @@ impl HighlightedText {
             wrap: None,
             marked: None,
             _highlight: None,
+            _theme: cx.observe_global::<crate::theme::Palette>(|this, cx| this.start_highlight(cx)),
         };
         this.set_text(text, lang, cx);
         this
@@ -170,13 +173,22 @@ impl HighlightedText {
         if self.marked.is_some_and(|m| m >= self.lines.len()) {
             self.marked = None;
         }
-        self.text = text.clone();
+        self.text = text;
         self.lang = lang;
         self.tokens = None;
-        self._highlight = lang.map(|lang| {
+        self.start_highlight(cx);
+        cx.notify();
+    }
+
+    /// Tokenizes the text in the background in the theme's colours (the
+    /// old tokens stay until the new ones land).
+    fn start_highlight(&mut self, cx: &mut Context<Self>) {
+        let text = self.text.clone();
+        let syntax = crate::theme::current_syntax(cx);
+        self._highlight = self.lang.map(|lang| {
             cx.spawn(async move |this, cx| {
                 let tokens = cx
-                    .background_spawn(async move { highlight(&text, lang) })
+                    .background_spawn(async move { highlight(&text, lang, &syntax) })
                     .await;
                 let Some(tokens) = tokens else { return };
                 this.update(cx, |this, cx| {

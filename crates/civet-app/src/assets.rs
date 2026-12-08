@@ -46,6 +46,8 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     Layers,
     ListEnd,
     Lock,
+    // kit's colour theme picker (its header).
+    Palette,
     // The file tab's Save button.
     Save,
     Send,
@@ -102,6 +104,13 @@ impl AssetSource for Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// kit's colour theme picker draws `IconName::Palette`, which isn't in
+    /// gpui-component's default set.
+    #[test]
+    fn kits_theme_picker_icon_is_embedded() {
+        assert!(Assets.load("icons/palette.svg").unwrap().is_some());
+    }
 
     /// Every `IconName::X` written in the app's sources loads.
     #[test]

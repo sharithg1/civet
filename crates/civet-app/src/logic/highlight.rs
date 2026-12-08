@@ -2,7 +2,10 @@
 //! (lib/highlight.ts). The Tauri app used Shiki's TextMate grammars with
 //! GitHub's `github-dark-default` theme; here the grammars are tree-sitter's
 //! (gpui-component's `highlighter`, features in Cargo.toml) and
-//! [`GithubDark`] maps their capture names onto the same theme's colours.
+//! [`SyntaxStyles`] maps their capture names onto the current colour
+//! theme's [`Syntax`] the way that theme maps TextMate scopes (on the
+//! default theme, the same `github-dark-default` colours). Callers pass the
+//! theme's syntax colours in and highlight again when the theme changes.
 //!
 //! The file editor highlights as it is typed in through [`EditorHighlighter`]
 //! (gpui-component's editor asks it for styled runs; it reparses
@@ -26,7 +29,7 @@ use gpui_component::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter,
     InputHighlighterFactory, Rope, RopeExt as _,
 };
-use kit::theme::hex;
+use kit::theme::Syntax;
 
 /// Text longer than this (characters) stays plain: tokenizing is slow and
 /// the result is a run per token.
@@ -284,61 +287,28 @@ fn patch_grammars() {
     });
 }
 
-/// `github-dark-default`'s colours (Shiki's theme, from primer's
-/// github-vscode-theme, MIT).
-pub mod colors {
-    use gpui::Hsla;
-    use kit::theme::hex;
-
-    /// `editor.foreground`: code that no rule colours.
-    pub fn foreground() -> Hsla {
-        hex(0xe6edf3)
-    }
-    /// comment.
-    pub fn comment() -> Hsla {
-        hex(0x8b949e)
-    }
-    /// keyword, storage, operators.
-    pub fn keyword() -> Hsla {
-        hex(0xff7b72)
-    }
-    /// constant, support, variable.language, entity.
-    pub fn constant() -> Hsla {
-        hex(0x79c0ff)
-    }
-    /// entity.name (types, sections), variable.
-    pub fn entity() -> Hsla {
-        hex(0xffa657)
-    }
-    /// entity.name.function.
-    pub fn function() -> Hsla {
-        hex(0xd2a8ff)
-    }
-    /// entity.name.tag, markup.inserted, JSON keys.
-    pub fn tag() -> Hsla {
-        hex(0x7ee787)
-    }
-    /// string.
-    pub fn string() -> Hsla {
-        hex(0xa5d6ff)
-    }
-    /// markup.deleted, invalid.
-    pub fn deleted() -> Hsla {
-        hex(0xffa198)
-    }
+/// The syntax colours of the default theme (`github-dark-default`, what
+/// the Tauri app highlighted with): what tests compare against.
+pub fn default_syntax() -> Syntax {
+    kit::theme::Palette::dark().syntax
 }
 
 /// Resolves tree-sitter capture names (`keyword`, `function.method`…) to
-/// `github-dark-default` styles, for one Shiki language (a few captures
+/// the theme's [`Syntax`] colours (mapped the way `github-dark-default`
+/// maps TextMate scopes), for one Shiki language (a few captures
 /// colour differently per language, as Shiki's scopes do).
 #[derive(Debug, Clone, Copy)]
-pub struct GithubDark {
+pub struct SyntaxStyles {
     lang: &'static str,
+    syntax: Syntax,
 }
 
-impl GithubDark {
-    pub fn new(lang: &'static str) -> Self {
-        Self { lang }
+impl SyntaxStyles {
+    pub fn new(lang: &'static str, syntax: &Syntax) -> Self {
+        Self {
+            lang,
+            syntax: *syntax,
+        }
     }
 
     fn color(c: Hsla) -> HighlightStyle {
@@ -357,7 +327,12 @@ impl GithubDark {
 
     /// The style of one exact capture name, None to try its parent.
     fn exact(&self, name: &str) -> Option<HighlightStyle> {
-        use colors::*;
+        let s = &self.syntax;
+        let (foreground, comment, keyword, operator) =
+            (|| s.plain, || s.comment, || s.keyword, || s.operator);
+        let (constant, number, entity, function) =
+            (|| s.constant, || s.number, || s.type_, || s.function);
+        let (tag, string, deleted) = (|| s.tag, || s.string, || s.invalid);
         let lang = self.lang;
         if lang == "diff" {
             // tree-sitter-diff's own (arbitrary) captures.
@@ -382,9 +357,8 @@ impl GithubDark {
             "comment" => Self::color(comment()),
             // Shiki's TOML / INI leave `=` plain.
             "operator" if matches!(lang, "toml" | "ini") => Self::color(foreground()),
-            "keyword" | "operator" | "preproc" | "conditional" | "repeat" | "include" => {
-                Self::color(keyword())
-            }
+            "operator" => Self::color(operator()),
+            "keyword" | "preproc" | "conditional" | "repeat" | "include" => Self::color(keyword()),
             "string" | "string.regex" | "string.special" | "text.reference" | "link_text"
             | "text.uri" => Self::color(string()),
             // `markup.underline.link`: underlined, in the foreground.
@@ -404,9 +378,9 @@ impl GithubDark {
                 }),
                 ..HighlightStyle::default()
             },
+            "number" => Self::color(number()),
             "string.escape"
             | "string.special.symbol"
-            | "number"
             | "boolean"
             | "constant"
             | "variable.builtin"
@@ -437,7 +411,7 @@ impl GithubDark {
     }
 }
 
-impl HighlightStyleResolver for GithubDark {
+impl HighlightStyleResolver for SyntaxStyles {
     fn style(&self, name: &str) -> Option<HighlightStyle> {
         // `function.method.call` → `function.method` → `function`.
         let mut name = name;
@@ -459,7 +433,11 @@ pub type HighlightLines = Vec<HighlightLine>;
 
 /// Style runs over the whole of `text` for Shiki language `lang`, gaps in
 /// the theme's foreground; None when it has no grammar or is too long.
-pub fn highlight_runs(text: &str, lang: &str) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
+pub fn highlight_runs(
+    text: &str,
+    lang: &str,
+    syntax: &Syntax,
+) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
     let grammar = grammar_for(lang)?;
     let lang = LANGUAGES.iter().find(|l| **l == lang).copied()?;
     if text.chars().count() > MAX_HIGHLIGHT_CHARS {
@@ -471,9 +449,9 @@ pub fn highlight_runs(text: &str, lang: &str) -> Option<Vec<(Range<usize>, Highl
     patch_grammars();
     let mut highlighter = SyntaxHighlighter::new(grammar);
     highlighter.update(None, &Rope::from_str(text), None);
-    let fg = colors::foreground();
+    let fg = syntax.plain;
     let runs = highlighter
-        .styles(&(0..text.len()), &GithubDark::new(lang))
+        .styles(&(0..text.len()), &SyntaxStyles::new(lang, syntax))
         .into_iter()
         .filter(|(r, _)| !r.is_empty())
         .map(|(r, mut style)| {
@@ -481,7 +459,7 @@ pub fn highlight_runs(text: &str, lang: &str) -> Option<Vec<(Range<usize>, Highl
             if matches!(grammar, "toml") && !in_table_header(text, r.start) {
                 // tree-sitter-toml captures every bare key `@type`; Shiki
                 // colours only the `[table]` names, keys stay plain.
-                if style.color == Some(colors::entity()) {
+                if style.color == Some(syntax.type_) {
                     style.color = Some(fg);
                 }
             }
@@ -499,8 +477,9 @@ fn cover(
     grammar: &str,
     range: &Range<usize>,
     runs: Vec<(Range<usize>, HighlightStyle)>,
+    syntax: &Syntax,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let fg = plain_style();
+    let fg = plain_style(syntax);
     let mut out = Vec::with_capacity(runs.len() * 2 + 1);
     let mut at = range.start;
     for (r, mut style) in runs {
@@ -511,15 +490,15 @@ fn cover(
         if r.start > at {
             out.push((at..r.start, fg));
         }
-        style.color.get_or_insert(colors::foreground());
-        if grammar == "toml" && style.color == Some(colors::entity()) {
+        style.color.get_or_insert(syntax.plain);
+        if grammar == "toml" && style.color == Some(syntax.type_) {
             let start = text.line_start_offset(text.offset_to_point(r.start).row);
             let header = text
                 .chars_at(start)
                 .find(|c| !c.is_whitespace() || *c == '\n')
                 .is_some_and(|c| c == '[');
             if !header {
-                style.color = Some(colors::foreground());
+                style.color = Some(syntax.plain);
             }
         }
         at = r.end;
@@ -533,12 +512,13 @@ fn cover(
 
 /// The file editor's highlighter: gpui-component's tree-sitter
 /// [`SyntaxHighlighter`] for the Shiki language's grammar, reparsed
-/// incrementally on each edit, its captures resolved with [`GithubDark`]
+/// incrementally on each edit, its captures resolved with [`SyntaxStyles`]
 /// (not the editor theme's resolver, so an edited file looks like a read
 /// one). Folding is off.
 pub struct EditorHighlighter {
     lang: &'static str,
     grammar: &'static str,
+    syntax: Syntax,
     inner: SyntaxHighlighter,
 }
 
@@ -552,13 +532,14 @@ impl std::fmt::Debug for EditorHighlighter {
 
 impl EditorHighlighter {
     /// The highlighter for Shiki language `lang`, None without a grammar.
-    pub fn new(lang: &str) -> Option<Self> {
+    pub fn new(lang: &str, syntax: &Syntax) -> Option<Self> {
         let lang = LANGUAGES.iter().find(|l| **l == lang).copied()?;
         let grammar = grammar_for(lang)?;
         patch_grammars();
         Some(Self {
             lang,
             grammar,
+            syntax: *syntax,
             inner: SyntaxHighlighter::new(grammar),
         })
     }
@@ -566,12 +547,14 @@ impl EditorHighlighter {
     /// The factory to install on a file's [`EditorState`] (its language is
     /// the Shiki id). Text over [`MAX_HIGHLIGHT_CHARS`] stays plain, as in
     /// a read-only tab: the editor asks once, when it first lays out.
-    pub fn factory(chars: usize) -> InputHighlighterFactory {
+    /// Install a new one when the theme changes (`syntax` is baked in).
+    pub fn factory(chars: usize, syntax: &Syntax) -> InputHighlighterFactory {
+        let syntax = *syntax;
         Rc::new(move |lang| {
             if chars > MAX_HIGHLIGHT_CHARS {
                 return None;
             }
-            Self::new(lang).map(|h| Box::new(h) as Box<dyn InputHighlighter>)
+            Self::new(lang, &syntax).map(|h| Box::new(h) as Box<dyn InputHighlighter>)
         })
     }
 }
@@ -611,8 +594,10 @@ impl InputHighlighter for EditorHighlighter {
         range: &Range<usize>,
         _: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        let runs = self.inner.styles(range, &GithubDark::new(self.lang));
-        cover(self.inner.text(), self.grammar, range, runs)
+        let runs = self
+            .inner
+            .styles(range, &SyntaxStyles::new(self.lang, &self.syntax));
+        cover(self.inner.text(), self.grammar, range, runs, &self.syntax)
     }
 
     fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
@@ -630,17 +615,18 @@ fn in_table_header(text: &str, at: usize) -> bool {
 /// `text` highlighted as Shiki language `lang` (from [`language_for_path`] /
 /// [`language_for_fence`]), as runs per line; None when there is no grammar
 /// for it or the text is too long.
-pub fn highlight(text: &str, lang: &str) -> Option<HighlightLines> {
-    let runs = highlight_runs(text, lang)?;
-    Some(split_lines(text, &runs))
+pub fn highlight(text: &str, lang: &str, syntax: &Syntax) -> Option<HighlightLines> {
+    let runs = highlight_runs(text, lang, syntax)?;
+    Some(split_lines(text, &runs, syntax))
 }
 
 /// Cuts runs over a whole text into runs per line, relative to each line.
-pub fn split_lines(text: &str, runs: &[(Range<usize>, HighlightStyle)]) -> HighlightLines {
-    let fg = HighlightStyle {
-        color: Some(colors::foreground()),
-        ..HighlightStyle::default()
-    };
+pub fn split_lines(
+    text: &str,
+    runs: &[(Range<usize>, HighlightStyle)],
+    syntax: &Syntax,
+) -> HighlightLines {
+    let fg = plain_style(syntax);
     let mut lines = Vec::new();
     let mut start = 0;
     let mut i = 0;
@@ -676,9 +662,9 @@ pub fn split_lines(text: &str, runs: &[(Range<usize>, HighlightStyle)]) -> Highl
 }
 
 /// The default foreground as a style (plain code).
-pub fn plain_style() -> HighlightStyle {
+pub fn plain_style(syntax: &Syntax) -> HighlightStyle {
     HighlightStyle {
-        color: Some(hex(0xe6edf3)),
+        color: Some(syntax.plain),
         ..HighlightStyle::default()
     }
 }
@@ -686,6 +672,10 @@ pub fn plain_style() -> HighlightStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn colors() -> Syntax {
+        default_syntax()
+    }
 
     #[test]
     fn maps_extensions_to_shiki_ids() {
@@ -763,7 +753,7 @@ mod tests {
     #[test]
     fn tokenizes_with_the_github_dark_colours() {
         let text = "const a = 1\nlet b";
-        let lines = highlight(text, "typescript").unwrap();
+        let lines = highlight(text, "typescript", &colors()).unwrap();
         assert_eq!(lines.len(), 2);
         // The runs cover each line exactly.
         for (i, line) in text.split('\n').enumerate() {
@@ -771,47 +761,35 @@ mod tests {
             assert_eq!(lines[i].last().map(|r| r.0.end), Some(line.len()));
             assert!(lines[i].windows(2).all(|w| w[0].0.end == w[1].0.start));
         }
-        assert_eq!(color_of(&lines, 0, text, "const"), Some(colors::keyword()));
-        assert_eq!(color_of(&lines, 0, text, "1"), Some(colors::constant()));
-        assert_eq!(color_of(&lines, 0, text, "a"), Some(colors::foreground()));
+        assert_eq!(color_of(&lines, 0, text, "const"), Some(colors().keyword));
+        assert_eq!(color_of(&lines, 0, text, "1"), Some(colors().constant));
+        assert_eq!(color_of(&lines, 0, text, "a"), Some(colors().plain));
     }
 
     #[test]
     fn rust_looks_like_shiki() {
         let text =
             "pub fn resume(&mut self) -> Result<(), Error> {\n    // hi\n    let s = \"x\";\n}";
-        let lines = highlight(text, "rust").unwrap();
-        assert_eq!(color_of(&lines, 0, text, "pub"), Some(colors::keyword()));
-        assert_eq!(
-            color_of(&lines, 0, text, "resume"),
-            Some(colors::function())
-        );
-        assert_eq!(color_of(&lines, 0, text, "self"), Some(colors::constant()));
-        assert_eq!(color_of(&lines, 0, text, "Result"), Some(colors::entity()));
-        assert_eq!(color_of(&lines, 1, text, "// hi"), Some(colors::comment()));
-        assert_eq!(color_of(&lines, 2, text, "\"x\""), Some(colors::string()));
+        let lines = highlight(text, "rust", &colors()).unwrap();
+        assert_eq!(color_of(&lines, 0, text, "pub"), Some(colors().keyword));
+        assert_eq!(color_of(&lines, 0, text, "resume"), Some(colors().function));
+        assert_eq!(color_of(&lines, 0, text, "self"), Some(colors().constant));
+        assert_eq!(color_of(&lines, 0, text, "Result"), Some(colors().type_));
+        assert_eq!(color_of(&lines, 1, text, "// hi"), Some(colors().comment));
+        assert_eq!(color_of(&lines, 2, text, "\"x\""), Some(colors().string));
     }
 
     #[test]
     fn toml_tables_and_json_keys() {
         let toml = "[workspace]\nmembers = [\"crates/*\"]";
-        let lines = highlight(toml, "toml").unwrap();
-        assert_eq!(
-            color_of(&lines, 0, toml, "workspace"),
-            Some(colors::entity())
-        );
-        assert_eq!(
-            color_of(&lines, 1, toml, "members"),
-            Some(colors::foreground())
-        );
-        assert_eq!(
-            color_of(&lines, 1, toml, "\"crates"),
-            Some(colors::string())
-        );
+        let lines = highlight(toml, "toml", &colors()).unwrap();
+        assert_eq!(color_of(&lines, 0, toml, "workspace"), Some(colors().type_));
+        assert_eq!(color_of(&lines, 1, toml, "members"), Some(colors().plain));
+        assert_eq!(color_of(&lines, 1, toml, "\"crates"), Some(colors().string));
         let json = "{\"a\": true}";
-        let lines = highlight(json, "jsonc").unwrap();
-        assert_eq!(color_of(&lines, 0, json, "\"a\""), Some(colors::tag()));
-        assert_eq!(color_of(&lines, 0, json, "true"), Some(colors::constant()));
+        let lines = highlight(json, "jsonc", &colors()).unwrap();
+        assert_eq!(color_of(&lines, 0, json, "\"a\""), Some(colors().tag));
+        assert_eq!(color_of(&lines, 0, json, "true"), Some(colors().constant));
     }
 
     fn style_of(lines: &HighlightLines, line: usize, text: &str, word: &str) -> HighlightStyle {
@@ -826,94 +804,101 @@ mod tests {
     #[test]
     fn rust_operators_are_keywords_as_in_shiki() {
         let text = "let t = self.token.clone().ok_or(Error::NoToken)?;\nfn f() -> u8 { a + b }";
-        let lines = highlight(text, "rust").unwrap();
+        let lines = highlight(text, "rust", &colors()).unwrap();
         for op in ["=", ".", "?"] {
             assert_eq!(
                 color_of(&lines, 0, text, op),
-                Some(colors::keyword()),
+                Some(colors().keyword),
                 "{op}"
             );
         }
         // `Error::NoToken` is a type, `::` included.
-        assert_eq!(color_of(&lines, 0, text, "::"), Some(colors::entity()));
-        assert_eq!(color_of(&lines, 0, text, "Error"), Some(colors::entity()));
-        assert_eq!(color_of(&lines, 0, text, "NoToken"), Some(colors::entity()));
-        assert_eq!(color_of(&lines, 1, text, "->"), Some(colors::keyword()));
-        assert_eq!(color_of(&lines, 1, text, "+"), Some(colors::keyword()));
-        assert_eq!(color_of(&lines, 0, text, ";"), Some(colors::foreground()));
+        assert_eq!(color_of(&lines, 0, text, "::"), Some(colors().type_));
+        assert_eq!(color_of(&lines, 0, text, "Error"), Some(colors().type_));
+        assert_eq!(color_of(&lines, 0, text, "NoToken"), Some(colors().type_));
+        assert_eq!(color_of(&lines, 1, text, "->"), Some(colors().keyword));
+        assert_eq!(color_of(&lines, 1, text, "+"), Some(colors().keyword));
+        assert_eq!(color_of(&lines, 0, text, ";"), Some(colors().plain));
     }
 
     #[test]
     fn shell_commands_and_arguments_as_in_shiki() {
         let text = "cargo build --release";
-        let lines = highlight(text, "shellscript").unwrap();
-        assert_eq!(color_of(&lines, 0, text, "cargo"), Some(colors::entity()));
-        assert_eq!(color_of(&lines, 0, text, "build"), Some(colors::string()));
+        let lines = highlight(text, "shellscript", &colors()).unwrap();
+        assert_eq!(color_of(&lines, 0, text, "cargo"), Some(colors().type_));
+        assert_eq!(color_of(&lines, 0, text, "build"), Some(colors().string));
         assert_eq!(
             color_of(&lines, 0, text, "--release"),
-            Some(colors::constant())
+            Some(colors().constant)
         );
         let md = "```sh\ncargo build --release\n```";
-        let lines = highlight(md, "markdown").unwrap();
-        assert_eq!(color_of(&lines, 1, md, "cargo"), Some(colors::entity()));
-        assert_eq!(color_of(&lines, 1, md, "build"), Some(colors::string()));
+        let lines = highlight(md, "markdown", &colors()).unwrap();
+        assert_eq!(color_of(&lines, 1, md, "cargo"), Some(colors().type_));
+        assert_eq!(color_of(&lines, 1, md, "build"), Some(colors().string));
         // The info string is plain.
-        assert_eq!(color_of(&lines, 0, md, "sh"), Some(colors::foreground()));
+        assert_eq!(color_of(&lines, 0, md, "sh"), Some(colors().plain));
     }
 
     #[test]
     fn markdown_quotes_strikes_and_links_as_in_shiki() {
         let md = "> quoted *text*\n\n~~gone~~ and [a](https://x.dev/a)";
-        let lines = highlight(md, "markdown").unwrap();
-        assert_eq!(color_of(&lines, 0, md, ">"), Some(colors::tag()));
-        assert_eq!(color_of(&lines, 0, md, "quoted"), Some(colors::tag()));
+        let lines = highlight(md, "markdown", &colors()).unwrap();
+        assert_eq!(color_of(&lines, 0, md, ">"), Some(colors().tag));
+        assert_eq!(color_of(&lines, 0, md, "quoted"), Some(colors().tag));
         assert!(style_of(&lines, 2, md, "gone").strikethrough.is_some());
         assert!(style_of(&lines, 2, md, "and").strikethrough.is_none());
         let link = style_of(&lines, 2, md, "https");
-        assert_eq!(link.color, Some(colors::foreground()));
+        assert_eq!(link.color, Some(colors().plain));
         assert!(link.underline.is_some());
     }
 
     #[test]
     fn toml_equals_is_plain() {
         let toml = "name = \"civet\"";
-        let lines = highlight(toml, "toml").unwrap();
-        assert_eq!(color_of(&lines, 0, toml, "="), Some(colors::foreground()));
+        let lines = highlight(toml, "toml", &colors()).unwrap();
+        assert_eq!(color_of(&lines, 0, toml, "="), Some(colors().plain));
     }
 
     #[test]
     fn skips_unknown_languages_and_long_text() {
-        assert_eq!(highlight("x", "nope"), None);
-        assert_eq!(highlight("x", "haskell"), None);
+        assert_eq!(highlight("x", "nope", &colors()), None);
+        assert_eq!(highlight("x", "haskell", &colors()), None);
         assert_eq!(
-            highlight(&"x".repeat(MAX_HIGHLIGHT_CHARS + 1), "typescript"),
+            highlight(
+                &"x".repeat(MAX_HIGHLIGHT_CHARS + 1),
+                "typescript",
+                &colors()
+            ),
             None
         );
-        assert_eq!(highlight("", "rust"), Some(vec![vec![]]));
+        assert_eq!(highlight("", "rust", &colors()), Some(vec![vec![]]));
     }
 
     #[test]
     fn splits_runs_at_newlines() {
-        let s = plain_style();
-        let k = GithubDark::color(colors::keyword());
+        let s = plain_style(&colors());
+        let k = SyntaxStyles::color(colors().keyword);
         // One run across a newline is cut in two; a gap is filled.
-        let lines = split_lines("ab\ncd", &[(1..4, k)]);
+        let lines = split_lines("ab\ncd", &[(1..4, k)], &colors());
         assert_eq!(
             lines,
             vec![vec![(0..1, s), (1..2, k)], vec![(0..1, k), (1..2, s)]]
         );
-        assert_eq!(split_lines("a\n", &[]), vec![vec![(0..1, s)], vec![]]);
+        assert_eq!(
+            split_lines("a\n", &[], &colors()),
+            vec![vec![(0..1, s)], vec![]]
+        );
     }
 
     #[test]
     fn capture_names_fall_back_to_their_parents() {
-        let r = GithubDark::new("rust");
+        let r = SyntaxStyles::new("rust", &colors());
         assert_eq!(
             r.style("function.method.call").and_then(|s| s.color),
-            Some(colors::function())
+            Some(colors().function)
         );
         assert_eq!(r.style("nothing.here"), None);
-        let d = GithubDark::new("diff");
-        assert_eq!(d.style("string").and_then(|s| s.color), Some(colors::tag()));
+        let d = SyntaxStyles::new("diff", &colors());
+        assert_eq!(d.style("string").and_then(|s| s.color), Some(colors().tag));
     }
 }

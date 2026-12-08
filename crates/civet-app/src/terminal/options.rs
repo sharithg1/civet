@@ -1,7 +1,6 @@
 //! terminal-options.ts and the xterm.js defaults Civet runs with
-//! (`buildDefaultTerminalOptions`), plus the colours xterm derives from its
-//! theme that `crate::theme` has no token for yet (kept here; see the
-//! Phase 4 report).
+//! (`buildDefaultTerminalOptions`). The colours, including those xterm
+//! derives from its theme, are `crate::theme::TerminalColors`.
 //!
 //! Options that are xterm defaults and no-ops with Civet's settings:
 //! `drawBoldTextInBrightColors: false` (bold keeps its colour),
@@ -11,8 +10,7 @@
 
 use std::time::Duration;
 
-use gpui::{Hsla, Pixels, px};
-use kit::theme::{hex, hexa};
+use gpui::{Pixels, px};
 
 /// `fontSize`.
 pub const FONT_SIZE: Pixels = px(13.);
@@ -44,31 +42,3 @@ pub const FIND_REFRESH_DELAY: Duration = Duration::from_millis(200);
 pub const ALT_CLICK_MOVE_CURSOR_TIME: Duration = Duration::from_millis(500);
 /// main.css `.pane-unfocused > .terminal-host { opacity: 0.82 }`.
 pub const UNFOCUSED_PANE_OPACITY: f32 = 0.82;
-
-/// Colours xterm derives from `TERMINAL_THEME_DARK` and
-/// `FIND_DECORATIONS` that have no theme token (yet).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ExtraColors {
-    /// `scrollbarSliderBackground`: foreground at 20 %.
-    pub slider: Hsla,
-    /// `scrollbarSliderHoverBackground`: 40 %.
-    pub slider_hover: Hsla,
-    /// `scrollbarSliderActiveBackground`: 50 %.
-    pub slider_active: Hsla,
-    /// `FIND_DECORATIONS.matchOverviewRuler`.
-    pub match_ruler: Hsla,
-    /// `FIND_DECORATIONS.activeMatchColorOverviewRuler`.
-    pub active_match_ruler: Hsla,
-}
-
-impl ExtraColors {
-    pub fn dark() -> Self {
-        Self {
-            slider: hexa(0xe0e0_e033),
-            slider_hover: hexa(0xe0e0_e066),
-            slider_active: hexa(0xe0e0_e080),
-            match_ruler: hex(0xa68b4a),
-            active_match_ruler: hex(0xf0c674),
-        }
-    }
-}

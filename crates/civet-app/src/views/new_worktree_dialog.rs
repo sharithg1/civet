@@ -13,7 +13,7 @@ use crate::theme::ButtonDisabledExt as _;
 use std::collections::HashSet;
 
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, FontWeight, SharedString, Subscription, Window, div, px, rgba};
+use gpui::{App, Context, Entity, FontWeight, SharedString, Subscription, Window, div, px};
 use gpui_component::Disableable as _;
 use gpui_component::button::Button;
 use gpui_component::input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState};
@@ -677,7 +677,7 @@ impl Render for NewWorktreeDialog {
             .map(|t| t.summary.clone())
             .filter(|s| !s.is_empty());
         let busy = self.busy;
-        let hairline = rgba(0xffffff14);
+        let hairline = p.veil(20. / 255.);
         let repo_label = repo_name.clone().unwrap_or_else(|| "…".into());
 
         let chips = repos.iter().map(|(id, rname)| {
@@ -699,7 +699,7 @@ impl Render for NewWorktreeDialog {
                 .text_size(kit::theme::text::SM)
                 .cursor_pointer()
                 .when(selected, |d| {
-                    d.border_color(p.border_strong).bg(rgba(0xffffff14))
+                    d.border_color(p.border_strong).bg(p.veil(20. / 255.))
                 })
                 .when(!selected, |d| d.border_color(hairline))
                 .on_click(cx.listener(move |this, _, w, cx| this.pick_repo(&id2, w, cx)))
@@ -872,7 +872,7 @@ impl Render for NewWorktreeDialog {
                                 .px(px(8.))
                                 // FIELD with `border-white/[0.08]`.
                                 .bg(p.field)
-                                .border_color(rgba(0xffffff14))
+                                .border_color(p.veil(20. / 255.))
                                 .font_family(kit::theme::MONO_FONT)
                                 .text_size(kit::theme::text::XS),
                         ),
@@ -898,7 +898,7 @@ impl Render for NewWorktreeDialog {
             );
         }
         let save = self.save;
-        let (add_hover, body) = (rgba(0xffffff4d), p.body);
+        let (add_hover, body) = (p.veil(77. / 255.), p.body);
         steps_box = steps_box.child(
             div()
                 .flex()
@@ -916,7 +916,7 @@ impl Render for NewWorktreeDialog {
                         .rounded(px(5.))
                         .border_1()
                         .border_dashed()
-                        .border_color(rgba(0xffffff29))
+                        .border_color(p.veil(41. / 255.))
                         .px(px(9.))
                         .text_size(kit::theme::text::XS)
                         .text_color(p.quiet)

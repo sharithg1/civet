@@ -16,7 +16,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Hsla, InteractiveElement as _, IntoElement,
     ListAlignment, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, list, px, svg,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list, px, svg,
 };
 use gpui_component::scroll::Scrollbar;
 
@@ -26,6 +26,7 @@ use crate::logic::diff::{
 use crate::logic::highlight::{HighlightLine, highlight, language_for_path};
 use crate::theme::{ActivePalette as _, MONO_FONT, Palette, radius, text};
 use crate::views::highlighted_text::{mono_advance, styled_line};
+use kit::theme::Syntax;
 
 /// A change kind's letter, label and colour (DiffView.tsx `CHANGE_KIND`).
 pub fn change_kind(kind: GitChangeKind) -> (&'static str, &'static str, fn(&Palette) -> Hsla) {
@@ -126,6 +127,8 @@ pub struct DiffView {
     on_reload: Option<Handler>,
     on_copy_path: Option<Handler>,
     _highlight: Option<Task<()>>,
+    /// Re-highlights when the theme changes.
+    _theme: Subscription,
 }
 
 impl DiffView {
@@ -142,6 +145,7 @@ impl DiffView {
             on_reload: None,
             on_copy_path: None,
             _highlight: None,
+            _theme: cx.observe_global::<Palette>(|this, cx| this.start_highlight(cx)),
         };
         this.set_content(content, cx);
         this
@@ -241,13 +245,22 @@ impl DiffView {
         self.rows = Rc::new(rows);
         self.tokens = None;
         self.content = content;
+        self.parsed = parsed;
+        self.start_highlight(cx);
+        cx.notify();
+    }
+
+    /// Tokenizes the diff in the background in the theme's colours (the
+    /// old tokens stay until the new ones land).
+    fn start_highlight(&mut self, cx: &mut Context<Self>) {
         self._highlight = None;
-        if let Some(parsed) = parsed.clone()
+        let syntax = crate::theme::current_syntax(cx);
+        if let Some(parsed) = self.parsed.clone()
             && let Some(lang) = language_for_path(&self.header.path)
         {
             self._highlight = Some(cx.spawn(async move |this, cx| {
                 let tokens = cx
-                    .background_spawn(async move { diff_tokens(&parsed, lang) })
+                    .background_spawn(async move { diff_tokens(&parsed, lang, &syntax) })
                     .await;
                 let Some(tokens) = tokens else { return };
                 this.update(cx, |this, cx| {
@@ -257,8 +270,6 @@ impl DiffView {
                 .ok();
             }));
         }
-        self.parsed = parsed;
-        cx.notify();
     }
 
     pub fn content(&self) -> &DiffContent {
@@ -428,10 +439,10 @@ impl DiffView {
 
 /// The tokens for each hunk line: both sides tokenized as whole texts
 /// (so a line is highlighted in context), then mapped back to the rows.
-fn diff_tokens(parsed: &ParsedDiff, lang: &str) -> Option<DiffTokens> {
+fn diff_tokens(parsed: &ParsedDiff, lang: &str, syntax: &Syntax) -> Option<DiffTokens> {
     let sides = diff_sides(parsed);
-    let old = highlight(&sides.old, lang)?;
-    let new = highlight(&sides.new, lang)?;
+    let old = highlight(&sides.old, lang, syntax)?;
+    let new = highlight(&sides.new, lang, syntax)?;
     Some(
         sides
             .rows

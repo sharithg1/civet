@@ -465,10 +465,10 @@ impl PromptDialogView {
                     .map(|d| {
                         if on {
                             d.border_color(p.border_strong)
-                                .bg(gpui::hsla(0., 0., 1., 0.08))
+                                .bg(p.veil(0.08))
                                 .text_color(p.body)
                         } else {
-                            d.border_color(gpui::hsla(0., 0., 1., 0.08))
+                            d.border_color(p.veil(0.08))
                                 .text_color(p.quiet)
                                 .hover(move |s| s.text_color(body))
                         }

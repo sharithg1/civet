@@ -142,6 +142,17 @@ impl FileView {
                 this.sync(window, cx);
                 cx.notify();
             }),
+            // A new theme: the editor's highlighter has the old colours
+            // baked in (the read-only views follow on their own).
+            cx.observe_global::<crate::theme::Palette>(|this, cx| {
+                if let Some(editor) = this.editor.clone() {
+                    let syntax = crate::theme::current_syntax(cx);
+                    editor.update(cx, |e, cx| {
+                        let chars = e.value().chars().count();
+                        e.set_highlighter_factory(EditorHighlighter::factory(chars, &syntax), cx);
+                    });
+                }
+            }),
             // Back in focus: reload (at most every 2 s).
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active()
@@ -274,7 +285,8 @@ impl FileView {
                 .line_number(true)
                 .soft_wrap(wrap)
                 .tab_size(tab);
-            e.set_highlighter_factory(EditorHighlighter::factory(chars), cx);
+            let syntax = crate::theme::current_syntax(cx);
+            e.set_highlighter_factory(EditorHighlighter::factory(chars, &syntax), cx);
             e.set_value(value, window, cx);
             e
         });

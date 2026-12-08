@@ -110,7 +110,7 @@ impl Render for ToastsView {
                 });
                 let target = extra.target.clone();
                 let clickable = target.is_some();
-                let hover_bg = p.muted.blend(gpui::white().opacity(0.04));
+                let hover_bg = p.muted.blend(p.veil(0.04));
                 div()
                     .id(("toast", id))
                     .group(group.clone())

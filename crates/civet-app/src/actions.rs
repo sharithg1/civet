@@ -19,6 +19,9 @@ actions!(
         CheckForUpdates,
         /// ⌘, : Settings (toggles).
         OpenSettings,
+        /// ⇧⌘T: the colour theme picker (VS Code's "Color Theme"; app menu
+        /// "Color Theme…").
+        OpenColorTheme,
         /// ⌘K / ⌘P: the worktree switcher (toggles).
         ToggleSwitcher,
         /// ⇧⌘B: send a prompt to agents.
