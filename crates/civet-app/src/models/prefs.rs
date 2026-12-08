@@ -157,6 +157,9 @@ pub struct PrefValues {
     pub show_host_stats: bool,
     pub host_stats_sparkline: bool,
     pub sidebar_spend: bool,
+    /// The colour theme's id (`kit::theme::THEMES`); an unknown one shows
+    /// the default theme and is kept as saved.
+    pub theme: String,
     /// Fields this version doesn't know, written back unchanged.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -192,6 +195,7 @@ impl Default for PrefValues {
             show_host_stats: true,
             host_stats_sparkline: true,
             sidebar_spend: true,
+            theme: kit::theme::DEFAULT_THEME.into(),
             extra: Map::new(),
         }
     }
@@ -421,6 +425,27 @@ mod tests {
         assert_eq!(clamp_right_panel_width(420.4), 420.);
         assert_eq!(clamp_right_panel_width(9000.), 800.);
         assert_eq!(clamp_right_panel_width(f64::NAN), 360.);
+    }
+
+    #[test]
+    fn saves_the_theme_by_id() {
+        assert_eq!(PrefValues::default().theme, kit::theme::DEFAULT_THEME);
+        let p = PrefValues::from_json(r#"{"theme":"light-modern"}"#);
+        assert_eq!(p.theme, "light-modern");
+        assert!(p.to_json().contains(r#""theme": "light-modern""#));
+        assert_eq!(PrefValues::from_json(&p.to_json()), p);
+        // An id this version doesn't know is kept (the theme shows the
+        // default); a broken value keeps the default.
+        assert_eq!(
+            PrefValues::from_json(r#"{"theme":"future"}"#).theme,
+            "future"
+        );
+        assert_eq!(
+            PrefValues::from_json(r#"{"theme":3}"#).theme,
+            kit::theme::DEFAULT_THEME
+        );
+        // Reset to defaults resets the theme too.
+        assert_eq!(p.reset().theme, kit::theme::DEFAULT_THEME);
     }
 
     #[test]

@@ -264,6 +264,13 @@ impl Render for FindBar {
         let p = cx.palette();
         let err_color = p.status_err_text;
         let (border, popover, body, faint) = (p.border, p.popover, p.body, p.faint);
+        // main.css `--shadow-menu`; on a light theme a softer drop and a
+        // dark hairline instead of the white one.
+        let (drop, ring) = if p.is_dark() {
+            (hexa(0x0000_0073), hexa(0xffff_ff0f))
+        } else {
+            (hexa(0x0000_0026), hexa(0x0000_000f))
+        };
         let case = self.toggle(
             "find-case",
             IconName::CaseSensitive,
@@ -306,14 +313,14 @@ impl Render for FindBar {
             // main.css `--shadow-menu`.
             .shadow(vec![
                 BoxShadow {
-                    color: hexa(0x0000_0073),
+                    color: drop,
                     offset: point(px(0.), px(8.)),
                     blur_radius: px(28.),
                     spread_radius: px(0.),
                     inset: false,
                 },
                 BoxShadow {
-                    color: hexa(0xffff_ff0f),
+                    color: ring,
                     offset: point(px(0.), px(0.)),
                     blur_radius: px(0.),
                     spread_radius: px(1.),

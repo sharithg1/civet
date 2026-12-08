@@ -59,6 +59,8 @@ enum Control {
         fn(&mut PrefValues, &str),
     ),
     Switch(fn(&PrefValues) -> bool, fn(&mut PrefValues, bool)),
+    /// The colour theme: a menu of `kit::theme::THEMES`.
+    Theme,
     /// A text field (its placeholder).
     Input(
         &'static str,
@@ -98,7 +100,18 @@ fn recent_str(n: u32) -> &'static str {
     }
 }
 
-const SECTIONS: [Section; 4] = [
+const SECTIONS: [Section; 5] = [
+    Section {
+        title: "Appearance",
+        rows: &[Row {
+            id: "theme",
+            label: "Color theme",
+            desc: Some(
+                "Dark and light themes, as in VS Code, for the whole window and the code in it. ⇧⌘T previews them as you move through the list.",
+            ),
+            control: Control::Theme,
+        }],
+    },
     Section {
         title: "Sidebar and switching",
         rows: &[
@@ -240,7 +253,7 @@ const SECTIONS: [Section; 4] = [
 ];
 
 /// The Keyboard page (`KEYS`).
-pub const KEYS: [(&str, &str); 15] = [
+pub const KEYS: [(&str, &str); 16] = [
     ("⌘K", "Switch worktree"),
     (
         "⇧⌘B",
@@ -258,6 +271,7 @@ pub const KEYS: [(&str, &str); 15] = [
     ("⌥B", "Toggle sidebar"),
     ("⌥E", "Toggle right panel"),
     ("⌘,", "Settings"),
+    ("⇧⌘T", "Color theme"),
     ("⌘C / ⌘A", "Copy selection / select all in a terminal"),
 ];
 
@@ -621,6 +635,16 @@ impl SettingsView {
     /// A choice picked from row `id`'s menu.
     pub fn select(&mut self, id: &str, value: &str, cx: &mut Context<Self>) {
         if let Some(Row {
+            control: Control::Theme,
+            ..
+        }) = Self::row(id)
+        {
+            if let Some(theme) = kit::theme::find(value) {
+                self.set_pref(cx, move |p| p.theme = theme.id.to_owned());
+            }
+            return;
+        }
+        if let Some(Row {
             control: Control::Choice(choices, _, set),
             ..
         }) = Self::row(id)
@@ -818,7 +842,7 @@ impl SettingsView {
     /// `Section` + `Card`: rows inset from the card edge, split by
     /// hairlines that stop at the inset.
     fn section(title: &str, rows: Vec<AnyElement>, p: &Palette) -> gpui::Div {
-        let divider = gpui::hsla(0., 0., 0.94, 0.07);
+        let divider = p.body.opacity(0.07);
         let count = rows.len();
         div()
             .mt(px(24.))
@@ -868,6 +892,35 @@ impl SettingsView {
                                             this.update(cx, |this, cx| this.select(id, value, cx));
                                     },
                                 ),
+                            );
+                        }
+                        menu
+                    })
+                    .into_any_element()
+            }
+            Control::Theme => {
+                let current = prefs.theme.clone();
+                let label = kit::theme::find(&current)
+                    .unwrap_or_else(|| kit::theme::find(kit::theme::DEFAULT_THEME).expect("listed"))
+                    .name
+                    .to_owned();
+                let this = cx.entity().downgrade();
+                select_trigger(SharedString::from(format!("pref-{id}")), label, &p)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        let mut last = None;
+                        for theme in kit::theme::THEMES {
+                            if last.is_some_and(|a| a != theme.appearance) {
+                                menu = menu.separator();
+                            }
+                            last = Some(theme.appearance);
+                            let this = this.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(theme.name)
+                                    .checked(theme.id == current)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = this
+                                            .update(cx, |this, cx| this.select(id, theme.id, cx));
+                                    }),
                             );
                         }
                         menu

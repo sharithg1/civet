@@ -50,6 +50,7 @@ pub fn init(cx: &mut App) {
     }
     cx.set_global(KeysBound);
     cx.bind_keys(bindings());
+    kit::theme::picker::bind_keys(cx);
     cx.set_global(CurrentKeystroke::default());
     cx.intercept_keystrokes(|event, _, cx| {
         cx.set_global(CurrentKeystroke(Some(event.keystroke.clone())));
@@ -69,6 +70,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         // No focused pane: the root's "works in a terminal pane" toast.
         KeyBinding::new("cmd-shift-v", PasteAsFile, None),
         KeyBinding::new("cmd-,", OpenSettings, ws),
+        KeyBinding::new("cmd-shift-t", OpenColorTheme, ws),
         KeyBinding::new("cmd-k", ToggleSwitcher, ws),
         KeyBinding::new("cmd-p", ToggleSwitcher, ws),
         KeyBinding::new("cmd-shift-b", SendPrompt, ws),

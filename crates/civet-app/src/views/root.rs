@@ -15,6 +15,7 @@ use gpui::{
     MouseMoveEvent, Subscription, Window, div, px,
 };
 use kit::panel_resize::{self, Edge, ResizeDrag};
+use kit::theme::picker::{ThemePicker, ThemePickerEvent};
 
 use super::cleanup_worktrees_dialog::CleanupWorktreesDialog;
 use super::confirm::ConfirmView;
@@ -67,6 +68,8 @@ pub struct RootView {
     /// starts empty each time, as the React component remounts).
     connect: Option<Entity<ConnectScreen>>,
     resize: Option<PanelDrag>,
+    /// The colour theme picker, while open (⇧⌘T), and its events.
+    theme_picker: Option<(Entity<ThemePicker>, Subscription)>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -125,6 +128,7 @@ impl RootView {
             dialog_was_open: false,
             connect: None,
             resize: None,
+            theme_picker: None,
             focus: cx.focus_handle(),
             state,
             _subs: subs,
@@ -159,6 +163,11 @@ impl RootView {
         self.connect.as_ref()
     }
 
+    /// The colour theme picker, while open.
+    pub fn theme_picker(&self) -> Option<&Entity<ThemePicker>> {
+        self.theme_picker.as_ref().map(|(p, _)| p)
+    }
+
     /// App.tsx's `overlay`: an open dialog (`[role=dialog]`).
     fn overlay(&self, cx: &App) -> bool {
         let l = self.state.layout.read(cx);
@@ -171,6 +180,7 @@ impl RootView {
             || self.state.floating.read(cx).request.is_some()
             || self.cleanup.read(cx).is_open()
             || self.state.prompts.read(cx).dialog().is_some()
+            || self.theme_picker.is_some()
     }
 
     fn has_hosts(&self, cx: &App) -> bool {
@@ -243,6 +253,52 @@ impl RootView {
             };
             l.set_settings(page, cx);
         });
+    }
+
+    /// ⇧⌘T / "Color Theme…": opens the theme picker over everything
+    /// (settings too). Moving through it shows each theme; ⏎ saves the
+    /// `theme` pref, Esc puts the saved one back.
+    fn on_open_color_theme(
+        &mut self,
+        _: &OpenColorTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.theme_picker.is_some() {
+            return;
+        }
+        let picker = cx.new(|cx| ThemePicker::new(window, cx));
+        let sub = cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
+            match *event {
+                ThemePickerEvent::Preview(theme) => crate::theme::set(theme.id, cx),
+                ThemePickerEvent::Confirm(theme) => {
+                    // The pref's change applies it (already shown).
+                    this.state
+                        .prefs
+                        .update(cx, |p, cx| p.update(cx, |v| v.theme = theme.id.to_owned()));
+                    this.close_theme_picker(window, cx);
+                }
+                ThemePickerEvent::Cancel(theme) => {
+                    crate::theme::set(theme.id, cx);
+                    this.close_theme_picker(window, cx);
+                }
+            }
+        });
+        let h = picker.focus_handle(cx);
+        window.focus(&h, cx);
+        self.theme_picker = Some((picker, sub));
+        cx.notify();
+    }
+
+    fn close_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_picker = None;
+        if self.state.layout.read(cx).settings.is_some() {
+            let h = self.settings.focus_handle(cx);
+            window.focus(&h, cx);
+        } else {
+            self.restore_focus(window, cx);
+        }
+        cx.notify();
     }
 
     fn on_new_terminal(&mut self, _: &NewTerminal, _: &mut Window, cx: &mut Context<Self>) {
@@ -502,6 +558,7 @@ impl Render for RootView {
             .on_action(cx.listener(Self::on_toggle_switcher))
             .on_action(cx.listener(Self::on_add_project))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_open_color_theme))
             .on_action(cx.listener(Self::on_new_terminal))
             .on_action(
                 cx.listener(|this, _: &SplitRight, _, cx| this.split(SplitDirection::Row, cx)),
@@ -636,6 +693,7 @@ impl Render for RootView {
             return root
                 .children(self.connect.clone())
                 .child(drag)
+                .children(self.theme_picker.as_ref().map(|(p, _)| p.clone()))
                 .child(self.toasts.clone())
                 .into_any_element();
         }
@@ -659,6 +717,7 @@ impl Render for RootView {
             .children(self.connect.clone())
             .child(self.cleanup.clone())
             .child(self.confirm.clone())
+            .children(self.theme_picker.as_ref().map(|(p, _)| p.clone()))
             .child(self.toasts.clone())
             .into_any_element()
     }

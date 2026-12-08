@@ -11,7 +11,7 @@ use gpui::{
 };
 use gpui_component::Root;
 
-use crate::actions::{About, CheckForUpdates, OpenSettings, PasteAsFile, Quit};
+use crate::actions::{About, CheckForUpdates, OpenColorTheme, OpenSettings, PasteAsFile, Quit};
 use crate::app_state::AppState;
 use crate::assets::Assets;
 use crate::client::{self, Client};
@@ -320,6 +320,7 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::action("Check for Updates…", CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action("Color Theme…", OpenColorTheme),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),

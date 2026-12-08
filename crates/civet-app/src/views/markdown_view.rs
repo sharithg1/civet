@@ -340,13 +340,15 @@ fn markdown_style(p: &Palette) -> TextViewStyle {
         )
 }
 
-/// Fenced code in `github-dark-default` colours (plain for an unknown
-/// info string).
-fn highlight_fence(block: &CodeBlock) -> Vec<(Range<usize>, gpui::HighlightStyle)> {
+/// Fenced code in the theme's colours (plain for an unknown info string).
+fn highlight_fence(
+    block: &CodeBlock,
+    syntax: &kit::theme::Syntax,
+) -> Vec<(Range<usize>, gpui::HighlightStyle)> {
     let Some(lang) = block.lang().and_then(|l| language_for_fence(&l)) else {
         return Vec::new();
     };
-    highlight_runs(&block.code(), lang).unwrap_or_default()
+    highlight_runs(&block.code(), lang, syntax).unwrap_or_default()
 }
 
 /// An image that isn't shown: what to label it, and the worktree file it
@@ -467,7 +469,10 @@ impl Render for MarkdownView {
                         MarkdownExtensions::default().raw_html(false).plugin(images),
                     )
                     .style(markdown_style(&p))
-                    .code_block_highlighter(highlight_fence)
+                    .code_block_highlighter({
+                        let syntax = p.syntax;
+                        move |block| highlight_fence(block, &syntax)
+                    })
                     // An empty corner: no language label (the TS shows none).
                     .code_block_actions(|_, _, _| div())
                     .on_link_click(move |href, _, window, cx| {

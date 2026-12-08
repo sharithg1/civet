@@ -86,6 +86,52 @@ fn seed(state: &AppState, version: &str, panes: Vec<PaneInfo>, vcx: &mut VisualT
 // ── Settings ────────────────────────────────────────────────────────────
 
 #[gpui::test]
+fn the_theme_picker_previews_saves_and_cancels(cx: &mut TestAppContext) {
+    use crate::theme::ActivePalette as _;
+    let (state, root, vcx) = open(cx);
+    let theme = |vcx: &mut VisualTestContext| vcx.update(|_, cx| cx.palette().theme.id);
+    let saved =
+        |vcx: &mut VisualTestContext| vcx.update(|_, cx| state.prefs.read(cx).get().theme.clone());
+    let picker_open =
+        |vcx: &mut VisualTestContext| vcx.update(|_, cx| root.read(cx).theme_picker().is_some());
+    assert_eq!(theme(vcx), kit::theme::DEFAULT_THEME);
+
+    // ⇧⌘T opens it; ↓ previews the next theme without saving; Esc goes back.
+    vcx.simulate_keystrokes("cmd-shift-t");
+    assert!(picker_open(vcx));
+    vcx.simulate_keystrokes("down");
+    assert_eq!(theme(vcx), kit::theme::THEMES[1].id);
+    assert_eq!(saved(vcx), kit::theme::DEFAULT_THEME);
+    vcx.simulate_keystrokes("escape");
+    assert!(!picker_open(vcx));
+    assert_eq!(theme(vcx), kit::theme::DEFAULT_THEME);
+
+    // Typing filters (and previews the match); ⏎ keeps and saves it.
+    vcx.simulate_keystrokes("cmd-shift-t");
+    vcx.simulate_input("light modern");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(!picker_open(vcx));
+    assert_eq!(saved(vcx), "light-modern");
+    assert_eq!(theme(vcx), "light-modern");
+    vcx.update(|_, cx| {
+        use gpui_component::ActiveTheme as _;
+        assert!(!cx.theme().is_dark());
+        assert!(!cx.palette().is_dark());
+    });
+
+    // The settings menu sets the pref, which applies the theme.
+    vcx.simulate_keystrokes("cmd-,");
+    let view = vcx.update(|_, cx| root.read(cx).settings().clone());
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.select("theme", "dracula", cx)));
+    assert_eq!(saved(vcx), "dracula");
+    assert_eq!(theme(vcx), "dracula");
+    // An unknown id is no choice.
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.select("theme", "nope", cx)));
+    assert_eq!(saved(vcx), "dracula");
+}
+
+#[gpui::test]
 fn settings_lists_the_sections_and_search_filters_them(cx: &mut TestAppContext) {
     let (state, root, vcx) = open(cx);
     vcx.simulate_keystrokes("cmd-,");
@@ -95,10 +141,11 @@ fn settings_lists_the_sections_and_search_filters_them(cx: &mut TestAppContext) 
         "General shows Reset to defaults"
     );
     let all = vcx.update(|_, cx| view.read(cx).shown_rows(cx));
-    assert_eq!(all.len(), 10);
+    assert_eq!(all.len(), 11);
     assert_eq!(
         super::settings::SettingsView::pref_ids(),
         [
+            "theme",
             "worktreeLabel",
             "sidebarTabs",
             "recentCount",
@@ -211,6 +258,16 @@ fn settings_switches_choices_and_fields_write_the_prefs(cx: &mut TestAppContext)
         )
     });
     // Reset: the defaults, and the field shows them.
+    // (Below the fold of the test window: scroll the page to it.)
+    redraw(vcx);
+    let reset = vcx.debug_bounds("settings-reset").expect("drawn");
+    vcx.simulate_event(gpui::ScrollEvent {
+        position: gpui::point(reset.center().x, gpui::px(400.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-2000.))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: Default::default(),
+    });
     click(vcx, "settings-reset");
     vcx.update(|_, cx| {
         let p = state.prefs.read(cx).get();

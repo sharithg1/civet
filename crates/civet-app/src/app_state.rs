@@ -154,6 +154,7 @@ impl AppState {
             templates,
         };
         cx.set_global(state.clone());
+        crate::theme::follow_pref(&state.prefs, cx);
         state
     }
 
