@@ -17,9 +17,11 @@ pub fn normalize_url_input(input: &str) -> Option<String> {
     if s.is_empty() || s.chars().any(char::is_whitespace) {
         return None;
     }
-    let port = s.strip_prefix(':').unwrap_or(s);
-    if let Some(p) = parse_port(port) {
-        return Some(format!("http://localhost:{p}"));
+    // `3000`, `:3000`, `3000/login/callback`.
+    let bare = s.strip_prefix(':').unwrap_or(s);
+    let at = bare.find(['/', '?', '#']).unwrap_or(bare.len());
+    if let Some(p) = parse_port(&bare[..at]) {
+        return Some(format!("http://localhost:{p}{}", &bare[at..]));
     }
     if has_scheme(s) {
         return Some(s.to_owned());
@@ -413,6 +415,11 @@ mod tests {
         let n = |s| normalize_url_input(s);
         assert_eq!(n("3000").as_deref(), Some("http://localhost:3000"));
         assert_eq!(n(" :5173 ").as_deref(), Some("http://localhost:5173"));
+        assert_eq!(
+            n("3000/login/callback?code=1").as_deref(),
+            Some("http://localhost:3000/login/callback?code=1")
+        );
+        assert_eq!(n(":3000#top").as_deref(), Some("http://localhost:3000#top"));
         assert_eq!(
             n("localhost:3000").as_deref(),
             Some("http://localhost:3000")
