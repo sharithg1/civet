@@ -952,7 +952,7 @@ impl ChangesTab {
                 .diff
                 .as_ref()
                 .map(|d| (change_side(d.side), f.path.clone())),
-            Tab::Panes(_) => None,
+            Tab::Panes(_) | Tab::Browser(_) => None,
         }
     }
 

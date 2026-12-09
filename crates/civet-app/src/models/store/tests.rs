@@ -610,3 +610,57 @@ fn disconnect_forgets_the_host_and_shows_the_connect_screen(cx: &mut TestAppCont
     });
     assert!(cx.read(|cx| state.layout.read(cx).show_connect));
 }
+
+#[gpui::test]
+fn browser_tabs_open_after_the_active_tab_and_show_only_while_active(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    let key = ws_key("h", "a");
+    store.update(cx, |s, cx| {
+        s.select_worktree("h", "a", cx);
+        // Tabs for panes 1 and 2; the first is active.
+        let first = s.workspaces[&key].tabs[0].id();
+        let b = s
+            .open_browser_tab("h", "a", "http://localhost:5173/app", cx)
+            .unwrap();
+        let ws = &s.workspaces[&key];
+        assert_eq!(ws.tabs.iter().position(|t| t.id() == b), Some(1));
+        assert_eq!(ws.active_tab, Some(b));
+        assert_eq!(s.shown_browser_tab(false).map(|t| t.id), Some(b));
+        // The stats view replaces it.
+        assert!(s.shown_browser_tab(true).is_none());
+        // Another tab, another worktree: not shown, still there.
+        s.activate_tab(&key, first, cx);
+        assert!(s.shown_browser_tab(false).is_none());
+        s.activate_tab(&key, b, cx);
+        s.select_worktree("h", "b", cx);
+        assert!(s.shown_browser_tab(false).is_none());
+        assert_eq!(s.browser_tabs().map(|t| t.id).collect::<Vec<_>>(), [b]);
+        s.select_worktree("h", "a", cx);
+        assert_eq!(s.shown_browser_tab(false).map(|t| t.id), Some(b));
+        // A pane leaving keeps it.
+        s.forget_pane("h", PaneId(1), cx);
+        assert!(s.workspaces[&key].tab(b).is_some());
+        // ⌘W on it closes it (no confirmation), activating its neighbour.
+        s.close_focused(cx);
+        assert!(s.workspaces[&key].tab(b).is_none());
+        assert_eq!(s.browser_tabs().count(), 0);
+        assert!(s.workspaces[&key].active_tab.is_some());
+    });
+    drop(state);
+}
+
+#[gpui::test]
+fn no_browser_tab_in_a_worktree_being_removed(cx: &mut TestAppContext) {
+    let (_state, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        s.removing.insert(ws_key("h", "b"));
+        assert!(
+            s.open_browser_tab("h", "b", "http://localhost:3000", cx)
+                .is_none()
+        );
+        assert!(
+            s.open_browser_tab("h", "a", "http://localhost:3000", cx)
+                .is_some()
+        );
+    });
+}

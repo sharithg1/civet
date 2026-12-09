@@ -311,6 +311,16 @@ impl RootView {
             .detach();
     }
 
+    fn on_new_browser_tab(&mut self, _: &NewBrowserTab, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((h, w)) = self.tab_target(cx).filter(|_| !self.blocked(cx)) else {
+            return cx.propagate();
+        };
+        let url = super::browser::default_url();
+        self.state
+            .store
+            .update(cx, |s, cx| s.open_browser_tab(&h, &w, &url, cx));
+    }
+
     fn split(&mut self, dir: SplitDirection, cx: &mut Context<Self>) {
         if self.blocked(cx) || self.tab_target(cx).is_none() {
             return cx.propagate();
@@ -537,6 +547,12 @@ impl Render for RootView {
         let hosts = self.has_hosts(cx);
         self.sync_connect(show_connect, window, cx);
         self.sync_focus(settings, window, cx);
+        // A web page never keeps the keys under a dialog (one that doesn't
+        // focus anything itself would otherwise type into the page).
+        if self.overlay(cx) {
+            self.workspace
+                .update(cx, |w, cx| w.release_browser_focus(window, cx));
+        }
         // Keys need a focused element on the root's path to reach the
         // Workspace bindings (no pane yet, a dialog just closed).
         if window.focused(cx).is_none() {
@@ -560,6 +576,7 @@ impl Render for RootView {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_color_theme))
             .on_action(cx.listener(Self::on_new_terminal))
+            .on_action(cx.listener(Self::on_new_browser_tab))
             .on_action(
                 cx.listener(|this, _: &SplitRight, _, cx| this.split(SplitDirection::Row, cx)),
             )

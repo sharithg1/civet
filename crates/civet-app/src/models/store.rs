@@ -132,10 +132,20 @@ pub struct FileTab {
     pub preview: bool,
 }
 
+/// A web page in an embedded browser (the WKWebView prototype,
+/// `views::browser`). Only the app knows of it: no daemon state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowserTab {
+    pub id: TabId,
+    /// The URL the tab opened (the page may have navigated since).
+    pub url: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tab {
     Panes(PaneTab),
     File(FileTab),
+    Browser(BrowserTab),
 }
 
 impl Tab {
@@ -143,28 +153,36 @@ impl Tab {
         match self {
             Tab::Panes(t) => t.id,
             Tab::File(t) => t.id,
+            Tab::Browser(t) => t.id,
         }
     }
 
-    /// `tabPanes`: the panes of a tab (none for a file tab).
+    /// `tabPanes`: the panes of a tab (none for a file or browser tab).
     pub fn panes(&self) -> Vec<PaneId> {
         match self {
             Tab::Panes(t) => t.root.leaves(),
-            Tab::File(_) => Vec::new(),
+            Tab::File(_) | Tab::Browser(_) => Vec::new(),
         }
     }
 
     pub fn as_panes(&self) -> Option<&PaneTab> {
         match self {
             Tab::Panes(t) => Some(t),
-            Tab::File(_) => None,
+            _ => None,
         }
     }
 
     pub fn as_file(&self) -> Option<&FileTab> {
         match self {
             Tab::File(t) => Some(t),
-            Tab::Panes(_) => None,
+            _ => None,
+        }
+    }
+
+    pub fn as_browser(&self) -> Option<&BrowserTab> {
+        match self {
+            Tab::Browser(t) => Some(t),
+            _ => None,
         }
     }
 }
@@ -410,6 +428,24 @@ impl Store {
         Some((a.host_id.clone(), tab.focused))
     }
 
+    /// The browser tab to show: the active worktree's active tab, while the
+    /// stats view (which replaces the tab) is closed. Every other browser
+    /// tab's web view stays alive but unpainted, which hides it.
+    pub fn shown_browser_tab(&self, stats_open: bool) -> Option<&BrowserTab> {
+        if stats_open {
+            return None;
+        }
+        self.active_workspace()?.active()?.as_browser()
+    }
+
+    /// Every browser tab of every worktree (their web views live on while
+    /// hidden; the rest are dropped).
+    pub fn browser_tabs(&self) -> impl Iterator<Item = &BrowserTab> {
+        self.workspaces
+            .values()
+            .flat_map(|w| w.tabs.iter().filter_map(Tab::as_browser))
+    }
+
     /// `isRemoving`: no new tabs or panes there.
     pub fn is_removing(&self, host_id: &str, worktree: &str) -> bool {
         self.removing.contains(&ws_key(host_id, worktree))
@@ -643,7 +679,7 @@ impl Store {
             let mut tabs = Vec::new();
             for t in &before {
                 match t {
-                    Tab::File(_) => tabs.push(t.clone()),
+                    Tab::File(_) | Tab::Browser(_) => tabs.push(t.clone()),
                     Tab::Panes(pt) => {
                         let Some(root) = crate::logic::pane_tree::remove_leaf(&pt.root, pane)
                         else {

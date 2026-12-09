@@ -105,6 +105,8 @@ pub struct TabView {
     pub file: Option<String>,
     pub diff: bool,
     pub preview: bool,
+    /// A browser tab (the WKWebView prototype).
+    pub browser: bool,
     pub pane_count: usize,
     pub what: PaneWhat,
 }
@@ -129,6 +131,7 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
             focused: civet_proto::PaneId,
         },
         File(&'a crate::models::store::FileTab),
+        Browser(&'a crate::models::store::BrowserTab),
     }
     let tabs = store
         .workspaces
@@ -154,6 +157,7 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
                     focused: t.focused,
                 },
                 Tab::File(f) => Group::File(f),
+                Tab::Browser(b) => Group::Browser(b),
             })
             .collect()
     };
@@ -161,7 +165,7 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
         .iter()
         .filter_map(|g| match g {
             Group::Panes { ids, .. } => Some(ids.iter().map(|id| pane(*id)).collect()),
-            Group::File(_) => None,
+            Group::File(_) | Group::Browser(_) => None,
         })
         .collect();
     let mut labels = tab_labels(&pane_lists).into_iter();
@@ -186,10 +190,26 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
                     file: Some(f.path.clone()),
                     diff: f.diff.is_some(),
                     preview: f.preview,
+                    browser: false,
                     pane_count: 0,
                     what: PaneWhat { text, mono: true },
                 }
             }
+            Group::Browser(b) => TabView {
+                id: Some(b.id),
+                label: browser_tab_label(&b.url),
+                agent: None,
+                focused: None,
+                file: None,
+                diff: false,
+                preview: false,
+                browser: true,
+                pane_count: 0,
+                what: PaneWhat {
+                    text: b.url.clone(),
+                    mono: true,
+                },
+            },
             Group::Panes { id, ids, focused } => {
                 let l = labels
                     .next()
@@ -206,12 +226,24 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
                     file: None,
                     diff: false,
                     preview: false,
+                    browser: false,
                     pane_count: ids.len(),
                     what,
                 }
             }
         })
         .collect()
+}
+
+/// A browser tab's label: the URL's host and port (`localhost:3000`).
+pub fn browser_tab_label(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if host.is_empty() {
+        url.to_owned()
+    } else {
+        host.to_owned()
+    }
 }
 
 /// A Lucide icon for a file (FileIcon.tsx's role; by extension).
@@ -787,6 +819,17 @@ fn icon_button_styled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_tabs_are_labelled_by_host_and_port() {
+        assert_eq!(browser_tab_label("http://localhost:3000"), "localhost:3000");
+        assert_eq!(
+            browser_tab_label("http://localhost:5173/a/b?q#x"),
+            "localhost:5173"
+        );
+        assert_eq!(browser_tab_label("https://example.com"), "example.com");
+        assert_eq!(browser_tab_label("about:blank"), "about:blank");
+    }
 
     fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))

@@ -5,7 +5,7 @@
 //! and re-attaching replays a Full. While the worktree is being removed its
 //! panes are inert under a "Removing this worktree…" veil.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use civet_proto::PaneId;
@@ -17,6 +17,7 @@ use gpui::{
 use gpui_component::Sizable as _;
 use gpui_component::spinner::Spinner;
 
+use super::browser::BrowserView;
 use super::chrome::kbd;
 use super::connection_banner::connection_banner;
 use super::diff_tab::DiffTab;
@@ -59,6 +60,13 @@ pub struct WorkspaceView {
     diff_tab: Option<Entity<DiffTab>>,
     /// The host stats page (shown over the tab while open).
     stats: Entity<StatsView>,
+    /// Every browser tab's page, kept while its tab exists: only the shown
+    /// one is painted, which hides the others' web views (and keeps their
+    /// pages loaded).
+    browsers: HashMap<TabId, Entity<BrowserView>>,
+    /// The browser tab shown at the last sync (a newly shown one gets the
+    /// keys; one going away gives them back).
+    shown_browser: Option<TabId>,
     _subs: Vec<Subscription>,
 }
 
@@ -96,6 +104,8 @@ impl WorkspaceView {
             file_view: None,
             diff_tab: None,
             stats: cx.new(StatsView::new),
+            browsers: HashMap::new(),
+            shown_browser: None,
             _subs: subs,
         }
     }
@@ -120,6 +130,7 @@ impl WorkspaceView {
     /// panes when it is a pane tab (and the stats page is closed), none
     /// otherwise; focus follows the store's focused pane.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_browsers(window, cx);
         self.sync_file_view(window, cx);
         self.sync_diff_tab(cx);
         let store = self.store.read(cx);
@@ -153,6 +164,51 @@ impl WorkspaceView {
             let handle = view.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
             self.focused = Some(want);
+        }
+    }
+
+    /// Makes a [`BrowserView`] for the shown browser tab (once), drops those
+    /// of closed tabs, and moves the keys: into a page as its tab shows, out
+    /// of one as it hides.
+    fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let stats = AppState::global(cx).layout.read(cx).stats_open;
+        let alive: HashSet<TabId> = store.browser_tabs().map(|t| t.id).collect();
+        let shown = store.shown_browser_tab(stats).cloned();
+        self.browsers.retain(|id, _| alive.contains(id));
+        if let Some(tab) = &shown
+            && !self.browsers.contains_key(&tab.id)
+        {
+            let view = cx.new(|cx| BrowserView::new(&tab.url, window, cx));
+            self.browsers.insert(tab.id, view);
+        }
+        let shown = shown.map(|t| t.id);
+        if shown == self.shown_browser {
+            return;
+        }
+        let left = self.shown_browser.and_then(|id| self.browsers.get(&id));
+        if left.is_some_and(|b| b.read(cx).contains_focused(window, cx)) {
+            // The root takes it back (its render focuses itself when
+            // nothing is focused); a pane tab's sync focuses its pane.
+            window.blur(cx);
+        }
+        if let Some(b) = shown.and_then(|id| self.browsers.get(&id)).cloned() {
+            b.update(cx, |b, cx| b.focus_page(window, cx));
+        }
+        self.shown_browser = shown;
+    }
+
+    /// The page of a browser tab, while its tab exists and has been shown.
+    pub fn browser_view(&self, tab: TabId) -> Option<&Entity<BrowserView>> {
+        self.browsers.get(&tab)
+    }
+
+    /// Takes the keys back from a web page (to its tab's own handle), when
+    /// one has them: a dialog is opening over it.
+    pub fn release_browser_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.browsers.values().cloned().collect();
+        for b in views {
+            b.update(cx, |b, cx| b.release_page_focus(window, cx));
         }
     }
 
@@ -451,6 +507,12 @@ impl WorkspaceView {
                     .clone()
                     .map_or_else(|| div().into_any_element(), |t| t.into_any_element())
             }
+            // Made by `sync_browsers`; the only one painted.
+            Some(Tab::Browser(b)) => self
+                .browsers
+                .get(&b.id)
+                .cloned()
+                .map_or_else(|| div().into_any_element(), |v| v.into_any_element()),
             None => {
                 let hint = div()
                     .flex()
@@ -540,6 +602,16 @@ impl Render for WorkspaceView {
                 .child(self.empty_state("Select a worktree", hint, None, cx))
                 .into_any_element();
         };
+        if tracing::enabled!(tracing::Level::DEBUG) && !self.browsers.is_empty() {
+            // Where AppKit put each web view once this frame is drawn (the
+            // offscreen screenshots can't show them).
+            let views: Vec<_> = self.browsers.iter().map(|(t, v)| (*t, v.clone())).collect();
+            window.on_next_frame(move |_, cx| {
+                for (tab, v) in &views {
+                    tracing::debug!(%tab, "browser: {}", v.read(cx).debug_state());
+                }
+            });
+        }
         let key = ws_key(&active.host_id, &active.worktree);
         let removing = self.store.read(cx).removing.contains(&key);
         let banner = connection_banner(self.store.read(cx), &active.host_id, cx);

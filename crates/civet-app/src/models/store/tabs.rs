@@ -8,8 +8,8 @@ use civet_proto::{AgentStatus, KillSignal, PaneId, PaneInfo, SpawnPaneRequest, W
 use gpui::{Context, Task};
 
 use super::{
-    DEFAULT_SPAWN_SIZE, DiffTarget, FileTab, PaneTab, Store, Tab, TabId, Workspace, gone, on_host,
-    surviving_active, ws_key, wt_key,
+    BrowserTab, DEFAULT_SPAWN_SIZE, DiffTarget, FileTab, PaneTab, Store, Tab, TabId, Workspace,
+    gone, on_host, surviving_active, ws_key, wt_key,
 };
 use crate::logic::pane_tree::{SplitDirection, leaf, split_leaf};
 use crate::models::layout::{ConfirmRequest, WorktreeRef};
@@ -252,6 +252,39 @@ impl Store {
             preview,
             cx,
         );
+    }
+
+    /// A browser tab showing `url`, right after the active tab, activated.
+    /// A worktree being removed gets none.
+    pub fn open_browser_tab(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<TabId> {
+        if self.is_removing(host_id, worktree) {
+            return None;
+        }
+        let id = self.next_tab_id();
+        let tab = Tab::Browser(BrowserTab {
+            id,
+            url: url.to_owned(),
+        });
+        self.update_workspace(
+            &ws_key(host_id, worktree),
+            |w| {
+                let at = w
+                    .tabs
+                    .iter()
+                    .position(|t| Some(t.id()) == w.active_tab)
+                    .map_or(w.tabs.len(), |i| i + 1);
+                w.tabs.insert(at, tab);
+                w.active_tab = Some(id);
+            },
+            cx,
+        );
+        Some(id)
     }
 
     /// `pinTab`: the next single-click open no longer replaces it.
@@ -600,7 +633,7 @@ impl Store {
                 };
                 self.layout.update(cx, |l, cx| l.set_confirm(Some(req), cx));
             }
-            Tab::File(_) => self.close_tab_now(key, tab, cx),
+            Tab::File(_) | Tab::Browser(_) => self.close_tab_now(key, tab, cx),
         }
     }
 
@@ -694,7 +727,7 @@ impl Store {
         );
     }
 
-    /// ⌘W: the focused pane of the active tab, or the file tab.
+    /// ⌘W: the focused pane of the active tab, or the file / browser tab.
     pub fn close_focused(&mut self, cx: &mut Context<Self>) {
         let Some(a) = self.active.clone() else { return };
         let key = ws_key(&a.host_id, &a.worktree);
@@ -706,8 +739,8 @@ impl Store {
                 let p = pt.focused;
                 self.close_panes(&a.host_id, vec![p], cx);
             }
-            Tab::File(f) => {
-                let id = f.id;
+            Tab::File(_) | Tab::Browser(_) => {
+                let id = tab.id();
                 self.close_tab(&key, id, cx);
             }
         }

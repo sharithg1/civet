@@ -188,7 +188,9 @@ impl TitleBar {
                 .child(status_dot(dot, 6., cx))
                 .into_any_element();
         }
-        let glyph = if t.diff {
+        let glyph = if t.browser {
+            IconName::Globe
+        } else if t.diff {
             IconName::Diff
         } else if let Some(f) = &t.file {
             file_icon(f)

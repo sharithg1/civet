@@ -30,6 +30,10 @@ actions!(
         AddProject,
         /// ⌘T: a terminal tab in the active worktree.
         NewTerminal,
+        /// ⇧⌘O: a browser tab in the active worktree (the WKWebView
+        /// prototype, `views::browser`; `$CIVET_BROWSER_URL`, else
+        /// localhost:3000).
+        NewBrowserTab,
         /// ⌘D: split the focused pane to the right.
         SplitRight,
         /// ⇧⌘D: split the focused pane down.

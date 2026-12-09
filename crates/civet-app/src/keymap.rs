@@ -76,6 +76,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-b", SendPrompt, ws),
         KeyBinding::new("cmd-o", AddProject, ws),
         KeyBinding::new("cmd-t", NewTerminal, ws),
+        KeyBinding::new("cmd-shift-o", NewBrowserTab, ws),
         KeyBinding::new("cmd-d", SplitRight, ws),
         KeyBinding::new("cmd-shift-d", SplitDown, ws),
         KeyBinding::new("cmd-w", CloseFocused, ws),
