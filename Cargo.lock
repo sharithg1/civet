@@ -950,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "civet-app"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "civet-client"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "civet-proto",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "civet-e2e"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "civet-proto",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "civet-proto"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "getrandom 0.3.4",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "civet-session"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "civet-proto",
  "civet-term",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "civet-term"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "alacritty_terminal",
  "civet-proto",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "civet-transport"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "civet-update-signer"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "civetd"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "civet-proto",
