@@ -607,6 +607,66 @@ fn ports_open_in_a_civet_tab_on_the_same_port(cx: &mut TestAppContext) {
     assert_eq!(browser(vcx).as_deref(), Some("http://localhost:3000/"));
 }
 
+#[gpui::test]
+fn terminal_links_to_dev_servers_open_in_a_civet_tab(cx: &mut TestAppContext) {
+    let (state, _fs, fake) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    let ws = vcx.update(|_, cx| root.read(cx).workspace().clone());
+    let click = |url: &str, vcx: &mut VisualTestContext| {
+        let task = vcx.update(|_, cx| {
+            ws.update(cx, |w, cx| {
+                w.open_url_in_civet(H, civet_proto::PaneId(1), url, cx)
+            })
+        });
+        draw(vcx);
+        task.is_some()
+    };
+    let browser_tabs = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            state
+                .store
+                .read(cx)
+                .browser_tabs()
+                .map(|b| (b.id, b.url.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    // Not a dev server: the system browser's.
+    assert!(!click("https://example.com/docs", vcx));
+    assert!(browser_tabs(vcx).is_empty());
+    // A server printing its wildcard address: forwarded to the same port,
+    // opened on localhost.
+    assert!(click("http://0.0.0.0:3000/", vcx));
+    assert_eq!(fake.0.borrow().forward_calls, [(3000, Some(3000))]);
+    let tabs = browser_tabs(vcx);
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].1, "http://localhost:3000/");
+    // The core reports the forward; another link on that origin reuses the
+    // tab (sent to the link) and the forward.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.on_forwards(
+                ForwardsEvent {
+                    host_id: H.into(),
+                    forwards: vec![crate::models::ports::tests::fwd(3000, 3000)],
+                },
+                cx,
+            )
+        })
+    });
+    assert!(click("http://localhost:3000/login/callback", vcx));
+    assert_eq!(fake.0.borrow().forward_calls.len(), 1);
+    let now = browser_tabs(vcx);
+    assert_eq!(now.len(), 1);
+    assert_eq!(
+        now[0],
+        (tabs[0].0, "http://localhost:3000/login/callback".into())
+    );
+    // Another port: a second tab.
+    assert!(click("http://127.0.0.1:5173", vcx));
+    assert_eq!(browser_tabs(vcx).len(), 2);
+}
+
 /// A hidden window draws no frames, so a listing that only started from
 /// `render` waited for one: switching worktrees starts it by itself.
 #[gpui::test]

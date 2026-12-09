@@ -236,6 +236,13 @@ pub fn local_browser_url(u: &WebUrl) -> String {
     format!("{}://{host}:{}{rest}", u.scheme, u.port)
 }
 
+/// Whether a terminal link opens in a Civet browser tab: an `http(s)` URL
+/// on a loopback host (a dev server on the pane's host). Others go to the
+/// system browser.
+pub fn opens_in_civet(url: &str) -> bool {
+    parse_web_url(url).is_some_and(|u| u.is_loopback())
+}
+
 /// The browser tab (of `tabs`, id and current URL) already on `url`'s
 /// origin, if any.
 pub fn tab_on_same_origin<T: Copy>(tabs: &[(T, &str)], url: &str) -> Option<T> {
@@ -451,6 +458,28 @@ mod tests {
         assert_eq!(l("http://localhost:5173/x"), "http://localhost:5173/x");
         assert_eq!(l("http://127.0.0.1:8080/"), "http://127.0.0.1:8080/");
         assert_eq!(l("https://[::1]:8443/"), "https://[::1]:8443/");
+    }
+
+    #[test]
+    fn only_dev_server_links_open_in_civet() {
+        for u in [
+            "http://localhost:3000/",
+            "http://127.0.0.1:8080/x",
+            "http://0.0.0.0:5173",
+            "https://localhost:8443",
+            "http://[::1]:3000/",
+        ] {
+            assert!(opens_in_civet(u), "{u}");
+        }
+        for u in [
+            "https://example.com",
+            "http://10.0.0.2:3000",
+            "file:///tmp/x",
+            "mailto:a@b.c",
+            "localhost:3000",
+        ] {
+            assert!(!opens_in_civet(u), "{u}");
+        }
     }
 
     #[test]

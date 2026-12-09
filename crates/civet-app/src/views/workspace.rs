@@ -12,7 +12,7 @@ use civet_proto::PaneId;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable as _, MouseButton, MouseMoveEvent,
-    Subscription, Window, div, px,
+    Subscription, Task, Window, div, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::spinner::Spinner;
@@ -315,6 +315,37 @@ impl WorkspaceView {
         }
     }
 
+    /// A ⌘-clicked link to a dev server (`http(s)://localhost:*`,
+    /// `127.0.0.1`, `0.0.0.0`) in pane `pane` of `host`: opened in a browser
+    /// tab of the pane's worktree, on a remote host through a forward of the
+    /// same port (`Ports::open_in_civet`, which reuses a tab on the same
+    /// origin). None (the system browser's) for any other URL.
+    pub fn open_url_in_civet(
+        &mut self,
+        host: &str,
+        pane: PaneId,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Option<TabId>>> {
+        if !crate::logic::browser::opens_in_civet(url) {
+            return None;
+        }
+        let store = self.store.read(cx);
+        let worktree = store
+            .pane(host, pane)
+            .and_then(|p| p.info.worktree.as_ref())
+            .map(|w| w.0.clone())
+            .or_else(|| {
+                store
+                    .active
+                    .as_ref()
+                    .filter(|a| a.host_id == host)
+                    .map(|a| a.worktree.clone())
+            })?;
+        let ports = AppState::global(cx).ports.clone();
+        Some(ports.update(cx, |p, cx| p.open_in_civet(host, &worktree, url, cx)))
+    }
+
     /// What a pane asks of the workspace (`TerminalEvent`).
     fn on_pane_event(
         &mut self,
@@ -327,6 +358,9 @@ impl WorkspaceView {
         let state = AppState::global(cx).clone();
         match event {
             TerminalEvent::OpenUrl(url) => {
+                if self.open_url_in_civet(host, pane, url, cx).is_some() {
+                    return;
+                }
                 let url = url.clone();
                 let toaster = state.toaster.clone();
                 let open = state

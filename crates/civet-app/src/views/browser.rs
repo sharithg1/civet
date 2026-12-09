@@ -69,7 +69,10 @@
 //! remote host's port to the **same** local port first (the page's origin
 //! must match the host's: OAuth redirects to `window.location.origin`; a
 //! taken port is a toast, never another port) and reuses a tab already on
-//! that origin.
+//! that origin; a ⌘-clicked `http(s)://localhost:*` / `127.0.0.1` /
+//! `0.0.0.0` link in a terminal pane, the same way, in the pane's worktree
+//! (`WorkspaceView::open_url_in_civet`; other links still open in the
+//! system browser).
 //!
 //! # Status (Dec 2026)
 //!
