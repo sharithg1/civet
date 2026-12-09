@@ -1,0 +1,391 @@
+//! The browser tab's plain logic (`views::browser` is the WebKit side):
+//! what the URL bar makes of what was typed, a tab's title, which load
+//! errors to show.
+
+/// What the URL bar loads for `input`, or None for nothing to load (blank,
+/// or text with spaces: there is no search engine).
+///
+/// - A port alone (`3000`, `:3000`) is a dev server on this Mac:
+///   `http://localhost:3000`.
+/// - A URL with a scheme (`https://…`, `about:blank`) is loaded as typed.
+/// - A loopback host (`localhost`, `127.0.0.1`, `0.0.0.0`, `[::1]`,
+///   `*.localhost`), or any host with a port, gets `http://`: dev servers
+///   rarely have certificates.
+/// - Anything else that looks like a host (`example.com/a`) gets `https://`.
+pub fn normalize_url_input(input: &str) -> Option<String> {
+    let s = input.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let port = s.strip_prefix(':').unwrap_or(s);
+    if let Some(p) = parse_port(port) {
+        return Some(format!("http://localhost:{p}"));
+    }
+    if has_scheme(s) {
+        return Some(s.to_owned());
+    }
+    let authority = s.split(['/', '?', '#']).next().unwrap_or(s);
+    let (host, port) = split_host_port(authority);
+    if host.is_empty() {
+        return None;
+    }
+    if is_loopback_host(host) || port.is_some() {
+        return Some(format!("http://{s}"));
+    }
+    // A bare word is a host only with a dot in it ("intranet" is not).
+    if host.contains('.') {
+        return Some(format!("https://{s}"));
+    }
+    None
+}
+
+/// A TCP port number (1–65535) written alone.
+fn parse_port(s: &str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 || !s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u16>().ok().filter(|p| *p > 0)
+}
+
+/// `scheme:` with the schemes a browser tab loads (`http://`, `about:`, …),
+/// not `localhost:3000`.
+fn has_scheme(s: &str) -> bool {
+    if s.contains("://") {
+        let scheme = s.split("://").next().unwrap_or("");
+        return !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    }
+    let lower = s.to_ascii_lowercase();
+    ["about:", "data:", "file:", "blob:"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
+/// `host:port` → (host, port); IPv6 in brackets (`[::1]:3000`).
+fn split_host_port(authority: &str) -> (&str, Option<u16>) {
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return (authority, None);
+        };
+        let port = after.strip_prefix(':').and_then(parse_port);
+        return (host, port);
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) if parse_port(p).is_some() => (h, parse_port(p)),
+        _ => (authority, None),
+    }
+}
+
+/// A host name that means this machine.
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    let h = h.to_ascii_lowercase();
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "0.0.0.0"
+        || h == "::1"
+        || h == "::"
+        || h.starts_with("127.")
+}
+
+/// The parts of an `http(s)` URL the browser tab cares about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebUrl {
+    /// `http` / `https`, lower case.
+    pub scheme: String,
+    /// Lower case, IPv6 without brackets.
+    pub host: String,
+    /// The port, the scheme's default when none is written.
+    pub port: u16,
+    /// Everything after the authority (`/a?b#c`), maybe empty.
+    pub rest: String,
+}
+
+impl WebUrl {
+    /// `scheme://host:port`, the default port left out.
+    pub fn origin(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let default = matches!(
+            (self.scheme.as_str(), self.port),
+            ("http", 80) | ("https", 443)
+        );
+        if default {
+            format!("{}://{host}", self.scheme)
+        } else {
+            format!("{}://{host}:{}", self.scheme, self.port)
+        }
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        is_loopback_host(&self.host)
+    }
+}
+
+/// An `http` / `https` URL's parts, None for anything else.
+pub fn parse_web_url(url: &str) -> Option<WebUrl> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, after) = rest.split_at(end);
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    // Strict, unlike `split_host_port`: a port that doesn't parse
+    // ("host:99999") is not a URL we can load.
+    let (host, port_text) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (h, after) = v6.split_once(']')?;
+            (h, after.strip_prefix(':'))
+        }
+        None => match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        },
+    };
+    let port = match port_text {
+        Some("") | None => None,
+        Some(p) => Some(parse_port(p)?),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(WebUrl {
+        scheme,
+        host: host.to_ascii_lowercase(),
+        port: port.unwrap_or(default_port),
+        rest: after.to_owned(),
+    })
+}
+
+/// The URL's `scheme://host[:port]`, or None for a non-web URL.
+pub fn origin_of(url: &str) -> Option<String> {
+    parse_web_url(url).map(|u| u.origin())
+}
+
+/// A browser tab's fallback label: the URL's host and port
+/// (`localhost:3000`), or the URL itself when it has no host.
+pub fn host_label(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if host.is_empty() {
+        url.to_owned()
+    } else {
+        host.to_owned()
+    }
+}
+
+/// A browser tab's label: the page's title, else [`host_label`].
+pub fn tab_title(title: Option<&str>, url: &str) -> String {
+    match title.map(str::trim) {
+        Some(t) if !t.is_empty() => t.to_owned(),
+        _ => host_label(url),
+    }
+}
+
+/// `NSURLErrorDomain`.
+pub const URL_ERROR_DOMAIN: &str = "NSURLErrorDomain";
+/// `WebKitErrorDomain`.
+pub const WEBKIT_ERROR_DOMAIN: &str = "WebKitErrorDomain";
+
+/// A failed load as WebKit reports it (`NSError`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadFailure {
+    /// The URL that failed (`NSURLErrorFailingURLStringErrorKey`), if known.
+    pub url: Option<String>,
+    pub domain: String,
+    pub code: i64,
+    /// `localizedDescription`.
+    pub message: String,
+}
+
+/// Whether a failure is worth an error page. Not: a load cancelled by
+/// another (`NSURLErrorCancelled`, -999), "frame load interrupted" (102:
+/// a download or a policy change), or a plug-in taking over (204).
+pub fn shows_error(f: &LoadFailure) -> bool {
+    match f.domain.as_str() {
+        URL_ERROR_DOMAIN => f.code != -999,
+        WEBKIT_ERROR_DOMAIN => !matches!(f.code, 102 | 204),
+        _ => true,
+    }
+}
+
+/// The error page's headline and hint for a failure.
+pub fn error_text(f: &LoadFailure) -> (String, Option<&'static str>) {
+    let place = f
+        .url
+        .as_deref()
+        .map(host_label)
+        .unwrap_or_else(|| "the page".into());
+    if f.domain == URL_ERROR_DOMAIN {
+        match f.code {
+            // Cannot connect / connection lost / timed out / refused.
+            -1004 | -1005 | -1001 => {
+                return (
+                    format!("Nothing answered at {place}"),
+                    Some("Is the server running? A forwarded port needs it listening on the host."),
+                );
+            }
+            -1003 => return (format!("Can't find {place}"), None),
+            -1206..=-1200 => {
+                return (
+                    format!("Can't open {place} securely"),
+                    Some("Dev servers usually serve http://, not https://."),
+                );
+            }
+            -1009 => return ("You're offline".into(), None),
+            _ => {}
+        }
+    }
+    (format!("Couldn't load {place}"), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ports_and_dev_hosts_become_http_urls() {
+        let n = |s| normalize_url_input(s);
+        assert_eq!(n("3000").as_deref(), Some("http://localhost:3000"));
+        assert_eq!(n(" :5173 ").as_deref(), Some("http://localhost:5173"));
+        assert_eq!(
+            n("localhost:3000").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            n("localhost:3000/login?x=1").as_deref(),
+            Some("http://localhost:3000/login?x=1")
+        );
+        assert_eq!(n("localhost").as_deref(), Some("http://localhost"));
+        assert_eq!(
+            n("127.0.0.1:8080").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(n("[::1]:3000").as_deref(), Some("http://[::1]:3000"));
+        assert_eq!(n("app.localhost").as_deref(), Some("http://app.localhost"));
+        assert_eq!(n("devbox:8000").as_deref(), Some("http://devbox:8000"));
+    }
+
+    #[test]
+    fn urls_with_a_scheme_load_as_typed() {
+        let n = |s| normalize_url_input(s);
+        assert_eq!(
+            n("https://example.com/a").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            n("http://localhost:3000").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(n("about:blank").as_deref(), Some("about:blank"));
+    }
+
+    #[test]
+    fn other_hosts_get_https_and_words_are_nothing() {
+        let n = |s| normalize_url_input(s);
+        assert_eq!(n("example.com").as_deref(), Some("https://example.com"));
+        assert_eq!(n("docs.rs/gpui").as_deref(), Some("https://docs.rs/gpui"));
+        assert_eq!(n(""), None);
+        assert_eq!(n("   "), None);
+        assert_eq!(n("hello world"), None);
+        assert_eq!(n("intranet"), None);
+        assert_eq!(n("0"), None);
+        assert_eq!(n("70000"), None);
+    }
+
+    #[test]
+    fn web_urls_split_into_origin_parts() {
+        let u = parse_web_url("http://LocalHost:3000/login/callback?code=1").unwrap();
+        assert_eq!(u.scheme, "http");
+        assert_eq!(u.host, "localhost");
+        assert_eq!(u.port, 3000);
+        assert_eq!(u.rest, "/login/callback?code=1");
+        assert_eq!(u.origin(), "http://localhost:3000");
+        assert!(u.is_loopback());
+        assert_eq!(
+            origin_of("https://example.com/").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            origin_of("http://example.com:80").as_deref(),
+            Some("http://example.com")
+        );
+        assert_eq!(
+            origin_of("http://[::1]:5173/").as_deref(),
+            Some("http://[::1]:5173")
+        );
+        assert_eq!(parse_web_url("about:blank"), None);
+        assert_eq!(parse_web_url("ftp://x"), None);
+        assert_eq!(parse_web_url("http://"), None);
+        assert_eq!(parse_web_url("http://host:99999/"), None);
+    }
+
+    #[test]
+    fn loopback_hosts() {
+        for h in [
+            "localhost",
+            "127.0.0.1",
+            "127.1.2.3",
+            "0.0.0.0",
+            "::1",
+            "[::1]",
+            "a.localhost",
+        ] {
+            assert!(is_loopback_host(h), "{h}");
+        }
+        for h in ["example.com", "devbox", "10.0.0.1", "localhost.example.com"] {
+            assert!(!is_loopback_host(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn tabs_are_titled_by_the_page_else_host_and_port() {
+        assert_eq!(tab_title(Some("Videa"), "http://localhost:3000"), "Videa");
+        assert_eq!(
+            tab_title(Some("  "), "http://localhost:3000"),
+            "localhost:3000"
+        );
+        assert_eq!(
+            tab_title(None, "http://localhost:5173/a/b?q#x"),
+            "localhost:5173"
+        );
+        assert_eq!(host_label("https://example.com"), "example.com");
+        assert_eq!(host_label("about:blank"), "about:blank");
+    }
+
+    fn failure(domain: &str, code: i64) -> LoadFailure {
+        LoadFailure {
+            url: Some("http://localhost:3000/".into()),
+            domain: domain.into(),
+            code,
+            message: "x".into(),
+        }
+    }
+
+    #[test]
+    fn cancelled_loads_get_no_error_page() {
+        assert!(!shows_error(&failure(URL_ERROR_DOMAIN, -999)));
+        assert!(!shows_error(&failure(WEBKIT_ERROR_DOMAIN, 102)));
+        assert!(shows_error(&failure(URL_ERROR_DOMAIN, -1004)));
+        assert!(shows_error(&failure("Other", 1)));
+    }
+
+    #[test]
+    fn nothing_listening_reads_plainly() {
+        let (title, hint) = error_text(&failure(URL_ERROR_DOMAIN, -1004));
+        assert_eq!(title, "Nothing answered at localhost:3000");
+        assert!(hint.is_some());
+        let (title, _) = error_text(&failure(WEBKIT_ERROR_DOMAIN, 1));
+        assert_eq!(title, "Couldn't load localhost:3000");
+    }
+}

@@ -30,9 +30,8 @@ actions!(
         AddProject,
         /// ⌘T: a terminal tab in the active worktree.
         NewTerminal,
-        /// ⇧⌘O: a browser tab in the active worktree (the WKWebView
-        /// prototype, `views::browser`; `$CIVET_BROWSER_URL`, else
-        /// localhost:3000).
+        /// ⇧⌘O: a browser tab in the active worktree (`views::browser`;
+        /// `$CIVET_BROWSER_URL`, else localhost:3000).
         NewBrowserTab,
         /// ⌘D: split the focused pane to the right.
         SplitRight,
@@ -64,6 +63,14 @@ actions!(
         FocusSettingsSearch,
         /// ⌘S in a file tab: save the edited file to the host.
         SaveFile,
+        /// ⌘L in a browser tab: the URL bar, its text selected.
+        BrowserFocusUrl,
+        /// ⌘R in a browser tab: reload the page (or retry a failed load).
+        BrowserReload,
+        /// ⌘[ in a browser tab: back.
+        BrowserBack,
+        /// ⌘] in a browser tab: forward.
+        BrowserForward,
     ]
 );
 

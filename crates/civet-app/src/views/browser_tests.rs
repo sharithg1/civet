@@ -240,3 +240,223 @@ fn a_dialog_over_the_page_takes_the_keys_from_it(cx: &mut TestAppContext) {
     vcx.simulate_keystrokes("enter");
     assert!(confirmed.get(), "the dialog took the key, not the page");
 }
+
+/// The shown tab's page view.
+fn browser(
+    root: &Entity<RootView>,
+    tab: TabId,
+    vcx: &mut VisualTestContext,
+) -> Entity<super::browser::BrowserView> {
+    vcx.update(|_, cx| {
+        root.read(cx)
+            .workspace()
+            .read(cx)
+            .browser_view(tab)
+            .cloned()
+            .expect("the tab has a page")
+    })
+}
+
+/// The calls made to a tab's placeholder web view, cleared.
+fn take_calls(b: &Entity<super::browser::BrowserView>, vcx: &mut VisualTestContext) -> Vec<String> {
+    vcx.update(|_, cx| std::mem::take(&mut *b.read(cx).fake_web().unwrap().calls.borrow_mut()))
+}
+
+/// Sets what the page reports and tells the view, as WebKit's KVO would.
+fn report(
+    b: &Entity<super::browser::BrowserView>,
+    page: super::browser::PageSnapshot,
+    vcx: &mut VisualTestContext,
+) {
+    vcx.update(|_, cx| {
+        let b = b.read(cx);
+        *b.fake_web().unwrap().page.borrow_mut() = page;
+        b.send_web_event(super::browser::WebEvent::Changed);
+    });
+    vcx.run_until_parked();
+}
+
+fn url_bar_text(b: &Entity<super::browser::BrowserView>, vcx: &mut VisualTestContext) -> String {
+    vcx.update(|_, cx| b.read(cx).url_bar().read(cx).value().to_string())
+}
+
+fn tab_label(state: &AppState, vcx: &mut VisualTestContext) -> String {
+    vcx.update(|_, cx| {
+        let tabs = super::chrome::worktree_tabs(state.store.read(cx), "h", "main");
+        tabs.iter()
+            .find(|t| t.browser)
+            .map(|t| t.label.to_string())
+            .unwrap()
+    })
+}
+
+#[gpui::test]
+fn the_page_drives_the_url_bar_and_the_tab_title(cx: &mut TestAppContext) {
+    let (state, root, vcx) = open(cx);
+    vcx.simulate_keystrokes("cmd-shift-o");
+    let tab = active_tab(&state, vcx).unwrap().id();
+    let b = browser(&root, tab, vcx);
+    assert_eq!(take_calls(&b, vcx), ["load http://localhost:3000"]);
+    // Before the page has a title: host and port.
+    assert_eq!(tab_label(&state, vcx), "localhost:3000");
+    assert_eq!(url_bar_text(&b, vcx), "http://localhost:3000");
+    report(
+        &b,
+        super::browser::PageSnapshot {
+            url: Some("http://localhost:3000/login".into()),
+            title: Some("Videa".into()),
+            loading: true,
+            progress: 0.4,
+            ..Default::default()
+        },
+        vcx,
+    );
+    assert_eq!(tab_label(&state, vcx), "Videa");
+    assert_eq!(url_bar_text(&b, vcx), "http://localhost:3000/login");
+    vcx.update(|_, cx| {
+        let t = state.store.read(cx).browser_tabs().next().cloned().unwrap();
+        assert_eq!(t.page_url.as_deref(), Some("http://localhost:3000/login"));
+        assert_eq!(t.title.as_deref(), Some("Videa"));
+    });
+    // Loading: a progress bar, and Stop instead of Reload.
+    page(vcx);
+    assert!(vcx.debug_bounds("browser-loading").is_some());
+    let stop = vcx.debug_bounds("browser-stop").expect("a Stop button");
+    assert!(vcx.debug_bounds("browser-reload").is_none());
+    vcx.simulate_click(stop.center(), Modifiers::none());
+    assert_eq!(take_calls(&b, vcx), ["stop"]);
+}
+
+#[gpui::test]
+fn typing_in_the_url_bar_loads_the_normalised_url(cx: &mut TestAppContext) {
+    let (state, root, vcx) = open(cx);
+    vcx.simulate_keystrokes("cmd-shift-o");
+    let tab = active_tab(&state, vcx).unwrap().id();
+    let b = browser(&root, tab, vcx);
+    take_calls(&b, vcx);
+    // ⌘L from the page: the URL bar, its text selected (typing replaces it).
+    assert!(page_focused(&root, tab, vcx));
+    vcx.simulate_keystrokes("cmd-l");
+    assert!(!page_focused(&root, tab, vcx));
+    vcx.simulate_input("5173");
+    assert_eq!(url_bar_text(&b, vcx), "5173");
+    vcx.simulate_keystrokes("enter");
+    assert_eq!(take_calls(&b, vcx), ["load http://localhost:5173"]);
+    assert_eq!(url_bar_text(&b, vcx), "http://localhost:5173");
+    assert!(
+        page_focused(&root, tab, vcx),
+        "Enter gives the page the keys"
+    );
+    // Text that isn't a URL loads nothing and puts the URL back.
+    vcx.simulate_keystrokes("cmd-l");
+    vcx.simulate_input("not a url");
+    vcx.simulate_keystrokes("enter");
+    assert!(take_calls(&b, vcx).is_empty());
+    assert_eq!(url_bar_text(&b, vcx), "http://localhost:5173");
+}
+
+#[gpui::test]
+fn navigation_keys_and_buttons_follow_the_history(cx: &mut TestAppContext) {
+    let (state, root, vcx) = open(cx);
+    vcx.simulate_keystrokes("cmd-shift-o");
+    let tab = active_tab(&state, vcx).unwrap().id();
+    let b = browser(&root, tab, vcx);
+    take_calls(&b, vcx);
+    // No page yet: ⌘R loads the URL again; no history: ⌘[ / ⌘] do nothing.
+    vcx.simulate_keystrokes("cmd-r cmd-[ cmd-]");
+    assert_eq!(take_calls(&b, vcx), ["load http://localhost:3000"]);
+    report(
+        &b,
+        super::browser::PageSnapshot {
+            url: Some("http://localhost:3000/b".into()),
+            can_go_back: true,
+            ..Default::default()
+        },
+        vcx,
+    );
+    vcx.simulate_keystrokes("cmd-r cmd-[ cmd-]");
+    assert_eq!(take_calls(&b, vcx), ["reload", "back"]);
+    report(
+        &b,
+        super::browser::PageSnapshot {
+            url: Some("http://localhost:3000/a".into()),
+            can_go_forward: true,
+            ..Default::default()
+        },
+        vcx,
+    );
+    page(vcx);
+    let back = vcx.debug_bounds("browser-back").unwrap();
+    let fwd = vcx.debug_bounds("browser-forward").unwrap();
+    let reload = vcx.debug_bounds("browser-reload").unwrap();
+    vcx.simulate_click(back.center(), Modifiers::none());
+    vcx.simulate_click(fwd.center(), Modifiers::none());
+    vcx.simulate_click(reload.center(), Modifiers::none());
+    assert_eq!(take_calls(&b, vcx), ["forward", "reload"]);
+    // The keys work from the URL bar too.
+    vcx.simulate_keystrokes("cmd-l cmd-]");
+    assert_eq!(take_calls(&b, vcx), ["forward"]);
+}
+
+#[gpui::test]
+fn a_failed_load_shows_an_error_page_with_retry(cx: &mut TestAppContext) {
+    let (state, root, vcx) = open(cx);
+    vcx.simulate_keystrokes("cmd-shift-o");
+    let tab = active_tab(&state, vcx).unwrap().id();
+    let b = browser(&root, tab, vcx);
+    take_calls(&b, vcx);
+    page(vcx);
+    assert!(vcx.debug_bounds("browser-web-view").is_some());
+    let failure = |code| crate::logic::browser::LoadFailure {
+        url: Some("http://localhost:3000/".into()),
+        domain: crate::logic::browser::URL_ERROR_DOMAIN.into(),
+        code,
+        message: "Could not connect to the server.".into(),
+    };
+    // A cancelled load: nothing to show.
+    vcx.update(|_, cx| {
+        b.read(cx)
+            .send_web_event(super::browser::WebEvent::Failed(failure(-999)))
+    });
+    vcx.run_until_parked();
+    page(vcx);
+    assert!(vcx.debug_bounds("browser-error").is_none());
+    // Nothing listening: the error page replaces the (hidden) web view, and
+    // the keys stay on the tab.
+    vcx.update(|_, cx| {
+        b.read(cx)
+            .send_web_event(super::browser::WebEvent::Failed(failure(-1004)))
+    });
+    vcx.run_until_parked();
+    page(vcx);
+    assert!(vcx.debug_bounds("browser-error").is_some());
+    assert!(vcx.debug_bounds("browser-web-view").is_none());
+    assert!(!page_focused(&root, tab, vcx));
+    vcx.update(|window, cx| assert!(b.read(cx).contains_focused(window, cx)));
+    assert_eq!(url_bar_text(&b, vcx), "http://localhost:3000/");
+    // Retry loads the failed URL and shows the page again.
+    let retry = vcx.debug_bounds("browser-retry").unwrap();
+    vcx.simulate_click(retry.center(), Modifiers::none());
+    assert_eq!(take_calls(&b, vcx), ["load http://localhost:3000/"]);
+    page(vcx);
+    assert!(vcx.debug_bounds("browser-error").is_none());
+    assert!(vcx.debug_bounds("browser-web-view").is_some());
+    assert!(page_focused(&root, tab, vcx));
+    // ⌘R retries too.
+    vcx.update(|_, cx| {
+        b.read(cx)
+            .send_web_event(super::browser::WebEvent::Failed(failure(-1004)))
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("cmd-r");
+    assert_eq!(take_calls(&b, vcx), ["load http://localhost:3000/"]);
+    // A new load clears the error by itself.
+    vcx.update(|_, cx| {
+        let b = b.read(cx);
+        b.send_web_event(super::browser::WebEvent::Failed(failure(-1004)));
+        b.send_web_event(super::browser::WebEvent::Started);
+    });
+    vcx.run_until_parked();
+    page(vcx);
+    assert!(vcx.debug_bounds("browser-error").is_none());
+}

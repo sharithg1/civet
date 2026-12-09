@@ -253,7 +253,7 @@ const SECTIONS: [Section; 5] = [
 ];
 
 /// The Keyboard page (`KEYS`).
-pub const KEYS: [(&str, &str); 16] = [
+pub const KEYS: [(&str, &str); 18] = [
     ("⌘K", "Switch worktree"),
     (
         "⇧⌘B",
@@ -273,6 +273,11 @@ pub const KEYS: [(&str, &str); 16] = [
     ("⌘,", "Settings"),
     ("⇧⌘T", "Color theme"),
     ("⌘C / ⌘A", "Copy selection / select all in a terminal"),
+    ("⇧⌘O", "New browser tab"),
+    (
+        "⌘L / ⌘R / ⌘[ / ⌘]",
+        "Browser tab: URL bar / reload / back / forward",
+    ),
 ];
 
 const HOSTS_TITLE: &str = "Machines running civetd. Closing Civet detaches; sessions keep running";

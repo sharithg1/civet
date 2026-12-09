@@ -105,6 +105,14 @@ pub fn bindings() -> Vec<KeyBinding> {
         SaveFile,
         Some(crate::views::file_view::FILE_VIEW),
     ));
+    // A browser tab (page or URL bar focused): the reserved navigation keys.
+    let browser = Some(crate::views::browser::BROWSER);
+    b.extend([
+        KeyBinding::new("cmd-l", BrowserFocusUrl, browser),
+        KeyBinding::new("cmd-r", BrowserReload, browser),
+        KeyBinding::new("cmd-[", BrowserBack, browser),
+        KeyBinding::new("cmd-]", BrowserForward, browser),
+    ]);
     // Settings (Phase 6): ⌘F focuses its search.
     b.push(KeyBinding::new(
         "cmd-f",

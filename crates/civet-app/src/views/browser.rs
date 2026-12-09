@@ -1,6 +1,7 @@
 //! A browser tab: a web page in the system WKWebView, inside the tab's
-//! bounds. **A prototype** to de-risk the embedded browser (no URL bar,
-//! back / forward or persistence yet).
+//! bounds, under a toolbar (back / forward / reload-or-stop, the URL bar).
+//! The main use is a dev server on a Civet host (a forwarded port) next to
+//! the agent panes.
 //!
 //! # How it works
 //!
@@ -16,7 +17,8 @@
 //!   [`super::workspace::WorkspaceView`] keeps one [`BrowserView`] per
 //!   browser tab alive (the page survives tab and worktree switches) but
 //!   paints only the shown one, so another tab, another worktree, the stats
-//!   view or a closed window leave no ghost on screen.
+//!   view or a closed window leave no ghost on screen. The error page works
+//!   the same way: while it shows, the web view isn't painted.
 //! - **Layering:** GPUI's layer is *above* the web view, so anything painted
 //!   after the element (dialogs, the switcher, toasts, menus, popovers,
 //!   tooltips, drag previews) covers it with no snapshot or hiding. An
@@ -32,54 +34,51 @@
 //!
 //! What this module adds on top:
 //!
-//! - [`RESERVED`]: the app's own ⌘ shortcuts (⌘T, ⌘W, ⌘K, ⌘D, ⌘,…) and
-//!   ⌥↑ / ⌥↓ are reserved with [`NativeView::reserve_action`], so they reach
-//!   GPUI before the page and a page can't swallow them (as Chrome reserves
-//!   ⌘T / ⌘W). Other keys go to the page first; the ⌥ shortcuts (⌥1…⌥9, ⌥T…)
-//!   still work when the page leaves them (no text field focused) and type
-//!   their character in a page field, like the ⌥ rule in `keymap`.
-//! - Focus back to GPUI: a press outside the tab's bounds moves GPUI's focus
-//!   from the page to the tab's own handle (still under the `Workspace` key
-//!   context), before the pressed element takes it if it wants it;
-//!   `RootView` does the same while a dialog is open, so the page never
-//!   keeps the keys under an overlay. A newly shown tab focuses its page.
+//! - [`RESERVED`]: the app's own ⌘ shortcuts (⌘T, ⌘W, ⌘K, ⌘D, ⌘,…), the
+//!   tab's navigation keys (⌘L, ⌘R, ⌘[, ⌘]) and ⌥↑ / ⌥↓ are reserved with
+//!   [`NativeView::reserve_action`], so they reach GPUI before the page and
+//!   a page can't swallow them (as Chrome reserves ⌘T / ⌘W). Other keys go
+//!   to the page first; the ⌥ shortcuts (⌥1…⌥9, ⌥T…) still work when the
+//!   page leaves them (no text field focused) and type their character in a
+//!   page field, like the ⌥ rule in `keymap`.
+//! - Navigation state: a `WKNavigationDelegate` (load started / failed /
+//!   finished) and KVO on `URL`, `title`, `loading`, `canGoBack`,
+//!   `canGoForward`. The delegate only posts a [`WebEvent`] on a channel:
+//!   WebKit calls it synchronously from inside our own calls (`loadRequest`
+//!   fires the `loading` KVO at once), where re-entering the GPUI entity
+//!   would panic. The view drains the channel on the foreground executor and
+//!   reads a [`platform::PageSnapshot`] from the web view. The tab's title
+//!   follows the page's (fallback: host:port, `logic::browser`).
+//! - The URL bar takes `3000`, `localhost:3000`, … (normalised by
+//!   `logic::browser::normalize_url_input`); a failed load (nothing
+//!   listening yet, a bad host) shows a plain error page with Retry instead
+//!   of a blank page; cancelled loads are ignored.
+//! - Focus back to GPUI: a press outside the page moves GPUI's focus from
+//!   the page to the tab's own handle (still under the `Workspace` and
+//!   [`BROWSER`] key contexts), before the pressed element takes it if it
+//!   wants it; `RootView` does the same while a dialog is open, so the page
+//!   never keeps the keys under an overlay. A newly shown tab focuses its
+//!   page.
 //! - A non-persistent `WKWebsiteDataStore` (no cookies or storage outlive
 //!   the tab, nothing is written under ~/Library or the real state), and
 //!   `inspectable` for Safari's Web Inspector (macOS 13.3+).
 //!
-//! The URL is `$CIVET_BROWSER_URL`, else `http://localhost:3000`
-//! ([`default_url`]); ⇧⌘O ([`crate::actions::NewBrowserTab`]) opens one in
-//! the active worktree.
+//! The URL of ⇧⌘O ([`crate::actions::NewBrowserTab`]) is
+//! `$CIVET_BROWSER_URL`, else `http://localhost:3000` ([`default_url`]).
 //!
 //! # Status (Dec 2026)
 //!
-//! Verified: the tab model; that only the shown tab paints its page, at
-//! the tab's bounds, following resizes, tab / worktree / stats switches;
-//! that pages survive being hidden and drop when their tab closes; focus
-//! moves into a shown page and out on a press elsewhere, a dialog, or the
-//! tab hiding; the Workspace shortcuts dispatch from the page's focus
-//! (`views::browser_tests`). A hidden dev run (`CIVET_DEV_BACKGROUND`)
-//! made a real WKWebView, attached it and loaded a localhost page.
-//! Not yet seen on screen: AppKit placement, overlays drawn over the page,
-//! the key-equivalent round trip (reserved keys, ⌘C / ⌘V / ⌘A in page
-//! fields). Those need a visible run; `CIVET_LOG=civet_app::views::workspace=debug`
-//! logs each web view's AppKit frame after every frame.
-//!
-//! # Estimate for the full feature
-//!
-//! About 2–3 weeks, mostly UI and WebKit delegates rather than embedding:
-//! URL bar + back / forward / reload / loading state (a `WKNavigationDelegate`
-//! and KVO on `URL` / `title` / `isLoading` / `canGoBack`): 3–4 days;
-//! "Open in Civet" from the Ports tab (open the forward, then a tab on its
-//! local port): 1 day; ⌘-click on localhost links in terminals (route
-//! `TerminalEvent::OpenUrl` for localhost / forwarded ports): 1 day;
-//! persistent cookies (`WKWebsiteDataStore::dataStoreForIdentifier`, macOS
-//! 14+, one store per host, cleared with the host): 1–2 days; microphone /
-//! camera for getUserMedia (`WKUIDelegate`'s media-capture decision, an
-//! `NSMicrophoneUsageDescription` in the bundle's Info.plist, the TCC
-//! prompt): 2 days; tabs restored across launches, new-window / popup
-//! handling (`createWebView…` → a new tab), downloads, find-in-page, zoom:
-//! 3–5 days; hardening the visible-run cases above: 2 days.
+//! Verified in tests (`views::browser_tests`): the tab model; that only the
+//! shown tab paints its page, at the tab's bounds, following resizes, tab /
+//! worktree / stats switches; that pages survive being hidden and drop
+//! when their tab closes; focus moves into a shown page and out on a press
+//! elsewhere, a dialog, or the tab hiding; the Workspace shortcuts dispatch
+//! from the page's focus; the toolbar and navigation keys drive the page;
+//! navigation events update the URL bar, the tab title and the error page.
+//! The WebKit side (delegate, KVO) can't run in `#[gpui::test]`s (a
+//! placeholder stands in), so it needs a visible run. The user's visible
+//! run of the prototype confirmed placement, overlays over the page, focus
+//! and the key-equivalent round trip.
 //!
 //! # Remaining risks
 //!
@@ -96,21 +95,38 @@
 //! - App Transport Security: an unbundled dev build has no Info.plist;
 //!   `http://localhost` is exempt, other plain-http hosts may need
 //!   `NSAllowsArbitraryLoadsInWebContent` in the bundle's plist.
-//! - A page's own ⌘K / ⌘D / ⌘, never fires (reserved for the app).
+//! - A page's own ⌘K / ⌘D / ⌘, / ⌘L / ⌘R / ⌘[ / ⌘] never fire (reserved
+//!   for the app).
 //!
 //! `#[gpui::test]`s can't show a WKWebView (offscreen windows), but the test
 //! platform attaches any pointer as a native view, so the tests use a
-//! placeholder ([`platform::WebView`] under `cfg(test)`) and check GPUI's
-//! side: what is painted, focus, reserved keys.
+//! placeholder ([`platform::WebView`] under `cfg(test)`, which records the
+//! calls made to it and reports what tests set) and check GPUI's side:
+//! what is painted, focus, reserved keys, the toolbar.
 
+use futures::StreamExt as _;
+use futures::channel::mpsc;
 use gpui::prelude::*;
-use gpui::{App, Context, FocusHandle, Focusable, NativeView, Window, div, px};
+use gpui::{
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, NativeView, SharedString,
+    Subscription, Task, Window, div, px,
+};
+use gpui_component::Sizable as _;
+use gpui_component::input::{Input, InputEvent, InputState};
 
+use super::chrome::{IconName, icon_button};
 use crate::actions::*;
-use crate::theme::ActivePalette as _;
+use crate::logic::browser::{LoadFailure, error_text, normalize_url_input, shows_error};
+use crate::models::store::{BrowserTab, TabId};
+use crate::theme::{ActivePalette as _, MONO_FONT, Palette, text};
+
+pub use platform::PageSnapshot;
 
 /// The env var naming the URL a new browser tab opens.
 pub const URL_ENV: &str = "CIVET_BROWSER_URL";
+
+/// The browser tab's key context (its navigation keys, see `keymap`).
+pub const BROWSER: &str = "Browser";
 
 /// What a new browser tab opens: `$CIVET_BROWSER_URL`, else a dev server
 /// on `localhost:3000` (a forwarded port; see `civet_client::forwards`).
@@ -122,9 +138,10 @@ pub fn default_url() -> String {
 }
 
 /// The actions whose bindings apply before the page sees the key: the
-/// app's own ⌘ shortcuts and the worktree arrows (which a page would take
-/// to scroll). Their handlers decline (`cx.propagate()`) when they don't
-/// apply, and the key is then gone, not given to the page.
+/// app's own ⌘ shortcuts, the tab's navigation keys and the worktree arrows
+/// (which a page would take to scroll). Their handlers decline
+/// (`cx.propagate()`) when they don't apply, and the key is then gone, not
+/// given to the page.
 pub fn reserve_app_shortcuts(view: &NativeView) {
     view.reserve_action::<Quit>();
     view.reserve_action::<OpenSettings>();
@@ -139,37 +156,84 @@ pub fn reserve_app_shortcuts(view: &NativeView) {
     view.reserve_action::<CloseFocused>();
     view.reserve_action::<NextWorktreeInList>();
     view.reserve_action::<PrevWorktreeInList>();
+    view.reserve_action::<BrowserFocusUrl>();
+    view.reserve_action::<BrowserReload>();
+    view.reserve_action::<BrowserBack>();
+    view.reserve_action::<BrowserForward>();
 }
 
 /// The shortcuts [`reserve_app_shortcuts`] keeps from the page (docs).
 pub const RESERVED: &[&str] = &[
-    "⌘Q", "⌘,", "⇧⌘T", "⌘K", "⌘P", "⇧⌘B", "⌘O", "⌘T", "⇧⌘O", "⌘D", "⇧⌘D", "⌘W", "⌥↑", "⌥↓",
+    "⌘Q", "⌘,", "⇧⌘T", "⌘K", "⌘P", "⇧⌘B", "⌘O", "⌘T", "⇧⌘O", "⌘D", "⇧⌘D", "⌘W", "⌥↑", "⌥↓", "⌘L",
+    "⌘R", "⌘[", "⌘]",
 ];
+
+/// What the web view tells its [`BrowserView`] (through a channel: see the
+/// module doc).
+#[derive(Debug, Clone, PartialEq)]
+pub enum WebEvent {
+    /// Something in the [`PageSnapshot`] may have changed (KVO, a finished
+    /// load).
+    Changed,
+    /// A load started: a previous error is over.
+    Started,
+    /// A load failed (shown unless it was only cancelled).
+    Failed(LoadFailure),
+}
+
+/// What a [`BrowserView`] tells the workspace.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrowserEvent {
+    /// The page moved or retitled (the tab strip follows).
+    PageChanged {
+        url: Option<String>,
+        title: Option<String>,
+    },
+}
 
 /// One browser tab's page.
 pub struct BrowserView {
+    tab: TabId,
+    /// The URL last asked for (the tab's, or one typed in the URL bar).
     url: String,
+    /// The tab's `load_seq` this view has loaded.
+    load_seq: u64,
+    /// What the page last reported.
+    page: PageSnapshot,
+    /// The load that failed, while its error page shows.
+    error: Option<LoadFailure>,
+    url_bar: Entity<InputState>,
     /// The web view, and GPUI's handle on it; `Err` when it couldn't be made
     /// (shown in its place).
     native: Result<(platform::WebView, NativeView), String>,
     /// The tab's own focus: where a press outside the page moves it (the
-    /// `Workspace` bindings stay on its path).
+    /// `Workspace` and `Browser` bindings stay on its path).
     focus: FocusHandle,
+    /// Tests: inject [`WebEvent`]s as WebKit would.
+    #[cfg(test)]
+    events: mpsc::UnboundedSender<WebEvent>,
+    _events_task: Task<()>,
+    _subs: Vec<Subscription>,
 }
 
 impl std::fmt::Debug for BrowserView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserView")
+            .field("tab", &self.tab)
             .field("url", &self.url)
             .field("native", &self.native.is_ok())
             .finish_non_exhaustive()
     }
 }
 
+impl EventEmitter<BrowserEvent> for BrowserView {}
+
 impl BrowserView {
     #[allow(unsafe_code)]
-    pub fn new(url: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let native = platform::WebView::new(url).and_then(|web| {
+    pub fn new(tab: &BrowserTab, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (tx, mut rx) = mpsc::unbounded();
+        let url = tab.url.clone();
+        let native = platform::WebView::new(&url, tx.clone()).and_then(|web| {
             // SAFETY: `web.ptr()` is a live NSView (or, in tests, a
             // placeholder the test platform never dereferences) that is in
             // no view hierarchy; `web` keeps it alive past the handle, and
@@ -183,20 +247,73 @@ impl BrowserView {
         if let Err(err) = &native {
             tracing::warn!(url, "browser tab without a web view: {err}");
         }
+        let url_bar = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Enter a URL or a port");
+            s.set_value(url.clone(), window, cx);
+            s
+        });
+        let subs = vec![cx.subscribe_in(&url_bar, window, Self::on_url_bar)];
+        let events_task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(ev) = rx.next().await {
+                if this
+                    .update_in(cx, |b, window, cx| b.on_web_event(ev, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Self {
-            url: url.to_owned(),
+            tab: tab.id,
+            url,
+            load_seq: tab.load_seq,
+            page: PageSnapshot::default(),
+            error: None,
+            url_bar,
             native,
             focus: cx.focus_handle(),
+            #[cfg(test)]
+            events: tx,
+            _events_task: events_task,
+            _subs: subs,
         }
     }
 
+    pub fn tab(&self) -> TabId {
+        self.tab
+    }
+
+    /// The tab's `load_seq` this view has loaded.
+    pub fn load_seq(&self) -> u64 {
+        self.load_seq
+    }
+
+    /// The URL last asked for.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// What the page last reported.
+    pub fn page(&self) -> &PageSnapshot {
+        &self.page
+    }
+
+    /// The failed load whose error page shows.
+    pub fn error(&self) -> Option<&LoadFailure> {
+        self.error.as_ref()
+    }
+
+    pub fn url_bar(&self) -> &Entity<InputState> {
+        &self.url_bar
     }
 
     /// Whether the page has a web view (not the error text).
     pub fn has_web_view(&self) -> bool {
         self.native.is_ok()
+    }
+
+    fn web(&self) -> Option<&platform::WebView> {
+        self.native.as_ref().ok().map(|(w, _)| w)
     }
 
     /// The page's focus handle (focused: the web view has the keys).
@@ -209,14 +326,15 @@ impl BrowserView {
         self.page_focus(cx).is_some_and(|h| h.is_focused(window))
     }
 
-    /// Whether the page or the tab's own handle has the focus.
+    /// Whether the page, the URL bar or the tab's own handle has the focus.
     pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx)
     }
 
-    /// Gives the page the keys (a newly shown tab).
+    /// Gives the page the keys (a newly shown tab), or the tab's handle
+    /// while the error page shows.
     pub fn focus_page(&self, window: &mut Window, cx: &mut App) {
-        match self.page_focus(cx) {
+        match self.page_focus(cx).filter(|_| self.error.is_none()) {
             Some(h) => window.focus(&h, cx),
             None => window.focus(&self.focus, cx),
         }
@@ -229,12 +347,322 @@ impl BrowserView {
         }
     }
 
+    /// The tab's `load_seq` moved: load its `url` (a terminal link, the
+    /// Ports tab).
+    pub fn sync_tab(&mut self, tab: &BrowserTab, window: &mut Window, cx: &mut Context<Self>) {
+        if tab.load_seq != self.load_seq {
+            self.load_seq = tab.load_seq;
+            self.load(&tab.url.clone(), window, cx);
+        }
+    }
+
+    /// Loads `url` (from the URL bar, a retry, the store).
+    pub fn load(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.url = url.to_owned();
+        self.error = None;
+        if let Some(web) = self.web() {
+            web.load(url);
+        }
+        self.set_url_bar(url, window, cx);
+        cx.notify();
+    }
+
+    /// Back (⌘[); nothing without history.
+    pub fn back(&mut self, cx: &mut Context<Self>) {
+        if self.page.can_go_back
+            && let Some(web) = self.web()
+        {
+            web.back();
+            self.error = None;
+            cx.notify();
+        }
+    }
+
+    /// Forward (⌘]).
+    pub fn forward(&mut self, cx: &mut Context<Self>) {
+        if self.page.can_go_forward
+            && let Some(web) = self.web()
+        {
+            web.forward();
+            self.error = None;
+            cx.notify();
+        }
+    }
+
+    /// Reload (⌘R); on the error page, retry the failed URL.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(failed) = self.error.take() {
+            let url = failed.url.unwrap_or_else(|| self.url.clone());
+            self.load(&url, window, cx);
+            self.focus_page(window, cx);
+            return;
+        }
+        if let Some(web) = self.web() {
+            // Nothing loaded yet (the first load is still pending or was
+            // cancelled): load the URL again rather than reload nothing.
+            if self.page.url.is_none() {
+                web.load(&self.url);
+            } else {
+                web.reload();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Stops the current load.
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(web) = self.web() {
+            web.stop();
+        }
+        cx.notify();
+    }
+
+    /// ⌘L: the URL bar, its text selected.
+    pub fn focus_url_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.url_bar.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+    }
+
+    fn on_url_bar(
+        &mut self,
+        bar: &Entity<InputState>,
+        ev: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            InputEvent::PressEnter { .. } => {
+                let typed = bar.read(cx).value().to_string();
+                let url = normalize_url_input(&typed);
+                if let Some(url) = &url {
+                    self.load(url, window, cx);
+                }
+                // The URL loading, or (nothing we can load) what the page
+                // shows.
+                let shown = url.unwrap_or_else(|| self.shown_url());
+                bar.update(cx, |s, cx| s.set_value(shown, window, cx));
+                self.focus_page(window, cx);
+            }
+            // Leaving the bar unsubmitted puts the page's URL back.
+            InputEvent::Blur => {
+                let shown = self.shown_url();
+                self.set_url_bar(&shown, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// The URL the bar shows when not being edited: the failed one on the
+    /// error page, else the page's, else the one asked for.
+    pub fn shown_url(&self) -> String {
+        self.error
+            .as_ref()
+            .and_then(|e| e.url.clone())
+            .or_else(|| self.page.url.clone())
+            .unwrap_or_else(|| self.url.clone())
+    }
+
+    /// Sets the URL bar's text unless it is being edited.
+    fn set_url_bar(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let editing = self.url_bar.read(cx).focus_handle(cx).is_focused(window);
+        if !editing && self.url_bar.read(cx).value() != url {
+            self.url_bar
+                .update(cx, |s, cx| s.set_value(url.to_owned(), window, cx));
+        }
+    }
+
+    fn on_web_event(&mut self, ev: WebEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            WebEvent::Changed => {}
+            WebEvent::Started => self.error = None,
+            WebEvent::Failed(f) => {
+                if shows_error(&f) {
+                    tracing::debug!(?f, "browser: load failed");
+                    // The web view stops being painted: keep the keys on
+                    // the tab (⌘R retries).
+                    let had_keys = self.page_focused(window, cx);
+                    self.error = Some(f);
+                    if had_keys {
+                        window.focus(&self.focus, cx);
+                    }
+                }
+            }
+        }
+        self.refresh(window, cx);
+    }
+
+    /// Reads the page's state; tells the workspace when its URL or title
+    /// moved; the URL bar follows.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snap) = self.web().map(platform::WebView::snapshot) else {
+            return;
+        };
+        let moved = snap.url != self.page.url || snap.title != self.page.title;
+        self.page = snap;
+        if moved {
+            cx.emit(BrowserEvent::PageChanged {
+                url: self.page.url.clone(),
+                title: self.page.title.clone(),
+            });
+        }
+        let shown = self.shown_url();
+        self.set_url_bar(&shown, window, cx);
+        cx.notify();
+    }
+
     /// Where the web view is and what it shows (dev logs).
     pub fn debug_state(&self) -> String {
         match &self.native {
             Ok((web, _)) => web.debug_state(),
             Err(e) => format!("no web view: {e}"),
         }
+    }
+
+    /// Tests: the placeholder web view.
+    #[cfg(test)]
+    pub fn fake_web(&self) -> Option<&platform::WebView> {
+        self.web()
+    }
+
+    /// Tests: a [`WebEvent`] as WebKit would send it.
+    #[cfg(test)]
+    pub fn send_web_event(&self, ev: WebEvent) {
+        let _ = self.events.unbounded_send(ev);
+    }
+
+    fn toolbar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let nav = |id: &'static str,
+                   name: IconName,
+                   label: &'static str,
+                   enabled: bool,
+                   cx: &mut Context<Self>,
+                   f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            icon_button(id, name, 14., label, cx)
+                .debug_selector(move || id.into())
+                .when(!enabled, |d| d.opacity(0.35))
+                .when(enabled, |d| {
+                    d.on_click(cx.listener(move |this, _, window, cx| f(this, window, cx)))
+                })
+        };
+        let loading = self.page.loading && self.error.is_none();
+        div()
+            .flex_none()
+            .h(px(34.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(6.))
+            .border_b_1()
+            .border_color(p.border)
+            .bg(p.chrome)
+            .child(nav(
+                "browser-back",
+                IconName::ArrowLeft,
+                "Back (⌘[)",
+                self.page.can_go_back,
+                cx,
+                |this, _, cx| this.back(cx),
+            ))
+            .child(nav(
+                "browser-forward",
+                IconName::ArrowRight,
+                "Forward (⌘])",
+                self.page.can_go_forward,
+                cx,
+                |this, _, cx| this.forward(cx),
+            ))
+            .child(if loading {
+                nav(
+                    "browser-stop",
+                    IconName::X,
+                    "Stop",
+                    true,
+                    cx,
+                    |this, _, cx| this.stop(cx),
+                )
+            } else {
+                nav(
+                    "browser-reload",
+                    IconName::RotateCw,
+                    "Reload (⌘R)",
+                    true,
+                    cx,
+                    |this, window, cx| this.reload(window, cx),
+                )
+            })
+            .child(
+                div()
+                    .ml(px(4.))
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(|| "browser-url-bar".into())
+                    .child(
+                        Input::new(&self.url_bar)
+                            .small()
+                            .font_family(MONO_FONT)
+                            .text_size(text::XS),
+                    ),
+            )
+    }
+
+    fn error_page(&self, f: &LoadFailure, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, hint) = error_text(f);
+        let url = f.url.clone().unwrap_or_else(|| self.url.clone());
+        div()
+            .debug_selector(|| "browser-error".into())
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .px(px(24.))
+            .child(
+                div()
+                    .text_size(text::BASE)
+                    .text_color(p.body)
+                    .child(SharedString::from(title)),
+            )
+            .child(
+                div()
+                    .font_family(MONO_FONT)
+                    .text_size(text::XS)
+                    .text_color(p.faint)
+                    .child(url),
+            )
+            .when_some(hint, |d, h| {
+                d.child(div().text_size(text::SM).text_color(p.quiet).child(h))
+            })
+            .child(
+                div()
+                    .text_size(text::XS)
+                    .text_color(p.dim)
+                    .child(format!("{} ({} {})", f.message, f.domain, f.code)),
+            )
+            .child(
+                div()
+                    .id("browser-retry")
+                    .debug_selector(|| "browser-retry".into())
+                    .mt(px(6.))
+                    .h(px(26.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(p.border)
+                    .text_size(text::SM)
+                    .text_color(p.soft)
+                    .cursor_pointer()
+                    .hover({
+                        let h = p.hover;
+                        move |s| s.bg(h)
+                    })
+                    .child("Retry")
+                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+            )
     }
 }
 
@@ -247,26 +675,36 @@ impl Focusable for BrowserView {
 impl Render for BrowserView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
-        let outer = div()
-            .id("browser-tab")
+        let loading = self.page.loading && self.error.is_none();
+        let progress = self.page.progress.clamp(0.05, 1.);
+        let body = div()
+            .id("browser-page")
             // Tests: where the page (the web view's opening) was painted.
             .debug_selector(|| "browser-page".into())
-            .track_focus(&self.focus)
-            .size_full()
+            .relative()
+            .flex_1()
             .min_w_0()
             .min_h_0()
             .bg(p.background)
-            // A press anywhere else (sidebar, tab strip, right panel…) takes
-            // the keys from the page. GPUI's click-to-focus already gives
-            // them to the nearest focusable ancestor (often the root), but
-            // not when a handler stops the press (the tab strip does).
-            // Capture phase: the pressed element can still focus itself.
+            // A press anywhere else (sidebar, tab strip, toolbar, right
+            // panel…) takes the keys from the page. GPUI's click-to-focus
+            // already gives them to the nearest focusable ancestor (often
+            // the root), but not when a handler stops the press (the tab
+            // strip does). Capture phase: the pressed element can still
+            // focus itself.
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 this.release_page_focus(window, cx);
             }));
-        match &self.native {
-            Ok((_, view)) => outer.child(view.clone()),
-            Err(err) => outer
+        let body = match (&self.native, &self.error) {
+            (Ok(_), Some(f)) => body.child(self.error_page(&f.clone(), &p, cx)),
+            (Ok((_, view)), None) => body.child(
+                div()
+                    // Tests: the web view itself was painted (so shown).
+                    .debug_selector(|| "browser-web-view".into())
+                    .size_full()
+                    .child(view.clone()),
+            ),
+            (Err(err), _) => body
                 .flex()
                 .items_center()
                 .justify_center()
@@ -281,7 +719,40 @@ impl Render for BrowserView {
                         .child(format!("Could not show {}", self.url))
                         .child(div().text_color(p.dim).child(err.clone())),
                 ),
-        }
+        };
+        div()
+            .id("browser-tab")
+            .key_context(BROWSER)
+            .track_focus(&self.focus)
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(p.background)
+            .on_action(
+                cx.listener(|this, _: &BrowserFocusUrl, window, cx| this.focus_url_bar(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &BrowserReload, window, cx| this.reload(window, cx)))
+            .on_action(cx.listener(|this, _: &BrowserBack, _, cx| this.back(cx)))
+            .on_action(cx.listener(|this, _: &BrowserForward, _, cx| this.forward(cx)))
+            .child(self.toolbar(&p, cx))
+            .child(
+                // The load's progress, under the toolbar.
+                div().relative().h(px(0.)).when(loading, |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "browser-loading".into())
+                            .absolute()
+                            .top(px(-2.))
+                            .left_0()
+                            .h(px(2.))
+                            .w(gpui::relative(progress as f32))
+                            .bg(p.link),
+                    )
+                }),
+            )
+            .child(body)
     }
 }
 
@@ -292,23 +763,160 @@ mod platform {
     use std::ffi::c_void;
     use std::ptr::NonNull;
 
+    use futures::channel::mpsc::UnboundedSender;
     use objc2::rc::Retained;
-    use objc2::runtime::NSObjectProtocol as _;
-    use objc2::{MainThreadMarker, MainThreadOnly as _, sel};
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
-    use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
+    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_foundation::{
+        NSError, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration as _, NSPoint,
+        NSRect, NSSize, NSString, NSURL, NSURLRequest,
+    };
+    use objc2_web_kit::{
+        WKNavigation, WKNavigationDelegate, WKUIDelegate, WKWebView, WKWebViewConfiguration,
+        WKWebsiteDataStore,
+    };
 
-    /// A WKWebView loading a URL.
-    pub struct WebView(Retained<WKWebView>);
+    use super::WebEvent;
+    use crate::logic::browser::LoadFailure;
+
+    /// What the page shows and can do (read after each [`WebEvent`]).
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct PageSnapshot {
+        pub url: Option<String>,
+        pub title: Option<String>,
+        pub loading: bool,
+        pub can_go_back: bool,
+        pub can_go_forward: bool,
+        /// 0…1 while loading.
+        pub progress: f64,
+    }
+
+    /// The web view properties observed with KVO.
+    const OBSERVED: [&str; 6] = [
+        "URL",
+        "title",
+        "loading",
+        "canGoBack",
+        "canGoForward",
+        "estimatedProgress",
+    ];
+
+    pub struct DelegateIvars {
+        events: UnboundedSender<WebEvent>,
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements; `Delegate`
+        // doesn't implement Drop.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "CivetBrowserDelegate"]
+        #[ivars = DelegateIvars]
+        struct Delegate;
+
+        impl Delegate {
+            // KVO on the web view (OBSERVED).
+            #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+            fn observe_value(
+                &self,
+                _key_path: Option<&NSString>,
+                _object: Option<&AnyObject>,
+                _change: Option<&AnyObject>,
+                _context: *mut c_void,
+            ) {
+                self.send(WebEvent::Changed);
+            }
+        }
+
+        unsafe impl NSObjectProtocol for Delegate {}
+
+        unsafe impl WKNavigationDelegate for Delegate {
+            #[unsafe(method(webView:didStartProvisionalNavigation:))]
+            fn did_start(&self, _web: &WKWebView, _nav: Option<&WKNavigation>) {
+                self.send(WebEvent::Started);
+            }
+
+            #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+            fn did_fail_provisional(
+                &self,
+                _web: &WKWebView,
+                _nav: Option<&WKNavigation>,
+                error: &NSError,
+            ) {
+                self.send(WebEvent::Failed(failure(error)));
+            }
+
+            #[unsafe(method(webView:didFailNavigation:withError:))]
+            fn did_fail(&self, _web: &WKWebView, _nav: Option<&WKNavigation>, error: &NSError) {
+                self.send(WebEvent::Failed(failure(error)));
+            }
+
+            #[unsafe(method(webView:didFinishNavigation:))]
+            fn did_finish(&self, _web: &WKWebView, _nav: Option<&WKNavigation>) {
+                self.send(WebEvent::Changed);
+            }
+
+            #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+            fn did_terminate(&self, web: &WKWebView) {
+                // SAFETY: a getter on the main thread.
+                let url = unsafe { web.URL() }
+                    .and_then(|u| u.absoluteString())
+                    .map(|s| s.to_string());
+                self.send(WebEvent::Failed(LoadFailure {
+                    url,
+                    domain: "Civet".into(),
+                    code: 0,
+                    message: "The page's web content process stopped".into(),
+                }));
+            }
+        }
+
+        unsafe impl WKUIDelegate for Delegate {}
+    );
+
+    impl Delegate {
+        fn new(mtm: MainThreadMarker, events: UnboundedSender<WebEvent>) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(DelegateIvars { events });
+            // SAFETY: NSObject's designated initialiser.
+            unsafe { msg_send![super(this), init] }
+        }
+
+        fn send(&self, ev: WebEvent) {
+            // The view is gone: nothing to tell.
+            let _ = self.ivars().events.unbounded_send(ev);
+        }
+    }
+
+    /// An `NSError` from WebKit as a [`LoadFailure`].
+    fn failure(error: &NSError) -> LoadFailure {
+        let info = error.userInfo();
+        let url = info
+            .objectForKey(&NSString::from_str("NSErrorFailingURLStringKey"))
+            .and_then(|o| o.downcast::<NSString>().ok())
+            .map(|s| s.to_string());
+        LoadFailure {
+            url,
+            domain: error.domain().to_string(),
+            code: error.code() as i64,
+            message: error.localizedDescription().to_string(),
+        }
+    }
+
+    /// A WKWebView loading a URL, with its delegate and observers.
+    pub struct WebView {
+        view: Retained<WKWebView>,
+        delegate: Retained<Delegate>,
+    }
 
     impl WebView {
-        pub fn new(url: &str) -> Result<Self, String> {
+        pub fn new(url: &str, events: UnboundedSender<WebEvent>) -> Result<Self, String> {
             let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
-            let ns_url = NSURL::URLWithString(&NSString::from_str(url))
-                .ok_or_else(|| format!("not a URL: {url}"))?;
+            let delegate = Delegate::new(mtm, events);
             // SAFETY: plain WebKit calls on the main thread (`mtm`), with
-            // objects made here.
-            unsafe {
+            // objects made here. The delegates are weak references: `self`
+            // keeps the delegate alive, and Drop clears them and the
+            // observers before either goes.
+            let view = unsafe {
                 let config = WKWebViewConfiguration::new(mtm);
                 // Nothing (cookies, storage, cache) outlives the tab or
                 // touches the user's state.
@@ -321,63 +929,191 @@ mod platform {
                 if view.respondsToSelector(sel!(setInspectable:)) {
                     view.setInspectable(true);
                 }
-                view.loadRequest(&NSURLRequest::requestWithURL(&ns_url));
-                Ok(Self(view))
-            }
+                view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+                view.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+                for key in OBSERVED {
+                    view.addObserver_forKeyPath_options_context(
+                        &delegate,
+                        &NSString::from_str(key),
+                        NSKeyValueObservingOptions::New,
+                        std::ptr::null_mut(),
+                    );
+                }
+                view
+            };
+            let web = Self { view, delegate };
+            web.load(url);
+            Ok(web)
         }
 
         pub fn ptr(&self) -> NonNull<c_void> {
-            NonNull::from(&*self.0).cast()
+            NonNull::from(&*self.view).cast()
+        }
+
+        pub fn load(&self, url: &str) {
+            let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url)) else {
+                self.delegate.send(WebEvent::Failed(LoadFailure {
+                    url: Some(url.to_owned()),
+                    domain: "Civet".into(),
+                    code: 0,
+                    message: "Not a URL".into(),
+                }));
+                return;
+            };
+            // SAFETY: main thread (the view is MainThreadOnly and lives in a
+            // GPUI entity).
+            unsafe {
+                self.view
+                    .loadRequest(&NSURLRequest::requestWithURL(&ns_url));
+            }
+        }
+
+        pub fn back(&self) {
+            // SAFETY: as `load`.
+            unsafe { self.view.goBack() };
+        }
+
+        pub fn forward(&self) {
+            // SAFETY: as `load`.
+            unsafe { self.view.goForward() };
+        }
+
+        pub fn reload(&self) {
+            // SAFETY: as `load`.
+            unsafe { self.view.reload() };
+        }
+
+        pub fn stop(&self) {
+            // SAFETY: as `load`.
+            unsafe { self.view.stopLoading() };
+        }
+
+        pub fn snapshot(&self) -> PageSnapshot {
+            // SAFETY: getters on the main thread.
+            unsafe {
+                let v = &self.view;
+                PageSnapshot {
+                    url: v
+                        .URL()
+                        .and_then(|u| u.absoluteString())
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.is_empty()),
+                    title: v.title().map(|t| t.to_string()).filter(|t| !t.is_empty()),
+                    loading: v.isLoading(),
+                    can_go_back: v.canGoBack(),
+                    can_go_forward: v.canGoForward(),
+                    progress: v.estimatedProgress(),
+                }
+            }
         }
 
         /// Frame in window points (AppKit's bottom-left origin), whether
         /// hidden, URL, title, loading.
         pub fn debug_state(&self) -> String {
-            // SAFETY: getters on the main thread (the view is MainThreadOnly
-            // and lives in a GPUI entity).
+            let v = &self.view;
+            let in_window = v.convertRect_toView(v.bounds(), None);
+            format!(
+                "frame={:?} hidden={} in_window={} {:?}",
+                (
+                    in_window.origin.x,
+                    in_window.origin.y,
+                    in_window.size.width,
+                    in_window.size.height
+                ),
+                v.isHiddenOrHasHiddenAncestor(),
+                v.window().is_some(),
+                self.snapshot(),
+            )
+        }
+    }
+
+    impl Drop for WebView {
+        fn drop(&mut self) {
+            // SAFETY: main thread; the observers were added in `new`.
             unsafe {
-                let v = &self.0;
-                let in_window = v.convertRect_toView(v.bounds(), None);
-                let url = v.URL().map(|u| u.absoluteString().map(|s| s.to_string()));
-                format!(
-                    "frame={:?} hidden={} in_window={} url={:?} title={:?} loading={}",
-                    (
-                        in_window.origin.x,
-                        in_window.origin.y,
-                        in_window.size.width,
-                        in_window.size.height
-                    ),
-                    v.isHiddenOrHasHiddenAncestor(),
-                    v.window().is_some(),
-                    url.flatten(),
-                    v.title().map(|t| t.to_string()),
-                    v.isLoading(),
-                )
+                for key in OBSERVED {
+                    self.view
+                        .removeObserver_forKeyPath(&self.delegate, &NSString::from_str(key));
+                }
+                self.view.setNavigationDelegate(None);
+                self.view.setUIDelegate(None);
+                self.view.stopLoading();
             }
         }
     }
 }
 
-/// Tests: a placeholder the test platform attaches without touching it.
-/// Elsewhere (not macOS): none.
+/// Tests: a placeholder the test platform attaches without touching it,
+/// recording what was asked of it. Elsewhere (not macOS): none.
 #[cfg(any(test, not(target_os = "macos")))]
 mod platform {
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::ptr::NonNull;
 
-    pub struct WebView;
+    use futures::channel::mpsc::UnboundedSender;
+
+    use super::WebEvent;
+
+    /// What the page shows and can do (read after each [`WebEvent`]).
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct PageSnapshot {
+        pub url: Option<String>,
+        pub title: Option<String>,
+        pub loading: bool,
+        pub can_go_back: bool,
+        pub can_go_forward: bool,
+        /// 0…1 while loading.
+        pub progress: f64,
+    }
+
+    #[derive(Debug)]
+    pub struct WebView {
+        /// Every call made: `load <url>`, `back`, `forward`, `reload`, `stop`.
+        pub calls: RefCell<Vec<String>>,
+        /// What [`Self::snapshot`] reports.
+        pub page: RefCell<PageSnapshot>,
+    }
 
     impl WebView {
-        pub fn new(_url: &str) -> Result<Self, String> {
-            if cfg!(test) {
-                Ok(Self)
-            } else {
-                Err("browser tabs need macOS".into())
+        pub fn new(url: &str, _events: UnboundedSender<WebEvent>) -> Result<Self, String> {
+            if !cfg!(test) {
+                return Err("browser tabs need macOS".into());
             }
+            let web = Self {
+                calls: RefCell::default(),
+                page: RefCell::default(),
+            };
+            web.load(url);
+            Ok(web)
         }
 
         pub fn ptr(&self) -> NonNull<c_void> {
             NonNull::dangling()
+        }
+
+        pub fn load(&self, url: &str) {
+            self.calls.borrow_mut().push(format!("load {url}"));
+        }
+
+        pub fn back(&self) {
+            self.calls.borrow_mut().push("back".into());
+        }
+
+        pub fn forward(&self) {
+            self.calls.borrow_mut().push("forward".into());
+        }
+
+        pub fn reload(&self) {
+            self.calls.borrow_mut().push("reload".into());
+        }
+
+        pub fn stop(&self) {
+            self.calls.borrow_mut().push("stop".into());
+        }
+
+        pub fn snapshot(&self) -> PageSnapshot {
+            self.page.borrow().clone()
         }
 
         pub fn debug_state(&self) -> String {

@@ -132,13 +132,43 @@ pub struct FileTab {
     pub preview: bool,
 }
 
-/// A web page in an embedded browser (the WKWebView prototype,
-/// `views::browser`). Only the app knows of it: no daemon state.
+/// A web page in an embedded browser (`views::browser`). Only the app
+/// knows of it: no daemon state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrowserTab {
     pub id: TabId,
-    /// The URL the tab opened (the page may have navigated since).
+    /// The URL the tab was last asked to load (opened with, or sent to by
+    /// [`Store::navigate_browser_tab`]); the page may have moved on since.
     pub url: String,
+    /// Bumped with each load request after the first: the tab's view loads
+    /// `url` again when it changes.
+    pub load_seq: u64,
+    /// What the page shows now (its view reports it), if it has loaded.
+    pub page_url: Option<String>,
+    /// The page's title, if it has one.
+    pub title: Option<String>,
+}
+
+impl BrowserTab {
+    pub fn new(id: TabId, url: &str) -> Self {
+        Self {
+            id,
+            url: url.to_owned(),
+            load_seq: 0,
+            page_url: None,
+            title: None,
+        }
+    }
+
+    /// The page's URL, else the requested one.
+    pub fn current_url(&self) -> &str {
+        self.page_url.as_deref().unwrap_or(&self.url)
+    }
+
+    /// The tab strip's label: the page title, else host:port.
+    pub fn label(&self) -> String {
+        crate::logic::browser::tab_title(self.title.as_deref(), self.current_url())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -441,9 +471,18 @@ impl Store {
     /// Every browser tab of every worktree (their web views live on while
     /// hidden; the rest are dropped).
     pub fn browser_tabs(&self) -> impl Iterator<Item = &BrowserTab> {
-        self.workspaces
-            .values()
-            .flat_map(|w| w.tabs.iter().filter_map(Tab::as_browser))
+        self.browser_tabs_by_host().map(|(_, t)| t)
+    }
+
+    /// [`Self::browser_tabs`] with the host each is on.
+    pub fn browser_tabs_by_host(&self) -> impl Iterator<Item = (&str, &BrowserTab)> {
+        self.workspaces.iter().flat_map(|(key, w)| {
+            let host = split_key(key).0;
+            w.tabs
+                .iter()
+                .filter_map(Tab::as_browser)
+                .map(move |t| (host, t))
+        })
     }
 
     /// `isRemoving`: no new tabs or panes there.

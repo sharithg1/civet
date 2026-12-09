@@ -197,7 +197,7 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
             }
             Group::Browser(b) => TabView {
                 id: Some(b.id),
-                label: browser_tab_label(&b.url),
+                label: b.label(),
                 agent: None,
                 focused: None,
                 file: None,
@@ -206,7 +206,7 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
                 browser: true,
                 pane_count: 0,
                 what: PaneWhat {
-                    text: b.url.clone(),
+                    text: b.current_url().to_owned(),
                     mono: true,
                 },
             },
@@ -233,17 +233,6 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
             }
         })
         .collect()
-}
-
-/// A browser tab's label: the URL's host and port (`localhost:3000`).
-pub fn browser_tab_label(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    if host.is_empty() {
-        url.to_owned()
-    } else {
-        host.to_owned()
-    }
 }
 
 /// A Lucide icon for a file (FileIcon.tsx's role; by extension).
@@ -819,17 +808,6 @@ fn icon_button_styled(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn browser_tabs_are_labelled_by_host_and_port() {
-        assert_eq!(browser_tab_label("http://localhost:3000"), "localhost:3000");
-        assert_eq!(
-            browser_tab_label("http://localhost:5173/a/b?q#x"),
-            "localhost:5173"
-        );
-        assert_eq!(browser_tab_label("https://example.com"), "example.com");
-        assert_eq!(browser_tab_label("about:blank"), "about:blank");
-    }
 
     fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))

@@ -5,7 +5,7 @@
 //! and re-attaching replays a Full. While the worktree is being removed its
 //! panes are inert under a "Removing this worktree…" veil.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use civet_proto::PaneId;
@@ -17,7 +17,7 @@ use gpui::{
 use gpui_component::Sizable as _;
 use gpui_component::spinner::Spinner;
 
-use super::browser::BrowserView;
+use super::browser::{BrowserEvent, BrowserView};
 use super::chrome::kbd;
 use super::connection_banner::connection_banner;
 use super::diff_tab::DiffTab;
@@ -33,7 +33,7 @@ use kit::toasts::NewToast;
 use crate::app_state::AppState;
 use crate::logic::pane_tree::SplitDirection;
 use crate::models::prefs::RightTab;
-use crate::models::store::{FileTab, Store, Tab, TabId, ws_key};
+use crate::models::store::{BrowserTab, FileTab, Store, Tab, TabId, ws_key};
 use crate::terminal::TerminalPane;
 use crate::terminal::events::{
     OpenFileIn, TerminalEvent, ToastKind as TerminalToastKind, paste_as_file_tip,
@@ -64,6 +64,8 @@ pub struct WorkspaceView {
     /// one is painted, which hides the others' web views (and keeps their
     /// pages loaded).
     browsers: HashMap<TabId, Entity<BrowserView>>,
+    /// Each page's [`BrowserEvent`]s, into the store.
+    browser_subs: HashMap<TabId, Subscription>,
     /// The browser tab shown at the last sync (a newly shown one gets the
     /// keys; one going away gives them back).
     shown_browser: Option<TabId>,
@@ -105,6 +107,7 @@ impl WorkspaceView {
             diff_tab: None,
             stats: cx.new(StatsView::new),
             browsers: HashMap::new(),
+            browser_subs: HashMap::new(),
             shown_browser: None,
             _subs: subs,
         }
@@ -173,13 +176,33 @@ impl WorkspaceView {
     fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         let stats = AppState::global(cx).layout.read(cx).stats_open;
-        let alive: HashSet<TabId> = store.browser_tabs().map(|t| t.id).collect();
+        let tabs: HashMap<TabId, BrowserTab> =
+            store.browser_tabs().map(|t| (t.id, t.clone())).collect();
         let shown = store.shown_browser_tab(stats).cloned();
-        self.browsers.retain(|id, _| alive.contains(id));
+        self.browsers.retain(|id, _| tabs.contains_key(id));
+        self.browser_subs.retain(|id, _| tabs.contains_key(id));
+        // A tab sent somewhere else (a terminal link, the Ports tab).
+        for (id, view) in self.browsers.clone() {
+            if let Some(tab) = tabs.get(&id)
+                && view.read(cx).load_seq() != tab.load_seq
+            {
+                view.update(cx, |v, cx| v.sync_tab(tab, window, cx));
+            }
+        }
         if let Some(tab) = &shown
             && !self.browsers.contains_key(&tab.id)
         {
-            let view = cx.new(|cx| BrowserView::new(&tab.url, window, cx));
+            let view = cx.new(|cx| BrowserView::new(tab, window, cx));
+            let store = self.store.clone();
+            let id = tab.id;
+            // The tab strip follows the page's URL and title.
+            let sub = cx.subscribe(&view, move |_, _, e: &BrowserEvent, cx| {
+                let BrowserEvent::PageChanged { url, title } = e;
+                store.update(cx, |s, cx| {
+                    s.set_browser_page(id, url.clone(), title.clone(), cx)
+                });
+            });
+            self.browser_subs.insert(tab.id, sub);
             self.browsers.insert(tab.id, view);
         }
         let shown = shown.map(|t| t.id);

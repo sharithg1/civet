@@ -79,12 +79,12 @@ mac-notification-sys = "0.6.15"
 # PreventUserIdleSystemSleep power assertion. Already in the graph via GPUI;
 # only features are added. Both MIT.
 objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSProcessInfo", "NSString", "NSURL", "NSURLRequest"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDictionary", "NSError", "NSGeometry", "NSKeyValueObserving", "NSProcessInfo", "NSString", "NSURL", "NSURLRequest"] }
 # The browser tab (views/browser.rs): the system WKWebView, shown through
 # GPUI's NativeView. objc2-app-kit is already in the graph via GPUI; all
 # Zlib / Apache-2.0 / MIT.
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSResponder", "NSView"] }
-objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "objc2-core-foundation", "WKNavigation", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "objc2-core-foundation", "WKNavigation", "WKNavigationDelegate", "WKUIDelegate", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore"] }
 
 [features]
 # Environment-driven development hooks (CIVET_DEV_*): the background mode,

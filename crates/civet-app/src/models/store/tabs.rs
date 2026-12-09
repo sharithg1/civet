@@ -267,10 +267,7 @@ impl Store {
             return None;
         }
         let id = self.next_tab_id();
-        let tab = Tab::Browser(BrowserTab {
-            id,
-            url: url.to_owned(),
-        });
+        let tab = Tab::Browser(BrowserTab::new(id, url));
         self.update_workspace(
             &ws_key(host_id, worktree),
             |w| {
@@ -285,6 +282,64 @@ impl Store {
             cx,
         );
         Some(id)
+    }
+
+    /// A page reports where it is and its title (its view's navigation
+    /// events); the tab strip follows. Unknown tabs are ignored.
+    pub fn set_browser_page(
+        &mut self,
+        tab: TabId,
+        page_url: Option<String>,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.workspace_of_browser_tab(tab) else {
+            return;
+        };
+        let unchanged = self.workspaces[&key]
+            .tab(tab)
+            .and_then(Tab::as_browser)
+            .is_some_and(|b| b.page_url == page_url && b.title == title);
+        if unchanged {
+            return;
+        }
+        self.update_workspace(
+            &key,
+            |w| {
+                if let Some(Tab::Browser(b)) = w.tabs.iter_mut().find(|t| t.id() == tab) {
+                    b.page_url = page_url;
+                    b.title = title;
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Sends a browser tab to `url` (its view loads it) and activates it.
+    pub fn navigate_browser_tab(&mut self, tab: TabId, url: &str, cx: &mut Context<Self>) {
+        let Some(key) = self.workspace_of_browser_tab(tab) else {
+            return;
+        };
+        self.update_workspace(
+            &key,
+            |w| {
+                if let Some(Tab::Browser(b)) = w.tabs.iter_mut().find(|t| t.id() == tab) {
+                    b.url = url.to_owned();
+                    b.load_seq += 1;
+                }
+                w.active_tab = Some(tab);
+            },
+            cx,
+        );
+        self.layout.update(cx, |l, cx| l.set_stats_open(false, cx));
+    }
+
+    /// The wsKey of the workspace holding browser tab `tab`.
+    fn workspace_of_browser_tab(&self, tab: TabId) -> Option<String> {
+        self.workspaces
+            .iter()
+            .find(|(_, w)| w.tab(tab).is_some_and(|t| t.as_browser().is_some()))
+            .map(|(k, _)| k.clone())
     }
 
     /// `pinTab`: the next single-click open no longer replaces it.
