@@ -18,8 +18,11 @@ use civet_proto::ListeningPort;
 use gpui::{App, AppContext as _, Context, Entity, Subscription, Task};
 use kit::toasts::NewToast;
 
+use crate::logic::browser::{ForwardPlan, forward_plan, local_browser_url, parse_web_url};
+
+use super::fileops::is_local_host;
 use super::prefs::{PinnedForward, Prefs};
-use super::store::{Store, StoreEvent};
+use super::store::{Store, StoreEvent, TabId};
 use super::toasts::Toaster;
 use crate::client::Client;
 
@@ -424,6 +427,90 @@ impl Ports {
             }
         })
         .detach();
+    }
+}
+
+impl Ports {
+    /// "Open in Civet": `url` (a loopback `http(s)` URL, e.g. a terminal
+    /// link or [`local_url`]) in a browser tab of `worktree`, reusing one
+    /// on the same origin. On a remote host its port is forwarded first, to
+    /// the **same** local port (a page's origin must be the same as on the
+    /// host: OAuth redirects to `window.location.origin`); when that port is
+    /// taken here, or already forwarded elsewhere, a toast says so and
+    /// nothing opens. The tab, or None.
+    pub fn open_in_civet(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<TabId>> {
+        let Some(web) = parse_web_url(url).filter(|u| u.is_loopback()) else {
+            tracing::warn!(url, "open in Civet: not a loopback URL");
+            return Task::ready(None);
+        };
+        let remote = web.port;
+        let target = local_browser_url(&web);
+        let existing = self
+            .store
+            .read(cx)
+            .forwards
+            .get(host_id)
+            .and_then(|f| f.iter().find(|f| f.remote_port == remote))
+            .map(|f| f.local_port);
+        let (host, wt) = (host_id.to_owned(), worktree.to_owned());
+        let open = move |store: &Entity<Store>, cx: &mut App| {
+            store.update(cx, |s, cx| {
+                s.open_or_reuse_browser_tab(&host, &wt, &target, cx)
+            })
+        };
+        match forward_plan(is_local_host(host_id), existing, remote) {
+            ForwardPlan::Direct | ForwardPlan::Reuse => Task::ready(open(&self.store, cx)),
+            ForwardPlan::Conflict { local } => {
+                self.toaster.push(
+                    cx,
+                    NewToast::info(format!("Port {remote} is forwarded to localhost:{local}"))
+                        .body(format!(
+                            "A Civet tab needs localhost:{remote} (logins redirect to it). \
+                             Stop that forward and try again."
+                        )),
+                    Some(Duration::from_millis(8000)),
+                );
+                Task::ready(None)
+            }
+            ForwardPlan::Forward => {
+                let call = self.source.forward_port(host_id, remote, Some(remote));
+                let store = self.store.clone();
+                cx.spawn(async move |this, cx| match call.await {
+                    Ok(_) => cx.update(|cx| open(&store, cx)),
+                    Err(e) => {
+                        let _ = this.update(cx, |p, cx| {
+                            if e.code == "alreadyExists" {
+                                p.toaster.push(
+                                    cx,
+                                    NewToast::info(format!(
+                                        "localhost:{remote} is taken on this Mac"
+                                    ))
+                                    .body(format!(
+                                        "A Civet tab needs the same port as on the host \
+                                         (logins redirect to it). Free localhost:{remote} and \
+                                         try again."
+                                    )),
+                                    Some(Duration::from_millis(8000)),
+                                );
+                            } else {
+                                p.toaster.error(
+                                    cx,
+                                    format!("Could not forward port {remote}"),
+                                    &e.message,
+                                );
+                            }
+                        });
+                        None
+                    }
+                })
+            }
+        }
     }
 }
 

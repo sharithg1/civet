@@ -334,6 +334,40 @@ impl Store {
         self.layout.update(cx, |l, cx| l.set_stats_open(false, cx));
     }
 
+    /// Opens `url` in the worktree's browser tab already on its origin
+    /// (activated, and sent to `url` unless it shows it already), else in a
+    /// new browser tab. The tab, or None for a worktree being removed.
+    pub fn open_or_reuse_browser_tab(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<TabId> {
+        let key = ws_key(host_id, worktree);
+        let existing = self.workspaces.get(&key).and_then(|w| {
+            let tabs: Vec<(TabId, &str)> = w
+                .tabs
+                .iter()
+                .filter_map(Tab::as_browser)
+                .map(|b| (b.id, b.current_url()))
+                .collect();
+            crate::logic::browser::tab_on_same_origin(&tabs, url)
+                .map(|id| (id, w.tab(id).and_then(Tab::as_browser).cloned()))
+        });
+        match existing {
+            Some((id, Some(b))) => {
+                if crate::logic::browser::same_page(b.current_url(), url) {
+                    self.activate_tab(&key, id, cx);
+                } else {
+                    self.navigate_browser_tab(id, url, cx);
+                }
+                Some(id)
+            }
+            _ => self.open_browser_tab(host_id, worktree, url, cx),
+        }
+    }
+
     /// The wsKey of the workspace holding browser tab `tab`.
     fn workspace_of_browser_tab(&self, tab: TabId) -> Option<String> {
         self.workspaces

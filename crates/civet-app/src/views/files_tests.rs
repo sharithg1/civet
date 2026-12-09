@@ -581,6 +581,32 @@ fn ports_forward_and_stop(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("port-3000-forward").is_some());
 }
 
+#[gpui::test]
+fn ports_open_in_a_civet_tab_on_the_same_port(cx: &mut TestAppContext) {
+    let (state, _fs, fake) = env(cx, vec![port(3000, Some(W))]);
+    let (_panel, vcx) = open_panel(cx);
+    vcx.update(|_, cx| {
+        state
+            .layout
+            .update(cx, |l, cx| l.set_right_tab(RightTab::Ports, cx))
+    });
+    draw(vcx);
+    click(vcx, "port-3000-civet");
+    draw(vcx);
+    assert_eq!(fake.0.borrow().forward_calls, [(3000, Some(3000))]);
+    let browser = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            let store = state.store.read(cx);
+            store
+                .active_workspace()
+                .and_then(|w| w.active())
+                .and_then(|t| t.as_browser())
+                .map(|b| b.url.clone())
+        })
+    };
+    assert_eq!(browser(vcx).as_deref(), Some("http://localhost:3000/"));
+}
+
 /// A hidden window draws no frames, so a listing that only started from
 /// `render` waited for one: switching worktrees starts it by itself.
 #[gpui::test]

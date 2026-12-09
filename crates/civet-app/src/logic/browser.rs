@@ -192,6 +192,74 @@ pub fn tab_title(title: Option<&str>, url: &str) -> String {
     }
 }
 
+/// How a Civet browser tab reaches port `remote` of a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardPlan {
+    /// The host is this Mac: the port is local already.
+    Direct,
+    /// Already forwarded to the same local port.
+    Reuse,
+    /// Forward it, to the same local port.
+    Forward,
+    /// Already forwarded, to another local port (`local`): a page there
+    /// would have another origin than on the host (an OAuth redirect to
+    /// `localhost:<remote>` would miss it), so don't open it.
+    Conflict { local: u16 },
+}
+
+/// The [`ForwardPlan`] for `remote` on a host (`local_host`: this Mac),
+/// given the local port it is forwarded to already, if any. The local port
+/// must equal the remote one: the page's origin (`localhost:3000`) is then
+/// the same as on the host, which logins that redirect to
+/// `window.location.origin` depend on.
+pub fn forward_plan(local_host: bool, existing_local: Option<u16>, remote: u16) -> ForwardPlan {
+    if local_host {
+        return ForwardPlan::Direct;
+    }
+    match existing_local {
+        Some(l) if l == remote => ForwardPlan::Reuse,
+        Some(l) => ForwardPlan::Conflict { local: l },
+        None => ForwardPlan::Forward,
+    }
+}
+
+/// A loopback URL as this Mac's browser tab loads it: the same port (see
+/// [`forward_plan`]), the wildcard addresses (`0.0.0.0`, `::`, which a
+/// server prints when it listens everywhere) as `localhost`.
+pub fn local_browser_url(u: &WebUrl) -> String {
+    let host = match u.host.as_str() {
+        "0.0.0.0" | "::" => "localhost".to_owned(),
+        h if h.contains(':') => format!("[{h}]"),
+        h => h.to_owned(),
+    };
+    let rest = if u.rest.is_empty() { "/" } else { &u.rest };
+    format!("{}://{host}:{}{rest}", u.scheme, u.port)
+}
+
+/// The browser tab (of `tabs`, id and current URL) already on `url`'s
+/// origin, if any.
+pub fn tab_on_same_origin<T: Copy>(tabs: &[(T, &str)], url: &str) -> Option<T> {
+    let origin = origin_of(url)?;
+    tabs.iter()
+        .find(|(_, u)| origin_of(u).as_deref() == Some(origin.as_str()))
+        .map(|(id, _)| *id)
+}
+
+/// Whether two URLs show the same page (ignoring a trailing `/` and the
+/// fragment), so reusing a tab needn't reload it.
+pub fn same_page(a: &str, b: &str) -> bool {
+    let norm = |u: &str| -> Option<(String, String)> {
+        let w = parse_web_url(u)?;
+        let rest = w.rest.split('#').next().unwrap_or("");
+        let rest = if rest.is_empty() { "/" } else { rest };
+        Some((w.origin(), rest.to_owned()))
+    };
+    match (norm(a), norm(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 /// `NSURLErrorDomain`.
 pub const URL_ERROR_DOMAIN: &str = "NSURLErrorDomain";
 /// `WebKitErrorDomain`.
@@ -361,6 +429,58 @@ mod tests {
         );
         assert_eq!(host_label("https://example.com"), "example.com");
         assert_eq!(host_label("about:blank"), "about:blank");
+    }
+
+    #[test]
+    fn the_local_port_must_equal_the_remote_one() {
+        assert_eq!(forward_plan(true, None, 3000), ForwardPlan::Direct);
+        assert_eq!(forward_plan(true, Some(3001), 3000), ForwardPlan::Direct);
+        assert_eq!(forward_plan(false, None, 3000), ForwardPlan::Forward);
+        assert_eq!(forward_plan(false, Some(3000), 3000), ForwardPlan::Reuse);
+        assert_eq!(
+            forward_plan(false, Some(3001), 3000),
+            ForwardPlan::Conflict { local: 3001 }
+        );
+    }
+
+    #[test]
+    fn wildcard_hosts_load_as_localhost() {
+        let l = |u: &str| local_browser_url(&parse_web_url(u).unwrap());
+        assert_eq!(l("http://0.0.0.0:3000"), "http://localhost:3000/");
+        assert_eq!(l("http://[::]:3000/a?b"), "http://localhost:3000/a?b");
+        assert_eq!(l("http://localhost:5173/x"), "http://localhost:5173/x");
+        assert_eq!(l("http://127.0.0.1:8080/"), "http://127.0.0.1:8080/");
+        assert_eq!(l("https://[::1]:8443/"), "https://[::1]:8443/");
+    }
+
+    #[test]
+    fn tabs_are_reused_by_origin() {
+        let tabs = [
+            (1, "http://localhost:3000/login"),
+            (2, "http://localhost:5173/"),
+            (3, "about:blank"),
+        ];
+        assert_eq!(
+            tab_on_same_origin(&tabs, "http://localhost:5173/a"),
+            Some(2)
+        );
+        assert_eq!(tab_on_same_origin(&tabs, "http://LOCALHOST:3000"), Some(1));
+        assert_eq!(tab_on_same_origin(&tabs, "https://localhost:3000"), None);
+        assert_eq!(tab_on_same_origin(&tabs, "http://127.0.0.1:3000"), None);
+        assert_eq!(tab_on_same_origin(&tabs, "about:blank"), None);
+        assert!(same_page("http://localhost:3000", "http://localhost:3000/"));
+        assert!(same_page(
+            "http://localhost:3000/a#x",
+            "http://localhost:3000/a"
+        ));
+        assert!(!same_page(
+            "http://localhost:3000/a",
+            "http://localhost:3000/b"
+        ));
+        assert!(!same_page(
+            "http://localhost:3000/?q=1",
+            "http://localhost:3000/"
+        ));
     }
 
     fn failure(domain: &str, code: i64) -> LoadFailure {

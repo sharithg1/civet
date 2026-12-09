@@ -63,8 +63,13 @@
 //!   the tab, nothing is written under ~/Library or the real state), and
 //!   `inspectable` for Safari's Web Inspector (macOS 13.3+).
 //!
-//! The URL of ⇧⌘O ([`crate::actions::NewBrowserTab`]) is
-//! `$CIVET_BROWSER_URL`, else `http://localhost:3000` ([`default_url`]).
+//! Opening one: ⇧⌘O ([`crate::actions::NewBrowserTab`]) on
+//! `$CIVET_BROWSER_URL`, else `http://localhost:3000` ([`default_url`]);
+//! the Ports tab's globe button (`Ports::open_in_civet`), which forwards a
+//! remote host's port to the **same** local port first (the page's origin
+//! must match the host's: OAuth redirects to `window.location.origin`; a
+//! taken port is a toast, never another port) and reuses a tab already on
+//! that origin.
 //!
 //! # Status (Dec 2026)
 //!

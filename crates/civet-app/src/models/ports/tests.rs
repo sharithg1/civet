@@ -40,6 +40,8 @@ pub(crate) struct FakePortsState {
     pub taken: Vec<u16>,
     pub stopped: Vec<u16>,
     pub opened: Vec<String>,
+    /// Every `forward_port` call: (remote, local).
+    pub forward_calls: Vec<(u16, Option<u16>)>,
 }
 
 /// The core's forwards, in memory.
@@ -67,6 +69,7 @@ impl PortSource for FakePorts {
         local: Option<u16>,
     ) -> crate::models::files::SourceFuture<ForwardView> {
         let mut s = self.0.borrow_mut();
+        s.forward_calls.push((remote, local));
         let busy = |s: &FakePortsState, p: u16| {
             s.taken.contains(&p) || s.forwards.iter().any(|f| f.local_port == p)
         };
@@ -279,4 +282,140 @@ fn a_connect_loads_the_state_and_restores_pins(cx: &mut TestAppContext) {
     restored.sort();
     assert_eq!(restored, [(4000, 4000), (5173, 5174), (8080, 8080)]);
     assert!(toast_titles(&state, cx).contains(&"localhost:5173 is taken".to_owned()));
+}
+
+/// The browser tabs of worktree `w` on host `h`: (id, url, load_seq).
+fn browser_tabs(
+    state: &AppState,
+    host: &str,
+    w: &str,
+    cx: &TestAppContext,
+) -> Vec<(crate::models::store::TabId, String, u64)> {
+    cx.read(|cx| {
+        state
+            .store
+            .read(cx)
+            .workspaces
+            .get(&crate::models::store::ws_key(host, w))
+            .map(|ws| {
+                ws.tabs
+                    .iter()
+                    .filter_map(|t| t.as_browser())
+                    .map(|b| (b.id, b.url.clone(), b.load_seq))
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+#[gpui::test]
+async fn open_in_civet_forwards_to_the_same_local_port(cx: &mut TestAppContext) {
+    let fake = FakePorts::default();
+    let (state, ports) = ports_over(cx, &fake);
+    let tab = ports
+        .update(cx, |p, cx| {
+            p.open_in_civet("h", "/w/a", "http://localhost:3000", cx)
+        })
+        .await;
+    assert!(tab.is_some());
+    assert_eq!(fake.0.borrow().forward_calls, [(3000, Some(3000))]);
+    let tabs = browser_tabs(&state, "h", "/w/a", cx);
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].1, "http://localhost:3000/");
+    // The forward shows in the store now: opening again reuses the forward
+    // and the tab (same page: not even reloaded).
+    state.store.update(cx, |s, cx| {
+        s.on_forwards(
+            ForwardsEvent {
+                host_id: "h".into(),
+                forwards: vec![fwd(3000, 3000)],
+            },
+            cx,
+        )
+    });
+    let again = ports
+        .update(cx, |p, cx| {
+            p.open_in_civet("h", "/w/a", "http://0.0.0.0:3000/", cx)
+        })
+        .await;
+    assert_eq!(again, tab);
+    assert_eq!(fake.0.borrow().forward_calls.len(), 1);
+    assert_eq!(browser_tabs(&state, "h", "/w/a", cx), tabs);
+    // Another path on the same origin: the tab is sent there.
+    ports
+        .update(cx, |p, cx| {
+            p.open_in_civet("h", "/w/a", "http://localhost:3000/login", cx)
+        })
+        .await;
+    let now = browser_tabs(&state, "h", "/w/a", cx);
+    assert_eq!(now.len(), 1);
+    assert_eq!(now[0].1, "http://localhost:3000/login");
+    assert_eq!(now[0].2, 1, "load_seq bumped");
+    assert!(toast_titles(&state, cx).is_empty());
+}
+
+#[gpui::test]
+async fn open_in_civet_never_picks_another_local_port(cx: &mut TestAppContext) {
+    let fake = FakePorts::default();
+    fake.0.borrow_mut().taken.push(3000);
+    let (state, ports) = ports_over(cx, &fake);
+    // Taken on this Mac: a toast, no forward, no tab.
+    let tab = ports
+        .update(cx, |p, cx| {
+            p.open_in_civet("h", "/w/a", "http://localhost:3000", cx)
+        })
+        .await;
+    assert_eq!(tab, None);
+    assert!(fake.0.borrow().forwards.is_empty());
+    assert!(browser_tabs(&state, "h", "/w/a", cx).is_empty());
+    assert_eq!(
+        toast_titles(&state, cx).last().map(String::as_str),
+        Some("localhost:3000 is taken on this Mac")
+    );
+    // Forwarded already, to another local port: a toast, nothing else.
+    state.store.update(cx, |s, cx| {
+        s.on_forwards(
+            ForwardsEvent {
+                host_id: "h".into(),
+                forwards: vec![fwd(5173, 5174)],
+            },
+            cx,
+        )
+    });
+    let calls = fake.0.borrow().forward_calls.len();
+    let tab = ports
+        .update(cx, |p, cx| {
+            p.open_in_civet("h", "/w/a", "http://localhost:5173", cx)
+        })
+        .await;
+    assert_eq!(tab, None);
+    assert_eq!(fake.0.borrow().forward_calls.len(), calls);
+    assert_eq!(
+        toast_titles(&state, cx).last().map(String::as_str),
+        Some("Port 5173 is forwarded to localhost:5174")
+    );
+    assert!(browser_tabs(&state, "h", "/w/a", cx).is_empty());
+}
+
+#[gpui::test]
+async fn open_in_civet_on_this_mac_needs_no_forward(cx: &mut TestAppContext) {
+    let fake = FakePorts::default();
+    fake.0.borrow_mut().taken.push(3000);
+    let (state, ports) = ports_over(cx, &fake);
+    let tab = ports
+        .update(cx, |p, cx| {
+            p.open_in_civet("local", "/w/a", "http://127.0.0.1:3000/x", cx)
+        })
+        .await;
+    assert!(tab.is_some());
+    assert!(fake.0.borrow().forward_calls.is_empty());
+    let tabs = browser_tabs(&state, "local", "/w/a", cx);
+    assert_eq!(tabs[0].1, "http://127.0.0.1:3000/x");
+    // Not a loopback URL: nothing.
+    let none = ports
+        .update(cx, |p, cx| {
+            p.open_in_civet("h", "/w/a", "https://example.com", cx)
+        })
+        .await;
+    assert_eq!(none, None);
 }
