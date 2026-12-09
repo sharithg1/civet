@@ -243,8 +243,7 @@ impl TitleBar {
                 .when(!is_active, |d| {
                     d.text_color(p.quiet)
                         .hover(move |s| s.bg(hover).text_color(soft))
-                })
-                .tooltip(chrome::tooltip(t.what.text.clone()));
+                });
             if !removing {
                 el = el
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

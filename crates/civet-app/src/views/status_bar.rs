@@ -121,7 +121,6 @@ impl StatusBar {
                 .items_center()
                 .gap(px(6.))
                 .px(px(6.))
-                .tooltip(tooltip(info.path.clone()))
                 .child(icon(glyph, 14., p.quiet))
                 .child(
                     div()

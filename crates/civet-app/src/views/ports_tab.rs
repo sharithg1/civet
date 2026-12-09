@@ -310,7 +310,6 @@ impl PortsTab {
             .when(!r.live, |d| {
                 d.border(px(1.5)).border_dashed().border_color(p.dim)
             });
-        let command = r.info.as_ref().and_then(|i| i.command.clone());
         let process = r
             .info
             .as_ref()
@@ -321,7 +320,6 @@ impl PortsTab {
             .flex()
             .items_center()
             .gap(px(8.))
-            .when_some(command, |d, c| d.tooltip(tooltip(c)))
             .child(dot)
             .child(
                 div()
