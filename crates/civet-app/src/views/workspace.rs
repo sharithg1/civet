@@ -5,14 +5,14 @@
 //! and re-attaching replays a Full. While the worktree is being removed its
 //! panes are inert under a "Removing this worktree…" veil.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use civet_proto::PaneId;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable as _, MouseButton, MouseMoveEvent,
-    Subscription, Task, Window, div, px,
+    Subscription, Window, div, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::spinner::Spinner;
@@ -69,6 +69,9 @@ pub struct WorkspaceView {
     /// The browser tab shown at the last sync (a newly shown one gets the
     /// keys; one going away gives them back).
     shown_browser: Option<TabId>,
+    /// Restored browser tabs whose port is being forwarded again (their
+    /// page waits for it).
+    forwarding: HashSet<TabId>,
     _subs: Vec<Subscription>,
 }
 
@@ -109,6 +112,7 @@ impl WorkspaceView {
             browsers: HashMap::new(),
             browser_subs: HashMap::new(),
             shown_browser: None,
+            forwarding: HashSet::new(),
             _subs: subs,
         }
     }
@@ -181,6 +185,10 @@ impl WorkspaceView {
             .map(|(h, t)| (t.id, (h.to_owned(), t.clone())))
             .collect();
         let shown = store.shown_browser_tab(stats).cloned();
+        let connected = shown
+            .as_ref()
+            .and_then(|t| tabs.get(&t.id))
+            .is_some_and(|(h, _)| store.is_connected(h));
         self.browsers.retain(|id, _| tabs.contains_key(id));
         self.browser_subs.retain(|id, _| tabs.contains_key(id));
         // A tab sent somewhere else (a terminal link, the Ports tab).
@@ -191,7 +199,28 @@ impl WorkspaceView {
                 view.update(cx, |v, cx| v.sync_tab(tab, window, cx));
             }
         }
-        if let Some(tab) = &shown
+        // A restored tab on a remote host's dev server: forward its port
+        // again (once the host is connected) before the page loads.
+        if let Some(tab) = shown.as_ref().filter(|t| t.needs_forward)
+            && !self.forwarding.contains(&tab.id)
+            && let Some((host, _)) = tabs.get(&tab.id)
+            && connected
+        {
+            let id = tab.id;
+            self.forwarding.insert(id);
+            let ports = AppState::global(cx).ports.clone();
+            let reach = ports.update(cx, |p, cx| p.reach(host, &tab.url, cx));
+            cx.spawn(async move |this, cx| {
+                // Failed: a toast said why; the page shows its error.
+                let _ = reach.await;
+                let _ = this.update(cx, |w, cx| {
+                    w.forwarding.remove(&id);
+                    w.store.update(cx, |s, cx| s.browser_tab_forwarded(id, cx));
+                });
+            })
+            .detach();
+        }
+        if let Some(tab) = shown.as_ref().filter(|t| !t.needs_forward)
             && !self.browsers.contains_key(&tab.id)
         {
             let host = tabs.get(&tab.id).map_or("", |(h, _)| h.as_str());
@@ -333,9 +362,9 @@ impl WorkspaceView {
         pane: PaneId,
         url: &str,
         cx: &mut Context<Self>,
-    ) -> Option<Task<Option<TabId>>> {
+    ) -> bool {
         if !crate::logic::browser::opens_in_civet(url) {
-            return None;
+            return false;
         }
         let store = self.store.read(cx);
         let worktree = store
@@ -348,9 +377,16 @@ impl WorkspaceView {
                     .as_ref()
                     .filter(|a| a.host_id == host)
                     .map(|a| a.worktree.clone())
-            })?;
+            });
+        let Some(worktree) = worktree else {
+            return false;
+        };
         let ports = AppState::global(cx).ports.clone();
-        Some(ports.update(cx, |p, cx| p.open_in_civet(host, &worktree, url, cx)))
+        // Detached: dropping it would cancel a forward in flight.
+        ports
+            .update(cx, |p, cx| p.open_in_civet(host, &worktree, url, cx))
+            .detach();
+        true
     }
 
     /// What a pane asks of the workspace (`TerminalEvent`).
@@ -365,7 +401,7 @@ impl WorkspaceView {
         let state = AppState::global(cx).clone();
         match event {
             TerminalEvent::OpenUrl(url) => {
-                if self.open_url_in_civet(host, pane, url, cx).is_some() {
+                if self.open_url_in_civet(host, pane, url, cx) {
                     return;
                 }
                 let url = url.clone();
@@ -572,11 +608,28 @@ impl WorkspaceView {
                     .map_or_else(|| div().into_any_element(), |t| t.into_any_element())
             }
             // Made by `sync_browsers`; the only one painted.
-            Some(Tab::Browser(b)) => self
-                .browsers
-                .get(&b.id)
-                .cloned()
-                .map_or_else(|| div().into_any_element(), |v| v.into_any_element()),
+            Some(Tab::Browser(b)) => match self.browsers.get(&b.id) {
+                Some(v) => v.clone().into_any_element(),
+                // Restored, its port not forwarded yet.
+                None if b.needs_forward => {
+                    let port = crate::logic::browser::parse_web_url(&b.url).map(|u| u.port);
+                    div()
+                        .id("browser-forwarding")
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(p.dim)
+                        .child(match port {
+                            Some(n) => {
+                                format!("Forwarding port {n} from {}…", store.host_label(host))
+                            }
+                            None => "Forwarding…".to_owned(),
+                        })
+                        .into_any_element()
+                }
+                None => div().into_any_element(),
+            },
             None => {
                 let hint = div()
                     .flex()

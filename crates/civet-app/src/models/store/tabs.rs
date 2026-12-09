@@ -338,6 +338,8 @@ impl Store {
                 if let Some(Tab::Browser(b)) = w.tabs.iter_mut().find(|t| t.id() == tab) {
                     b.url = url.to_owned();
                     b.load_seq += 1;
+                    // The caller made `url` reachable.
+                    b.needs_forward = false;
                 }
                 w.active_tab = Some(tab);
             },
@@ -370,6 +372,8 @@ impl Store {
         match existing {
             Some((id, Some(b))) => {
                 if crate::logic::browser::same_page(b.current_url(), url) {
+                    // `url` is reachable now (`Ports::open_in_civet`).
+                    self.browser_tab_forwarded(id, cx);
                     self.activate_tab(&key, id, cx);
                 } else {
                     self.navigate_browser_tab(id, url, cx);
@@ -395,7 +399,7 @@ impl Store {
     }
 
     /// The wsKey of the workspace holding browser tab `tab`.
-    fn workspace_of_browser_tab(&self, tab: TabId) -> Option<String> {
+    pub(crate) fn workspace_of_browser_tab(&self, tab: TabId) -> Option<String> {
         self.workspaces
             .iter()
             .find(|(_, w)| w.tab(tab).is_some_and(|t| t.as_browser().is_some()))

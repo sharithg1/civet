@@ -433,11 +433,8 @@ impl Ports {
 impl Ports {
     /// "Open in Civet": `url` (a loopback `http(s)` URL, e.g. a terminal
     /// link or [`local_url`]) in a browser tab of `worktree`, reusing one
-    /// on the same origin. On a remote host its port is forwarded first, to
-    /// the **same** local port (a page's origin must be the same as on the
-    /// host: OAuth redirects to `window.location.origin`); when that port is
-    /// taken here, or already forwarded elsewhere, a toast says so and
-    /// nothing opens. The tab, or None.
+    /// on the same origin, once [`Self::reach`] has made it reachable here.
+    /// The tab, or None.
     pub fn open_in_civet(
         &mut self,
         host_id: &str,
@@ -445,12 +442,38 @@ impl Ports {
         url: &str,
         cx: &mut Context<Self>,
     ) -> Task<Option<TabId>> {
+        let reach = self.reach(host_id, url, cx);
+        let store = self.store.clone();
+        let (host, wt) = (host_id.to_owned(), worktree.to_owned());
+        cx.spawn(async move |_, cx| {
+            let target = reach.await?;
+            cx.update(|cx| {
+                store.update(cx, |s, cx| {
+                    s.open_or_reuse_browser_tab(&host, &wt, &target, cx)
+                })
+            })
+        })
+    }
+
+    /// Makes loopback `url` on `host_id` reachable from this Mac. On a
+    /// remote host its port is forwarded first, to the **same** local port
+    /// (a page's origin must be the same as on the host: OAuth redirects to
+    /// `window.location.origin`); when that port is taken here, or already
+    /// forwarded elsewhere, a toast says so. The URL to load here
+    /// ([`local_browser_url`]), or None.
+    pub fn reach(
+        &mut self,
+        host_id: &str,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<String>> {
         let Some(web) = parse_web_url(url).filter(|u| u.is_loopback()) else {
             tracing::warn!(url, "open in Civet: not a loopback URL");
             return Task::ready(None);
         };
         let remote = web.port;
-        let target = local_browser_url(&web);
+        let local_host = is_local_host(host_id);
+        let target = local_browser_url(&web, !local_host);
         let existing = self
             .store
             .read(cx)
@@ -458,14 +481,8 @@ impl Ports {
             .get(host_id)
             .and_then(|f| f.iter().find(|f| f.remote_port == remote))
             .map(|f| f.local_port);
-        let (host, wt) = (host_id.to_owned(), worktree.to_owned());
-        let open = move |store: &Entity<Store>, cx: &mut App| {
-            store.update(cx, |s, cx| {
-                s.open_or_reuse_browser_tab(&host, &wt, &target, cx)
-            })
-        };
-        match forward_plan(is_local_host(host_id), existing, remote) {
-            ForwardPlan::Direct | ForwardPlan::Reuse => Task::ready(open(&self.store, cx)),
+        match forward_plan(local_host, existing, remote) {
+            ForwardPlan::Direct | ForwardPlan::Reuse => Task::ready(Some(target)),
             ForwardPlan::Conflict { local } => {
                 self.toaster.push(
                     cx,
@@ -480,9 +497,8 @@ impl Ports {
             }
             ForwardPlan::Forward => {
                 let call = self.source.forward_port(host_id, remote, Some(remote));
-                let store = self.store.clone();
                 cx.spawn(async move |this, cx| match call.await {
-                    Ok(_) => cx.update(|cx| open(&store, cx)),
+                    Ok(_) => Some(target),
                     Err(e) => {
                         let _ = this.update(cx, |p, cx| {
                             if e.code == "alreadyExists" {

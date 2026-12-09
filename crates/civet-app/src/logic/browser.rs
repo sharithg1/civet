@@ -90,7 +90,8 @@ pub fn is_loopback_host(host: &str) -> bool {
         || h == "0.0.0.0"
         || h == "::1"
         || h == "::"
-        || h.starts_with("127.")
+        // 127.0.0.0/8 as an address: `127.example.com` is a public name.
+        || h.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback())
 }
 
 /// The parts of an `http(s)` URL the browser tab cares about.
@@ -227,10 +228,14 @@ pub fn forward_plan(local_host: bool, existing_local: Option<u16>, remote: u16) 
 
 /// A loopback URL as this Mac's browser tab loads it: the same port (see
 /// [`forward_plan`]), the wildcard addresses (`0.0.0.0`, `::`, which a
-/// server prints when it listens everywhere) as `localhost`.
-pub fn local_browser_url(u: &WebUrl) -> String {
+/// server prints when it listens everywhere) as `localhost`. When the port
+/// is `forwarded` from a remote host, any loopback host but `localhost` and
+/// `127.0.0.1` becomes `localhost` too: the forward listens on 127.0.0.1
+/// only, so `[::1]` or `127.0.0.2` would find nothing.
+pub fn local_browser_url(u: &WebUrl, forwarded: bool) -> String {
     let host = match u.host.as_str() {
         "0.0.0.0" | "::" => "localhost".to_owned(),
+        h if forwarded && h != "localhost" && h != "127.0.0.1" => "localhost".to_owned(),
         h if h.contains(':') => format!("[{h}]"),
         h => h.to_owned(),
     };
@@ -254,14 +259,19 @@ pub fn tab_on_same_origin<T: Copy>(tabs: &[(T, &str)], url: &str) -> Option<T> {
         .map(|(id, _)| *id)
 }
 
-/// Whether two URLs show the same page (ignoring a trailing `/` and the
-/// fragment), so reusing a tab needn't reload it.
+/// Whether two URLs are the same (ignoring a trailing `/` on the origin),
+/// so reusing a tab needn't send it anywhere. The fragment counts: hash
+/// routes (`/#/login`) are pages of their own, and WebKit moves to another
+/// fragment without reloading.
 pub fn same_page(a: &str, b: &str) -> bool {
     let norm = |u: &str| -> Option<(String, String)> {
         let w = parse_web_url(u)?;
-        let rest = w.rest.split('#').next().unwrap_or("");
-        let rest = if rest.is_empty() { "/" } else { rest };
-        Some((w.origin(), rest.to_owned()))
+        let rest = match w.rest.as_str() {
+            "" => "/".to_owned(),
+            r if r.starts_with(['?', '#']) => format!("/{r}"),
+            r => r.to_owned(),
+        };
+        Some((w.origin(), rest))
     };
     match (norm(a), norm(b)) {
         (Some(x), Some(y)) => x == y,
@@ -505,7 +515,15 @@ mod tests {
         ] {
             assert!(is_loopback_host(h), "{h}");
         }
-        for h in ["example.com", "devbox", "10.0.0.1", "localhost.example.com"] {
+        for h in [
+            "example.com",
+            "devbox",
+            "10.0.0.1",
+            "localhost.example.com",
+            "127.attacker.example",
+            "127.0.0.1.example.com",
+            "127.0.0",
+        ] {
             assert!(!is_loopback_host(h), "{h}");
         }
     }
@@ -539,12 +557,22 @@ mod tests {
 
     #[test]
     fn wildcard_hosts_load_as_localhost() {
-        let l = |u: &str| local_browser_url(&parse_web_url(u).unwrap());
+        // On this Mac: as written, but the wildcards.
+        let l = |u: &str| local_browser_url(&parse_web_url(u).unwrap(), false);
         assert_eq!(l("http://0.0.0.0:3000"), "http://localhost:3000/");
         assert_eq!(l("http://[::]:3000/a?b"), "http://localhost:3000/a?b");
         assert_eq!(l("http://localhost:5173/x"), "http://localhost:5173/x");
         assert_eq!(l("http://127.0.0.1:8080/"), "http://127.0.0.1:8080/");
         assert_eq!(l("https://[::1]:8443/"), "https://[::1]:8443/");
+        assert_eq!(l("http://127.0.0.2:8080/"), "http://127.0.0.2:8080/");
+        // Forwarded: where the forward listens (127.0.0.1).
+        let f = |u: &str| local_browser_url(&parse_web_url(u).unwrap(), true);
+        assert_eq!(f("http://0.0.0.0:3000"), "http://localhost:3000/");
+        assert_eq!(f("http://localhost:3000/a"), "http://localhost:3000/a");
+        assert_eq!(f("http://127.0.0.1:3000/"), "http://127.0.0.1:3000/");
+        assert_eq!(f("https://[::1]:8443/x"), "https://localhost:8443/x");
+        assert_eq!(f("http://127.0.0.2:8080/"), "http://localhost:8080/");
+        assert_eq!(f("http://app.localhost:3000/"), "http://localhost:3000/");
     }
 
     #[test]
@@ -586,6 +614,14 @@ mod tests {
         assert_eq!(tab_on_same_origin(&tabs, "about:blank"), None);
         assert!(same_page("http://localhost:3000", "http://localhost:3000/"));
         assert!(same_page(
+            "http://localhost:3000#/home",
+            "http://localhost:3000/#/home"
+        ));
+        assert!(!same_page(
+            "http://localhost:3000/#/home",
+            "http://localhost:3000/#/login"
+        ));
+        assert!(!same_page(
             "http://localhost:3000/a#x",
             "http://localhost:3000/a"
         ));
@@ -640,6 +676,7 @@ mod tests {
         assert_eq!(media_decision("http", "app.localhost"), Grant);
         assert_eq!(media_decision("https", "example.com"), Deny);
         assert_eq!(media_decision("http", "10.0.0.5"), Deny);
+        assert_eq!(media_decision("https", "127.attacker.example"), Deny);
         assert_eq!(media_decision("file", "localhost"), Deny);
         assert_eq!(media_decision("http", ""), Deny);
     }

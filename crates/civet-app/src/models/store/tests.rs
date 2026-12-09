@@ -706,6 +706,13 @@ fn browser_tabs_are_kept_for_the_next_launch(cx: &mut TestAppContext) {
             .collect();
         assert_eq!(urls, ["http://localhost:3000/inbox"]);
         assert_eq!(ws.active_tab, None);
+        // A remote host's dev server: forwarded again before it loads.
+        assert!(
+            ws.tabs
+                .iter()
+                .filter_map(Tab::as_browser)
+                .all(|b| b.needs_forward)
+        );
     });
     // A worktree that goes away takes its tabs with it.
     store.update(cx, |s, cx| s.apply_worktree_list("h", "r", Vec::new(), cx));
@@ -740,5 +747,27 @@ fn restored_browser_tabs_leave_room_for_the_panes(cx: &mut TestAppContext) {
             ws.tabs.last().and_then(Tab::as_browser).is_some(),
             "after the pane tabs"
         );
+    });
+}
+
+#[gpui::test]
+fn restored_tabs_on_this_mac_need_no_forward(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    let local = ws_key("local", "/w/a");
+    let remote = ws_key("h", "a");
+    state.prefs.update(cx, |p, cx| {
+        p.update(cx, |v| {
+            v.browser_tabs
+                .insert(local.clone(), vec!["http://localhost:3000/".into()]);
+            v.browser_tabs
+                .insert(remote.clone(), vec!["https://example.com/".into()]);
+        })
+    });
+    store.update(cx, |s, cx| {
+        s.restore_browser_tabs(cx);
+        for key in [&local, &remote] {
+            let b = s.workspaces[key].tabs[0].as_browser().unwrap();
+            assert!(!b.needs_forward, "{key:?}");
+        }
     });
 }

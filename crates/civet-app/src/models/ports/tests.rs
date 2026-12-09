@@ -351,6 +351,15 @@ async fn open_in_civet_forwards_to_the_same_local_port(cx: &mut TestAppContext) 
     assert_eq!(now.len(), 1);
     assert_eq!(now[0].1, "http://localhost:3000/login");
     assert_eq!(now[0].2, 1, "load_seq bumped");
+    // Another fragment (a hash route) is another page.
+    ports
+        .update(cx, |p, cx| {
+            p.open_in_civet("h", "/w/a", "http://localhost:3000/login#/sso", cx)
+        })
+        .await;
+    let now = browser_tabs(&state, "h", "/w/a", cx);
+    assert_eq!(now[0].1, "http://localhost:3000/login#/sso");
+    assert_eq!(now[0].2, 2);
     assert!(toast_titles(&state, cx).is_empty());
 }
 
@@ -411,6 +420,14 @@ async fn open_in_civet_on_this_mac_needs_no_forward(cx: &mut TestAppContext) {
     assert!(fake.0.borrow().forward_calls.is_empty());
     let tabs = browser_tabs(&state, "local", "/w/a", cx);
     assert_eq!(tabs[0].1, "http://127.0.0.1:3000/x");
+    // On this Mac the server is reached as written, IPv6 too.
+    ports
+        .update(cx, |p, cx| {
+            p.open_in_civet("local", "/w/a", "http://[::1]:5173/", cx)
+        })
+        .await;
+    let tabs = browser_tabs(&state, "local", "/w/a", cx);
+    assert_eq!(tabs[1].1, "http://[::1]:5173/");
     // Not a loopback URL: nothing.
     let none = ports
         .update(cx, |p, cx| {

@@ -71,7 +71,8 @@
 //!   browser data" empties a host's store ([`clear_host_browser_data`]).
 //! - Microphone / camera (`getUserMedia`): the `WKUIDelegate`
 //!   media-capture decision grants them to loopback origins (a dev server,
-//!   here or forwarded to the same port) and denies everything else
+//!   here or forwarded to the same port; `127.x` only as an address, never
+//!   a name like `127.example.com`) and denies everything else
 //!   (`logic::browser::media_decision`); macOS then asks once for Civet
 //!   itself (`NSMicrophoneUsageDescription` / `NSCameraUsageDescription` in
 //!   `bundle/Info.plist`, and the hardened runtime's audio-input / camera
@@ -83,7 +84,9 @@
 //! - `inspectable` for Safari's Web Inspector (macOS 13.3+).
 //! - Browser tabs come back after a relaunch (their current URLs, by
 //!   worktree, in the prefs' `browserTabs`; `Store::restore_browser_tabs`),
-//!   after the worktree's pane tabs; a page loads when its tab first shows.
+//!   after the worktree's pane tabs; a page loads when its tab first shows,
+//!   a remote host's dev server once its port is forwarded again
+//!   (`Ports::reach`; forwards don't outlive the app unless pinned).
 //!
 //! Opening one: ⇧⌘O ([`crate::actions::NewBrowserTab`]) on
 //! `$CIVET_BROWSER_URL`, else `http://localhost:3000` ([`default_url`]);

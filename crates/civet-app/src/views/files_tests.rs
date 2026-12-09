@@ -612,14 +612,16 @@ fn terminal_links_to_dev_servers_open_in_a_civet_tab(cx: &mut TestAppContext) {
     let (state, _fs, fake) = env(cx, Vec::new());
     let (root, vcx) = open_root(cx);
     let ws = vcx.update(|_, cx| root.read(cx).workspace().clone());
+    // As the pane event handler does: nothing kept (a forward in flight
+    // must still open its tab).
     let click = |url: &str, vcx: &mut VisualTestContext| {
-        let task = vcx.update(|_, cx| {
+        let opened = vcx.update(|_, cx| {
             ws.update(cx, |w, cx| {
                 w.open_url_in_civet(H, civet_proto::PaneId(1), url, cx)
             })
         });
         draw(vcx);
-        task.is_some()
+        opened
     };
     let browser_tabs = |vcx: &mut VisualTestContext| {
         vcx.update(|_, cx| {
@@ -665,6 +667,53 @@ fn terminal_links_to_dev_servers_open_in_a_civet_tab(cx: &mut TestAppContext) {
     // Another port: a second tab.
     assert!(click("http://127.0.0.1:5173", vcx));
     assert_eq!(browser_tabs(vcx).len(), 2);
+    // IPv6 loopback: the forward listens on 127.0.0.1, so the tab loads
+    // localhost.
+    assert!(click("http://[::1]:8080/x", vcx));
+    assert_eq!(
+        fake.0.borrow().forward_calls.last(),
+        Some(&(8080, Some(8080)))
+    );
+    assert_eq!(
+        browser_tabs(vcx).last().map(|t| t.1.as_str()),
+        Some("http://localhost:8080/x")
+    );
+}
+
+#[gpui::test]
+fn a_restored_tab_forwards_its_port_before_it_loads(cx: &mut TestAppContext) {
+    let (state, _fs, fake) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    let ws = vcx.update(|_, cx| root.read(cx).workspace().clone());
+    // Kept by the last launch; forwards don't outlive the app.
+    let key = ws_key(H, W);
+    let tab = vcx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.browser_tabs
+                    .insert(key.clone(), vec!["http://localhost:3000/inbox#/a".into()]);
+            })
+        });
+        state.store.update(cx, |s, cx| {
+            s.restore_browser_tabs(cx);
+            s.browser_tabs().next().map(|b| b.id).unwrap()
+        })
+    });
+    draw(vcx);
+    assert!(fake.0.borrow().forward_calls.is_empty(), "not shown yet");
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.activate_tab(&key, tab, cx))
+    });
+    draw(vcx);
+    assert_eq!(fake.0.borrow().forward_calls, [(3000, Some(3000))]);
+    vcx.update(|_, cx| {
+        let page = ws.read(cx).browser_view(tab).cloned().expect("loaded");
+        assert_eq!(page.read(cx).url(), "http://localhost:3000/inbox#/a");
+        let store = state.store.read(cx);
+        assert!(!store.browser_tabs().any(|b| b.needs_forward));
+    });
 }
 
 /// A hidden window draws no frames, so a listing that only started from

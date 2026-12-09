@@ -147,6 +147,9 @@ pub struct BrowserTab {
     pub page_url: Option<String>,
     /// The page's title, if it has one.
     pub title: Option<String>,
+    /// Restored at launch on a remote host's loopback URL: its port is
+    /// forwarded again (`Ports::reach`) before the page loads.
+    pub needs_forward: bool,
 }
 
 impl BrowserTab {
@@ -157,6 +160,7 @@ impl BrowserTab {
             load_seq: 0,
             page_url: None,
             title: None,
+            needs_forward: false,
         }
     }
 
@@ -724,20 +728,42 @@ impl Store {
 
     /// At launch: the browser tabs the prefs kept, at the end of their
     /// worktrees' tabs, not active (a pane tab is, once the host's panes
-    /// arrive). Their pages load when first shown.
+    /// arrive). Their pages load when first shown; a remote host's dev
+    /// server after its port is forwarded again (forwards don't outlive
+    /// the app unless pinned).
     pub fn restore_browser_tabs(&mut self, cx: &mut Context<Self>) {
         let saved = self.prefs.read(cx).get().browser_tabs.clone();
         for (key, urls) in saved {
+            let remote = !super::fileops::is_local_host(split_key(&key).0);
             for url in urls {
                 let id = self.next_tab_id();
+                let mut tab = BrowserTab::new(id, &url);
+                tab.needs_forward = remote && crate::logic::browser::opens_in_civet(&url);
                 self.workspaces
                     .entry(key.clone())
                     .or_default()
                     .tabs
-                    .push(Tab::Browser(BrowserTab::new(id, &url)));
+                    .push(Tab::Browser(tab));
             }
         }
         cx.notify();
+    }
+
+    /// A restored browser tab's port is forwarded (or that failed, and a
+    /// toast said so): its page may load.
+    pub fn browser_tab_forwarded(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(key) = self.workspace_of_browser_tab(tab) else {
+            return;
+        };
+        self.update_workspace(
+            &key,
+            |w| {
+                if let Some(Tab::Browser(b)) = w.tabs.iter_mut().find(|t| t.id() == tab) {
+                    b.needs_forward = false;
+                }
+            },
+            cx,
+        );
     }
 
     /// Drops a pane from `panes` and from every tab of its host; tabs left
