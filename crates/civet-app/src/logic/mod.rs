@@ -3,6 +3,7 @@
 
 pub mod agent_status;
 pub mod branch_name;
+pub mod browser;
 pub mod change_selection;
 pub mod diff;
 pub mod file_drop;

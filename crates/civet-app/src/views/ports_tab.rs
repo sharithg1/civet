@@ -6,8 +6,11 @@
 //! Forwards are host-wide and always listed; detected ports are split into
 //! this worktree's (opened by one of its panes, or running in its
 //! directory) and the rest of the host's. On This Mac ports are already
-//! local, so the tab only lists them with an Open button. The data and the
-//! actions are [`crate::models::ports`]'s.
+//! local, so the tab only lists them with an Open button. Every port also
+//! has "Open in a Civet tab" (the globe): a browser tab of this worktree on
+//! `localhost:<port>`, forwarded to the same local port first on a remote
+//! host (`Ports::open_in_civet`). The data and the actions are
+//! [`crate::models::ports`]'s.
 
 use std::time::Duration;
 
@@ -310,7 +313,6 @@ impl PortsTab {
             .when(!r.live, |d| {
                 d.border(px(1.5)).border_dashed().border_color(p.dim)
             });
-        let command = r.info.as_ref().and_then(|i| i.command.clone());
         let process = r
             .info
             .as_ref()
@@ -321,7 +323,6 @@ impl PortsTab {
             .flex()
             .items_center()
             .gap(px(8.))
-            .when_some(command, |d, c| d.tooltip(tooltip(c)))
             .child(dot)
             .child(
                 div()
@@ -424,6 +425,31 @@ impl PortsTab {
             .into_any_element()
     }
 
+    /// "Open in Civet": the port in a browser tab of this worktree (on a
+    /// remote host, forwarded to the same local port first).
+    fn civet_button(&self, id: String, n: u16, cx: &mut Context<Self>) -> AnyElement {
+        let (host, worktree) = (self.host.clone(), self.worktree.clone());
+        let selector = id.clone();
+        icon_button(
+            SharedString::from(id),
+            IconName::Globe,
+            12.,
+            format!("Open {} in a Civet tab", local_url(n)),
+            cx,
+        )
+        .debug_selector(move || selector.clone())
+        .on_click(move |_, _, cx| {
+            if let Some(s) = AppState::try_global(cx).cloned() {
+                s.ports
+                    .update(cx, |ports, cx| {
+                        ports.open_in_civet(&host, &worktree, &local_url(n), cx)
+                    })
+                    .detach();
+            }
+        })
+        .into_any_element()
+    }
+
     fn pane_of(&self, id: Option<PaneId>, cx: &App) -> Option<(PaneId, Option<String>)> {
         let id = id?;
         let pane = AppState::global(cx).store.read(cx).pane(&self.host, id)?;
@@ -499,7 +525,11 @@ impl PortsTab {
             },
             sub: vec![sub],
             error: None,
-            buttons: vec![button],
+            buttons: if local || self.connected {
+                vec![self.civet_button(format!("port-{n}-civet"), n, cx), button]
+            } else {
+                vec![button]
+            },
         };
         self.row(id, row, p, cx)
     }
@@ -634,6 +664,7 @@ impl PortsTab {
             sub,
             error: f.last_error.clone(),
             buttons: vec![
+                self.civet_button(format!("fwd-{n}-civet"), n, cx),
                 open.into_any_element(),
                 pin.into_any_element(),
                 stop.into_any_element(),

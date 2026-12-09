@@ -295,7 +295,7 @@ fn active_diff(state: &AppState, vcx: &mut VisualTestContext) -> Option<(String,
         let s = state.store.read(cx);
         match s.workspaces.get(&ws_key("h", "/w"))?.active()? {
             Tab::File(f) => Some((f.path.clone(), f.diff.as_ref()?.side, f.preview)),
-            Tab::Panes(_) => None,
+            Tab::Panes(_) | Tab::Browser(_) => None,
         }
     })
 }

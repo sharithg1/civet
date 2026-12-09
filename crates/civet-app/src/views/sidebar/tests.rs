@@ -356,20 +356,17 @@ fn rows_keep_the_ts_insets_at_the_apps_rem(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn an_open_row_menu_turns_the_rows_tooltip_off(cx: &mut TestAppContext) {
+fn rows_have_no_hover_tooltip(cx: &mut TestAppContext) {
     let _state = seeded(cx);
-    let (view, vcx) = open(cx);
-    let key = format!("wt:{}", ws_key("h", "a"));
-    let b = bounds(vcx, "wt:a").unwrap();
-    vcx.simulate_mouse_down(b.center(), MouseButton::Right, Modifiers::none());
-    vcx.simulate_mouse_up(b.center(), MouseButton::Right, Modifiers::none());
-    draw(vcx);
-    vcx.update(|_, cx| assert!(view.read(cx).row_menu_is_open(&key)));
-    // Dismissed: the tooltip is back.
-    vcx.simulate_keystrokes("escape");
-    draw(vcx);
-    assert!(bounds(vcx, "menu:Archive").is_none(), "the menu closed");
-    vcx.update(|_, cx| assert!(!view.read(cx).row_menu_is_open(&key)));
+    let (_view, vcx) = open(cx);
+    for row in ["wt:main", "project-head:r", "host-head:h"] {
+        let b = bounds(vcx, row).unwrap_or_else(|| panic!("{row} is not drawn"));
+        vcx.simulate_mouse_move(b.center(), None, Modifiers::none());
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(3000));
+        draw(vcx);
+        assert!(bounds(vcx, "tooltip").is_none(), "{row} shows a tooltip");
+    }
 }
 
 #[gpui::test]
@@ -799,8 +796,25 @@ fn insertion_index_takes_halves_and_the_ends() {
     assert_eq!(insertion_index(px(500.), b, 1, 3), None);
 }
 
+#[test]
+fn disabled_menu_rows_are_drawn_at_half_opacity() {
+    let a = wt("a", "r", false);
+    let m = menus::worktree_menu("h", &a, &WorktreeMenuCtx::default());
+    let item = |label: &str| {
+        m.iter()
+            .find_map(|e| match e {
+                menus::MenuEntry::Item(i) if i.label == label => Some(i.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    // Nothing to clear: shadcn's `data-[disabled]:opacity-50`.
+    assert_eq!(menus::disabled_opacity(item("Clear label").disabled), 0.5);
+    assert_eq!(menus::disabled_opacity(item("Archive").disabled), 1.);
+}
+
 #[gpui::test]
-fn a_rows_tooltip_waits_for_the_pointer_to_rest(cx: &mut TestAppContext) {
+fn a_tooltip_waits_for_the_pointer_to_rest(cx: &mut TestAppContext) {
     let _state = seeded(cx);
     let (_view, vcx) = open(cx);
     let wait = |vcx: &mut VisualTestContext, ms: u64| {
@@ -808,10 +822,11 @@ fn a_rows_tooltip_waits_for_the_pointer_to_rest(cx: &mut TestAppContext) {
             .advance_clock(std::time::Duration::from_millis(ms));
         draw(vcx);
     };
-    let row = bounds(vcx, "wt:main").unwrap();
-    // Moving down the row: past GPUI's 500 ms, still no bubble.
+    // The host's status dot keeps its tooltip.
+    let dot = bounds(vcx, "host-dot:h").unwrap();
+    // Moving across the dot: past GPUI's 500 ms, still no bubble.
     for i in 0..10 {
-        let at = point(row.left() + px(20. + i as f32 * 8.), row.center().y);
+        let at = point(dot.left() + px(1. + i as f32 * 0.4), dot.center().y);
         vcx.simulate_mouse_move(at, None, Modifiers::none());
         wait(vcx, 200);
         assert!(bounds(vcx, "tooltip").is_none(), "no tooltip while moving");
@@ -819,13 +834,11 @@ fn a_rows_tooltip_waits_for_the_pointer_to_rest(cx: &mut TestAppContext) {
     // Resting: it shows.
     wait(vcx, 800);
     assert!(bounds(vcx, "tooltip").is_some(), "the tooltip once at rest");
-    // Off the row: gone, and the next row's waits again.
+    // Off the dot: gone.
     let other = bounds(vcx, "wt:smain").unwrap();
     vcx.simulate_mouse_move(other.center(), None, Modifiers::none());
-    wait(vcx, 600);
+    wait(vcx, 1500);
     assert!(bounds(vcx, "tooltip").is_none());
-    wait(vcx, 800);
-    assert!(bounds(vcx, "tooltip").is_some());
 }
 
 // ── Working set: sections, activity, the project menu ───────────────────
@@ -1217,6 +1230,13 @@ fn other_projects_start_collapsed_and_keep_a_manual_open(cx: &mut TestAppContext
         .store
         .update(cx, |s, cx| s.toggle_other_projects("h", cx));
     let (_view, vcx) = open(cx);
+    // Like every row, the Other projects row has no tooltip.
+    let b = bounds(vcx, "other-projects:h").unwrap();
+    vcx.simulate_mouse_move(b.center(), None, Modifiers::none());
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(3000));
+    draw(vcx);
+    assert!(bounds(vcx, "tooltip").is_none());
     assert!(bounds(vcx, "wt:a").is_none(), "r kept collapsed");
     assert!(bounds(vcx, "wt:smain").is_some(), "Recent opens by default");
     // The library: headers only.

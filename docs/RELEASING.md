@@ -158,7 +158,8 @@ they are also notarized. The run summary says which mode was used.
    - Signs inside-out: the bundled Mac daemon (kept as the daemons job signed
      it; signed here only if it has no Developer ID signature, i.e. a local
      build), then `Civet.app`
-     (`--options runtime --timestamp`, no entitlements), and checks it with
+     (`--options runtime --timestamp`, `--entitlements
+     crates/civet-app/bundle/Civet.entitlements`), and checks it with
      `codesign --verify --deep --strict`. The Linux daemons in
      `Contents/Resources/civet-dist` are ELF, not code to macOS: they are
      plain resources, hashed into the app's seal like the icon.
@@ -183,8 +184,14 @@ they are also notarized. The run summary says which mode was used.
    over themselves) and verifies its signature and, when notarized, its
    stapled ticket and the DMG's.
 
-**Hardened runtime, no entitlements.** Neither the app nor `civetd` needs
-an entitlement: GPUI draws with Metal (no JIT or unsigned executable memory),
+**Hardened runtime; the app's only entitlements are the microphone and the
+camera** (`crates/civet-app/bundle/Civet.entitlements`:
+`com.apple.security.device.audio-input`, `com.apple.security.device.camera`),
+for `getUserMedia` in a browser tab on a dev server: the hardened runtime
+blocks both devices without them, and macOS still asks the user first
+(`NSMicrophoneUsageDescription` / `NSCameraUsageDescription` in
+`bundle/Info.plist`). `bundle.sh` reads them back after signing. Nothing else
+needs an entitlement, and `civetd` none at all: GPUI draws with Metal (no JIT or unsigned executable memory),
 the app loads only system frameworks (library validation), spawning
 `civetd`, `ssh` and shells and opening PTYs (in `civetd`) are not
 restricted, and the updater's swap and `open -n` relaunch are plain file

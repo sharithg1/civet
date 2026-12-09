@@ -8,8 +8,8 @@ use civet_proto::{AgentStatus, KillSignal, PaneId, PaneInfo, SpawnPaneRequest, W
 use gpui::{Context, Task};
 
 use super::{
-    DEFAULT_SPAWN_SIZE, DiffTarget, FileTab, PaneTab, Store, Tab, TabId, Workspace, gone,
-    is_workspace_repo, on_host, surviving_active, ws_key, wt_key,
+    BrowserTab, DEFAULT_SPAWN_SIZE, DiffTarget, FileTab, PaneTab, Store, Tab, TabId, Workspace,
+    gone, is_workspace_repo, on_host, surviving_active, ws_key, wt_key,
 };
 use crate::logic::pane_tree::{SplitDirection, leaf, split_leaf};
 use crate::logic::working_set::Section;
@@ -79,7 +79,13 @@ impl Store {
         });
         cx.notify();
 
-        if self.workspaces.get(&key).is_none_or(|w| w.tabs.is_empty()) {
+        // Browser tabs restored at launch don't count: the panes still
+        // need their tabs.
+        if self
+            .workspaces
+            .get(&key)
+            .is_none_or(|w| w.tabs.iter().all(|t| t.as_browser().is_some()))
+        {
             let panes: Vec<PaneId> = self
                 .panes_of_worktree(host_id, worktree)
                 .iter()
@@ -88,11 +94,17 @@ impl Store {
             for p in panes {
                 self.open_pane_in_tab(host_id, worktree, p, false, cx);
             }
-            let first = self
-                .workspaces
-                .get(&key)
-                .and_then(|w| w.tabs.first())
-                .map(Tab::id);
+            // Restored browser tabs go after the pane tabs.
+            if let Some(w) = self.workspaces.get_mut(&key) {
+                w.tabs.sort_by_key(|t| t.as_browser().is_some());
+            }
+            let first = self.workspaces.get(&key).and_then(|w| {
+                w.tabs
+                    .iter()
+                    .find(|t| t.as_panes().is_some())
+                    .or(w.tabs.first())
+                    .map(Tab::id)
+            });
             if let Some(first) = first {
                 self.update_workspace(&key, |w| w.active_tab = Some(first), cx);
             }
@@ -294,6 +306,146 @@ impl Store {
             preview,
             cx,
         );
+    }
+
+    /// A browser tab showing `url`, right after the active tab, activated.
+    /// A worktree being removed gets none.
+    pub fn open_browser_tab(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<TabId> {
+        if self.is_removing(host_id, worktree) {
+            return None;
+        }
+        let id = self.next_tab_id();
+        let tab = Tab::Browser(BrowserTab::new(id, url));
+        self.update_workspace(
+            &ws_key(host_id, worktree),
+            |w| {
+                let at = w
+                    .tabs
+                    .iter()
+                    .position(|t| Some(t.id()) == w.active_tab)
+                    .map_or(w.tabs.len(), |i| i + 1);
+                w.tabs.insert(at, tab);
+                w.active_tab = Some(id);
+            },
+            cx,
+        );
+        Some(id)
+    }
+
+    /// A page reports where it is and its title (its view's navigation
+    /// events); the tab strip follows. Unknown tabs are ignored.
+    pub fn set_browser_page(
+        &mut self,
+        tab: TabId,
+        page_url: Option<String>,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.workspace_of_browser_tab(tab) else {
+            return;
+        };
+        let unchanged = self.workspaces[&key]
+            .tab(tab)
+            .and_then(Tab::as_browser)
+            .is_some_and(|b| b.page_url == page_url && b.title == title);
+        if unchanged {
+            return;
+        }
+        self.update_workspace(
+            &key,
+            |w| {
+                if let Some(Tab::Browser(b)) = w.tabs.iter_mut().find(|t| t.id() == tab) {
+                    b.page_url = page_url;
+                    b.title = title;
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Sends a browser tab to `url` (its view loads it) and activates it.
+    pub fn navigate_browser_tab(&mut self, tab: TabId, url: &str, cx: &mut Context<Self>) {
+        let Some(key) = self.workspace_of_browser_tab(tab) else {
+            return;
+        };
+        self.update_workspace(
+            &key,
+            |w| {
+                if let Some(Tab::Browser(b)) = w.tabs.iter_mut().find(|t| t.id() == tab) {
+                    b.url = url.to_owned();
+                    b.load_seq += 1;
+                    // The caller made `url` reachable.
+                    b.needs_forward = false;
+                }
+                w.active_tab = Some(tab);
+            },
+            cx,
+        );
+        self.layout.update(cx, |l, cx| l.set_stats_open(false, cx));
+    }
+
+    /// Opens `url` in the worktree's browser tab already on its origin
+    /// (activated, and sent to `url` unless it shows it already), else in a
+    /// new browser tab. The tab, or None for a worktree being removed.
+    pub fn open_or_reuse_browser_tab(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<TabId> {
+        let key = ws_key(host_id, worktree);
+        let existing = self.workspaces.get(&key).and_then(|w| {
+            let tabs: Vec<(TabId, &str)> = w
+                .tabs
+                .iter()
+                .filter_map(Tab::as_browser)
+                .map(|b| (b.id, b.current_url()))
+                .collect();
+            crate::logic::browser::tab_on_same_origin(&tabs, url)
+                .map(|id| (id, w.tab(id).and_then(Tab::as_browser).cloned()))
+        });
+        match existing {
+            Some((id, Some(b))) => {
+                if crate::logic::browser::same_page(b.current_url(), url) {
+                    // `url` is reachable now (`Ports::open_in_civet`).
+                    self.browser_tab_forwarded(id, cx);
+                    self.activate_tab(&key, id, cx);
+                } else {
+                    self.navigate_browser_tab(id, url, cx);
+                }
+                Some(id)
+            }
+            _ => self.open_browser_tab(host_id, worktree, url, cx),
+        }
+    }
+
+    /// A new browser tab on `url` in the worktree of browser tab `tab`
+    /// (its page opened a window), right after the active tab.
+    pub fn open_browser_tab_beside(
+        &mut self,
+        tab: TabId,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<TabId> {
+        let key = self.workspace_of_browser_tab(tab)?;
+        let (host, worktree) = super::split_key(&key);
+        let (host, worktree) = (host.to_owned(), worktree.to_owned());
+        self.open_browser_tab(&host, &worktree, url, cx)
+    }
+
+    /// The wsKey of the workspace holding browser tab `tab`.
+    pub(crate) fn workspace_of_browser_tab(&self, tab: TabId) -> Option<String> {
+        self.workspaces
+            .iter()
+            .find(|(_, w)| w.tab(tab).is_some_and(|t| t.as_browser().is_some()))
+            .map(|(k, _)| k.clone())
     }
 
     /// `pinTab`: the next single-click open no longer replaces it.
@@ -642,7 +794,7 @@ impl Store {
                 };
                 self.layout.update(cx, |l, cx| l.set_confirm(Some(req), cx));
             }
-            Tab::File(_) => self.close_tab_now(key, tab, cx),
+            Tab::File(_) | Tab::Browser(_) => self.close_tab_now(key, tab, cx),
         }
     }
 
@@ -736,7 +888,7 @@ impl Store {
         );
     }
 
-    /// ⌘W: the focused pane of the active tab, or the file tab.
+    /// ⌘W: the focused pane of the active tab, or the file / browser tab.
     pub fn close_focused(&mut self, cx: &mut Context<Self>) {
         let Some(a) = self.active.clone() else { return };
         let key = ws_key(&a.host_id, &a.worktree);
@@ -748,8 +900,8 @@ impl Store {
                 let p = pt.focused;
                 self.close_panes(&a.host_id, vec![p], cx);
             }
-            Tab::File(f) => {
-                let id = f.id;
+            Tab::File(_) | Tab::Browser(_) => {
+                let id = tab.id();
                 self.close_tab(&key, id, cx);
             }
         }

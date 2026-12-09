@@ -12,7 +12,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, Subscription, Window, div, px};
 
 use super::changes_tab::GitPanels;
-use super::chrome::{IconName, icon, right_panel_toggle, tooltip};
+use super::chrome::{IconName, icon, right_panel_toggle};
 use super::files_tab::FilesTab;
 use super::ports_tab::PortsTab;
 use crate::app_state::AppState;
@@ -252,7 +252,6 @@ impl RightPanel {
                     .px(px(6.))
                     .text_size(text::BASE)
                     .cursor_pointer()
-                    .tooltip(tooltip(label))
                     .when(selected, |d| d.bg(p.card).text_color(p.body))
                     .when(!selected, |d| {
                         d.text_color(p.quiet)

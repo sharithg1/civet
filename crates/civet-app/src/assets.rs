@@ -53,6 +53,8 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     Palette,
     // The sidebar project menu's Unpin.
     PinOff,
+    // The browser tab's Reload button.
+    RotateCw,
     // The file tab's Save button.
     Save,
     Send,

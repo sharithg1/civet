@@ -815,6 +815,7 @@ impl Store {
                 }
                 s.close_worktree_panes(&host_id, &worktree, cx);
                 s.workspaces.remove(&key);
+                s.save_browser_tabs(cx);
                 if let Some(wt) = &wt
                     && let Some(list) = s.worktrees.get_mut(&wt_key(&host_id, &wt.repo.0))
                 {

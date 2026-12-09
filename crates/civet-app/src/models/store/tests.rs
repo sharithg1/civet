@@ -647,3 +647,164 @@ fn an_agent_status_change_is_session_activity(cx: &mut TestAppContext) {
     store.update(cx, |s, cx| status(s, AgentStatus::Running, cx));
     assert!(stamped(cx).is_some());
 }
+
+#[gpui::test]
+fn browser_tabs_open_after_the_active_tab_and_show_only_while_active(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    let key = ws_key("h", "a");
+    store.update(cx, |s, cx| {
+        s.select_worktree("h", "a", cx);
+        // Tabs for panes 1 and 2; the first is active.
+        let first = s.workspaces[&key].tabs[0].id();
+        let b = s
+            .open_browser_tab("h", "a", "http://localhost:5173/app", cx)
+            .unwrap();
+        let ws = &s.workspaces[&key];
+        assert_eq!(ws.tabs.iter().position(|t| t.id() == b), Some(1));
+        assert_eq!(ws.active_tab, Some(b));
+        assert_eq!(s.shown_browser_tab(false).map(|t| t.id), Some(b));
+        // The stats view replaces it.
+        assert!(s.shown_browser_tab(true).is_none());
+        // Another tab, another worktree: not shown, still there.
+        s.activate_tab(&key, first, cx);
+        assert!(s.shown_browser_tab(false).is_none());
+        s.activate_tab(&key, b, cx);
+        s.select_worktree("h", "b", cx);
+        assert!(s.shown_browser_tab(false).is_none());
+        assert_eq!(s.browser_tabs().map(|t| t.id).collect::<Vec<_>>(), [b]);
+        s.select_worktree("h", "a", cx);
+        assert_eq!(s.shown_browser_tab(false).map(|t| t.id), Some(b));
+        // A pane leaving keeps it.
+        s.forget_pane("h", PaneId(1), cx);
+        assert!(s.workspaces[&key].tab(b).is_some());
+        // ⌘W on it closes it (no confirmation), activating its neighbour.
+        s.close_focused(cx);
+        assert!(s.workspaces[&key].tab(b).is_none());
+        assert_eq!(s.browser_tabs().count(), 0);
+        assert!(s.workspaces[&key].active_tab.is_some());
+    });
+    drop(state);
+}
+
+#[gpui::test]
+fn no_browser_tab_in_a_worktree_being_removed(cx: &mut TestAppContext) {
+    let (_state, store) = seeded(cx);
+    store.update(cx, |s, cx| {
+        s.removing.insert(ws_key("h", "b"));
+        assert!(
+            s.open_browser_tab("h", "b", "http://localhost:3000", cx)
+                .is_none()
+        );
+        assert!(
+            s.open_browser_tab("h", "a", "http://localhost:3000", cx)
+                .is_some()
+        );
+    });
+}
+
+#[gpui::test]
+fn browser_tabs_are_kept_for_the_next_launch(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    let key = ws_key("h", "a");
+    let saved =
+        |cx: &mut TestAppContext| cx.read(|cx| state.prefs.read(cx).get().browser_tabs.clone());
+    let (b1, b2) = store.update(cx, |s, cx| {
+        let b1 = s
+            .open_browser_tab("h", "a", "http://localhost:3000", cx)
+            .unwrap();
+        let b2 = s
+            .open_browser_tab("h", "a", "http://localhost:5173", cx)
+            .unwrap();
+        (b1, b2)
+    });
+    assert_eq!(
+        saved(cx).get(&key).cloned().unwrap_or_default(),
+        ["http://localhost:3000", "http://localhost:5173"]
+    );
+    // Where the page went, not where it started.
+    store.update(cx, |s, cx| {
+        s.set_browser_page(b1, Some("http://localhost:3000/inbox".into()), None, cx)
+    });
+    assert_eq!(saved(cx)[&key][0], "http://localhost:3000/inbox");
+    // Closed: forgotten.
+    store.update(cx, |s, cx| s.close_tab(&key, b2, cx));
+    assert_eq!(saved(cx)[&key], ["http://localhost:3000/inbox"]);
+    // The next launch: restored at the end of the worktree's tabs, not
+    // active.
+    store.update(cx, |s, cx| {
+        s.workspaces.clear();
+        s.restore_browser_tabs(cx);
+        let ws = &s.workspaces[&key];
+        let urls: Vec<_> = ws
+            .tabs
+            .iter()
+            .filter_map(Tab::as_browser)
+            .map(|b| b.url.clone())
+            .collect();
+        assert_eq!(urls, ["http://localhost:3000/inbox"]);
+        assert_eq!(ws.active_tab, None);
+        // A remote host's dev server: forwarded again before it loads.
+        assert!(
+            ws.tabs
+                .iter()
+                .filter_map(Tab::as_browser)
+                .all(|b| b.needs_forward)
+        );
+    });
+    // A worktree that goes away takes its tabs with it.
+    store.update(cx, |s, cx| s.apply_worktree_list("h", "r", Vec::new(), cx));
+    assert!(saved(cx).is_empty());
+}
+
+#[gpui::test]
+fn restored_browser_tabs_leave_room_for_the_panes(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    state.prefs.update(cx, |p, cx| {
+        p.update(cx, |v| {
+            v.browser_tabs
+                .insert(ws_key("h", "a"), vec!["http://localhost:3000/".into()]);
+        })
+    });
+    store.update(cx, |s, cx| {
+        s.restore_browser_tabs(cx);
+        s.select_worktree("h", "a", cx);
+        let ws = s.active_workspace().unwrap();
+        let panes = ws.tabs.iter().filter(|t| t.as_panes().is_some()).count();
+        assert_eq!(panes, 2, "a tab per running pane");
+        let active = ws.tabs.iter().find(|t| Some(t.id()) == ws.active_tab);
+        assert!(
+            active.and_then(Tab::as_panes).is_some(),
+            "a pane tab is active"
+        );
+        assert_eq!(
+            ws.tabs.iter().filter(|t| t.as_browser().is_some()).count(),
+            1
+        );
+        assert!(
+            ws.tabs.last().and_then(Tab::as_browser).is_some(),
+            "after the pane tabs"
+        );
+    });
+}
+
+#[gpui::test]
+fn restored_tabs_on_this_mac_need_no_forward(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    let local = ws_key("local", "/w/a");
+    let remote = ws_key("h", "a");
+    state.prefs.update(cx, |p, cx| {
+        p.update(cx, |v| {
+            v.browser_tabs
+                .insert(local.clone(), vec!["http://localhost:3000/".into()]);
+            v.browser_tabs
+                .insert(remote.clone(), vec!["https://example.com/".into()]);
+        })
+    });
+    store.update(cx, |s, cx| {
+        s.restore_browser_tabs(cx);
+        for key in [&local, &remote] {
+            let b = s.workspaces[key].tabs[0].as_browser().unwrap();
+            assert!(!b.needs_forward, "{key:?}");
+        }
+    });
+}

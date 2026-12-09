@@ -25,7 +25,7 @@ pub mod stubs;
 #[cfg(test)]
 mod tests;
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -33,8 +33,8 @@ use civet_client::events::HostState;
 use civet_transport::TransportKind;
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnyElement, App, Context, DismissEvent, DragMoveEvent, MouseButton, ScrollHandle,
-    SharedString, Stateful, Subscription, Window, div, px,
+    Anchor, AnyElement, App, Context, DragMoveEvent, MouseButton, ScrollHandle, SharedString,
+    Stateful, Subscription, Window, div, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -105,9 +105,6 @@ pub struct Sidebar {
     scrolled_at: Rc<Cell<Option<u64>>>,
     /// The host whose "…" menu is open (its buttons stay visible).
     host_menu_open: Option<String>,
-    /// The row whose right-click menu is open: its tooltips are off, as
-    /// Radix's modal menu keeps the TS row's `title` from showing over it.
-    row_menu_open: Rc<RefCell<Option<SharedString>>>,
     _subs: Vec<Subscription>,
 }
 
@@ -191,7 +188,6 @@ impl Sidebar {
             archived_opened_at: HashMap::new(),
             scrolled_at: Rc::new(Cell::new(None)),
             host_menu_open: None,
-            row_menu_open: Rc::default(),
             _subs: subs,
         }
     }
@@ -235,33 +231,12 @@ impl Sidebar {
         cx.notify();
     }
 
-    /// Whether the right-click menu of row `key` is open.
-    pub(crate) fn row_menu_is_open(&self, key: &str) -> bool {
-        self.row_menu_open.borrow().as_deref() == Some(key)
-    }
-
-    /// A right-click menu builder for row `key` that marks the row's menu
-    /// open until the menu is dismissed (see `row_menu_open`).
+    /// A row's right-click menu builder.
     fn row_menu(
         &self,
-        key: SharedString,
         entries: Vec<menus::MenuEntry>,
-        cx: &Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-        let (open, this) = (self.row_menu_open.clone(), cx.entity().downgrade());
-        move |m, w, cx| {
-            *open.borrow_mut() = Some(key.clone());
-            let _ = this.update(cx, |_, cx| cx.notify());
-            let (open, this, key) = (open.clone(), this.clone(), key.clone());
-            cx.subscribe_self(move |_, _: &DismissEvent, cx| {
-                if open.borrow().as_ref() == Some(&key) {
-                    *open.borrow_mut() = None;
-                }
-                let _ = this.update(cx, |_, cx| cx.notify());
-            })
-            .detach();
-            menus::build(&entries, 224., m, w, cx)
-        }
+        move |m, w, cx| menus::build(&entries, 224., m, w, cx)
     }
 
     // ── Drag to reorder ─────────────────────────────────────────────────
@@ -527,7 +502,6 @@ impl Sidebar {
                     .text_color(p.soft)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover).text_color(body))
-                    .tooltip(tooltip("Settings (⌘,)"))
                     .on_click(move |_, _, cx| {
                         layout.update(cx, |l, cx| l.set_settings(Some(SettingsPage::General), cx))
                     })
@@ -607,9 +581,6 @@ impl Sidebar {
                 .gap(px(8.))
                 .px(px(8.))
                 // Not over its open "…" menu.
-                .when(!menu_open, |d| {
-                    d.tooltip(tooltip("Click to collapse, drag to reorder"))
-                })
                 .on_click(move |_, _, cx| {
                     if let Some(s) = AppState::try_store(cx) {
                         s.update(cx, |s, cx| s.toggle_host_collapsed(&h_click, cx));
@@ -623,12 +594,15 @@ impl Sidebar {
                         .truncate()
                         .text_size(kit::theme::text::SM)
                         .text_color(p.quiet)
-                        .tooltip(tooltip(host_id.clone()))
                         .child(host.label.clone()),
                 )
                 .child(
                     div()
                         .id(SharedString::from(format!("host-dot:{host_id}")))
+                        .debug_selector({
+                            let s = format!("host-dot:{host_id}");
+                            move || s
+                        })
                         .flex_none()
                         .tooltip(tooltip(state_label))
                         .child(host_state_dot(host, cx)),
@@ -941,11 +915,6 @@ fn other_projects_row(host_id: &str, count: usize, open: bool, cx: &App) -> Stat
         .text_color(p.quiet)
         .cursor_pointer()
         .hover(move |s| s.bg(hover).text_color(body))
-        .tooltip(tooltip(if open {
-            "Hide projects without recent activity"
-        } else {
-            "Show projects without recent activity"
-        }))
         .on_click(move |_, _, cx| {
             if let Some(s) = AppState::try_store(cx) {
                 s.update(cx, |s, cx| s.toggle_other_projects(&h, cx));

@@ -175,6 +175,9 @@ pub struct PrefValues {
     pub pinned_forwards: BTreeMap<String, Vec<PinnedForward>>,
     /// By `wsKey(host, worktree)`.
     pub expanded_dirs: BTreeMap<String, Vec<String>>,
+    /// Browser tabs to reopen at launch: their URLs in tab order, by
+    /// `wsKey(host, worktree)` (Civet-only; `Store::restore_browser_tabs`).
+    pub browser_tabs: BTreeMap<String, Vec<String>>,
     pub show_ignored_files: bool,
     pub paste_as_file_tip_shown: bool,
     pub show_host_stats: bool,
@@ -219,6 +222,7 @@ impl Default for PrefValues {
             right_tab: RightTab::Branch,
             pinned_forwards: BTreeMap::new(),
             expanded_dirs: BTreeMap::new(),
+            browser_tabs: BTreeMap::new(),
             show_ignored_files: false,
             paste_as_file_tip_shown: false,
             show_host_stats: true,
@@ -289,6 +293,7 @@ impl PrefValues {
             right_tab: self.right_tab,
             pinned_forwards: self.pinned_forwards.clone(),
             expanded_dirs: self.expanded_dirs.clone(),
+            browser_tabs: self.browser_tabs.clone(),
             extra: self.extra.clone(),
             ..Self::default()
         }

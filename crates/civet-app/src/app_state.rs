@@ -93,14 +93,17 @@ impl AppState {
     ) -> Self {
         let layout = cx.new(|cx| Layout::new(prefs.clone(), window_width, cx));
         let toaster = Toaster::new(cx);
-        let store = cx.new(|_| {
-            Store::new(
+        let store = cx.new(|cx| {
+            let mut s = Store::new(
                 client.clone(),
                 prefs.clone(),
                 saved_hosts.clone(),
                 layout.clone(),
                 toaster.clone(),
-            )
+            );
+            // Before anything can save over them.
+            s.restore_browser_tabs(cx);
+            s
         });
         let files = Files::new_entity(
             std::rc::Rc::new(client.clone()),
