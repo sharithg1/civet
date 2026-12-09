@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The hardened runtime blocks the microphone and the camera without
+	     these. Only a page in a browser tab on a dev server (a loopback
+	     origin) is granted them (views/browser.rs, logic/browser.rs
+	     media_decision), and macOS asks the user first (Info.plist's usage
+	     descriptions). -->
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+	<key>com.apple.security.device.camera</key>
+	<true/>
+</dict>
+</plist>

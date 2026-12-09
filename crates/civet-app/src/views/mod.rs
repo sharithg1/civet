@@ -9,6 +9,7 @@
 
 pub mod about;
 pub mod branch_tab;
+pub mod browser;
 pub mod changes_tab;
 pub mod chrome;
 pub mod cleanup_worktrees_dialog;
@@ -47,6 +48,8 @@ pub mod worktree_template_editor;
 
 pub use root::RootView;
 
+#[cfg(test)]
+mod browser_tests;
 #[cfg(test)]
 mod files_tests;
 #[cfg(test)]

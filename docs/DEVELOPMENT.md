@@ -175,6 +175,8 @@ CIVET_STATE_DIR=$S/state CIVET_WEBKIT_DIR=$S/webkit CIVET_DEV_BACKGROUND=1 \
 | `CIVET_DEV_STATS=1` | | Logs frame / input latency percentiles every 5 s. |
 | `CIVET_NO_UPDATE_CHECK=1` | | No periodic update checks (debug builds never run them; their manual check needs `CIVET_UPDATE_ENDPOINT`). |
 | `CIVET_LOG` | | `tracing` filter (default `info`), to stderr and `<state>/logs/civet-desktop.log`. |
+| `CIVET_BROWSER_URL` | | What ⇧⌘O's browser tab opens (default `http://localhost:3000`). |
+| `CIVET_BROWSER_PERSIST=1` | | Browser tabs keep cookies and storage across launches in a dev run too (by default a dev run, background or with `CIVET_STATE_DIR`, keeps them in memory). The store is keyed off the state dir, so it is never the installed app's. |
 
 `scripts/gpui-dev-fixtures.sh SCRATCH` sets up a scratch state dir with a
 local `civetd`, a git repo with worktrees and uncommitted changes, a shell

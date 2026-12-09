@@ -502,10 +502,11 @@ impl Sidebar {
             .and_then(|r| r.repo.default_branch.clone());
         let active_tab = store.workspaces.get(&key).and_then(|w| w.active_tab);
         let seen = store.seen.get(&key).copied();
-        // File tabs stay in the title bar only: the sidebar lists sessions.
+        // File and browser tabs stay in the title bar only: the sidebar
+        // lists sessions.
         let tabs: Vec<_> = worktree_tabs(store, &host_id, &wt.id.0)
             .into_iter()
-            .filter(|t| t.file.is_none())
+            .filter(|t| t.file.is_none() && !t.browser)
             .collect();
         let panes = store.panes_of_worktree(&host_id, &wt.id.0);
         let dot = worktree_dot(panes.iter().copied(), connected, unread);

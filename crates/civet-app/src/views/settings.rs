@@ -253,7 +253,7 @@ const SECTIONS: [Section; 5] = [
 ];
 
 /// The Keyboard page (`KEYS`).
-pub const KEYS: [(&str, &str); 16] = [
+pub const KEYS: [(&str, &str); 18] = [
     ("⌘K", "Switch worktree"),
     (
         "⇧⌘B",
@@ -273,6 +273,11 @@ pub const KEYS: [(&str, &str); 16] = [
     ("⌘,", "Settings"),
     ("⇧⌘T", "Color theme"),
     ("⌘C / ⌘A", "Copy selection / select all in a terminal"),
+    ("⇧⌘O", "New browser tab"),
+    (
+        "⌘L / ⌘R / ⌘[ / ⌘]",
+        "Browser tab: URL bar / reload / back / forward",
+    ),
 ];
 
 const HOSTS_TITLE: &str = "Machines running civetd. Closing Civet detaches; sessions keep running";
@@ -1081,6 +1086,7 @@ impl SettingsView {
                 let store = state.store.clone();
                 let layout = state.layout.clone();
                 let (i1, i2, i3, i4) = (id.clone(), id.clone(), id.clone(), id.clone());
+                let (i5, label) = (id.clone(), h.label.clone());
                 let (s1, s2, s3) = (store.clone(), store.clone(), store);
                 div()
                     .flex()
@@ -1161,6 +1167,18 @@ impl SettingsView {
                                     cx,
                                 )
                             })
+                        }),
+                    )
+                    .child(
+                        // Its browser tabs' cookies and storage (a login).
+                        settings_button(
+                            format!("host-clear-browser-{id}"),
+                            "Clear browser data",
+                            false,
+                            &p,
+                        )
+                        .on_click(move |_, _, cx| {
+                            super::browser::clear_host_browser_data(&i5, &label, cx)
                         }),
                     )
                     .child(

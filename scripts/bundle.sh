@@ -211,9 +211,10 @@ fi
 xattr -cr "$app"
 
 # --- codesign / notarize -----------------------------------------------------
-# Hardened runtime, no entitlements: as the Tauri app was signed (the app and
-# civetd need none: no JIT, no third-party libraries, no DYLD_* variables needed;
-# see docs/RELEASING.md). Only Mach-O is code: the Linux daemons in
+# Hardened runtime. The app's only entitlements (bundle/Civet.entitlements) are
+# the microphone and the camera, for getUserMedia in a browser tab on a dev
+# server; civetd needs none (no JIT, no third-party libraries, no DYLD_*
+# variables needed; see docs/RELEASING.md). Only Mach-O is code: the Linux daemons in
 # Resources/civet-dist are plain resources, hashed into the app's seal. The
 # Mac daemons are Mach-O, so notarization needs them signed too, before the
 # app (inside-out): one without a Developer ID signature (ad-hoc or unsigned:
@@ -265,8 +266,14 @@ if [ "$identity" = - ]; then
 else
     step "codesign (Developer ID)"
 fi
-retry 3 10 codesign "${sign_flags[@]}" --sign "$identity" "$app"
+entitlements=crates/civet-app/bundle/Civet.entitlements
+plutil -lint -s "$entitlements"
+retry 3 10 codesign "${sign_flags[@]}" --entitlements "$entitlements" --sign "$identity" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
+# Read back: a seal without them would make macOS refuse the microphone.
+signed_entitlements=$(codesign -d --entitlements - "$app" 2>/dev/null || true)
+grep -q 'com.apple.security.device.audio-input' <<<"$signed_entitlements" ||
+    die "$app is signed without the audio-input entitlement"
 
 # Prints <key>'s string value from the JSON notarytool printed (stdin), or
 # nothing. The whole input is tried, then each line from the last, so stray

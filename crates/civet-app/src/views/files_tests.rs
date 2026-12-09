@@ -175,7 +175,7 @@ fn active_file(state: &AppState, vcx: &mut VisualTestContext) -> Option<(String,
         let s = state.store.read(cx);
         match s.workspaces.get(&ws_key(H, W))?.active()? {
             Tab::File(f) => Some((f.path.clone(), f.preview)),
-            Tab::Panes(_) => None,
+            Tab::Panes(_) | Tab::Browser(_) => None,
         }
     })
 }
@@ -579,6 +579,141 @@ fn ports_forward_and_stop(cx: &mut TestAppContext) {
     report(vcx);
     assert!(vcx.debug_bounds("fwd-3000-stop").is_none());
     assert!(vcx.debug_bounds("port-3000-forward").is_some());
+}
+
+#[gpui::test]
+fn ports_open_in_a_civet_tab_on_the_same_port(cx: &mut TestAppContext) {
+    let (state, _fs, fake) = env(cx, vec![port(3000, Some(W))]);
+    let (_panel, vcx) = open_panel(cx);
+    vcx.update(|_, cx| {
+        state
+            .layout
+            .update(cx, |l, cx| l.set_right_tab(RightTab::Ports, cx))
+    });
+    draw(vcx);
+    click(vcx, "port-3000-civet");
+    draw(vcx);
+    assert_eq!(fake.0.borrow().forward_calls, [(3000, Some(3000))]);
+    let browser = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            let store = state.store.read(cx);
+            store
+                .active_workspace()
+                .and_then(|w| w.active())
+                .and_then(|t| t.as_browser())
+                .map(|b| b.url.clone())
+        })
+    };
+    assert_eq!(browser(vcx).as_deref(), Some("http://localhost:3000/"));
+}
+
+#[gpui::test]
+fn terminal_links_to_dev_servers_open_in_a_civet_tab(cx: &mut TestAppContext) {
+    let (state, _fs, fake) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    let ws = vcx.update(|_, cx| root.read(cx).workspace().clone());
+    // As the pane event handler does: nothing kept (a forward in flight
+    // must still open its tab).
+    let click = |url: &str, vcx: &mut VisualTestContext| {
+        let opened = vcx.update(|_, cx| {
+            ws.update(cx, |w, cx| {
+                w.open_url_in_civet(H, civet_proto::PaneId(1), url, cx)
+            })
+        });
+        draw(vcx);
+        opened
+    };
+    let browser_tabs = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            state
+                .store
+                .read(cx)
+                .browser_tabs()
+                .map(|b| (b.id, b.url.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    // Not a dev server: the system browser's.
+    assert!(!click("https://example.com/docs", vcx));
+    assert!(browser_tabs(vcx).is_empty());
+    // A server printing its wildcard address: forwarded to the same port,
+    // opened on localhost.
+    assert!(click("http://0.0.0.0:3000/", vcx));
+    assert_eq!(fake.0.borrow().forward_calls, [(3000, Some(3000))]);
+    let tabs = browser_tabs(vcx);
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].1, "http://localhost:3000/");
+    // The core reports the forward; another link on that origin reuses the
+    // tab (sent to the link) and the forward.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.on_forwards(
+                ForwardsEvent {
+                    host_id: H.into(),
+                    forwards: vec![crate::models::ports::tests::fwd(3000, 3000)],
+                },
+                cx,
+            )
+        })
+    });
+    assert!(click("http://localhost:3000/login/callback", vcx));
+    assert_eq!(fake.0.borrow().forward_calls.len(), 1);
+    let now = browser_tabs(vcx);
+    assert_eq!(now.len(), 1);
+    assert_eq!(
+        now[0],
+        (tabs[0].0, "http://localhost:3000/login/callback".into())
+    );
+    // Another port: a second tab.
+    assert!(click("http://127.0.0.1:5173", vcx));
+    assert_eq!(browser_tabs(vcx).len(), 2);
+    // IPv6 loopback: the forward listens on 127.0.0.1, so the tab loads
+    // localhost.
+    assert!(click("http://[::1]:8080/x", vcx));
+    assert_eq!(
+        fake.0.borrow().forward_calls.last(),
+        Some(&(8080, Some(8080)))
+    );
+    assert_eq!(
+        browser_tabs(vcx).last().map(|t| t.1.as_str()),
+        Some("http://localhost:8080/x")
+    );
+}
+
+#[gpui::test]
+fn a_restored_tab_forwards_its_port_before_it_loads(cx: &mut TestAppContext) {
+    let (state, _fs, fake) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    let ws = vcx.update(|_, cx| root.read(cx).workspace().clone());
+    // Kept by the last launch; forwards don't outlive the app.
+    let key = ws_key(H, W);
+    let tab = vcx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.browser_tabs
+                    .insert(key.clone(), vec!["http://localhost:3000/inbox#/a".into()]);
+            })
+        });
+        state.store.update(cx, |s, cx| {
+            s.restore_browser_tabs(cx);
+            s.browser_tabs().next().map(|b| b.id).unwrap()
+        })
+    });
+    draw(vcx);
+    assert!(fake.0.borrow().forward_calls.is_empty(), "not shown yet");
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.activate_tab(&key, tab, cx))
+    });
+    draw(vcx);
+    assert_eq!(fake.0.borrow().forward_calls, [(3000, Some(3000))]);
+    vcx.update(|_, cx| {
+        let page = ws.read(cx).browser_view(tab).cloned().expect("loaded");
+        assert_eq!(page.read(cx).url(), "http://localhost:3000/inbox#/a");
+        let store = state.store.read(cx);
+        assert!(!store.browser_tabs().any(|b| b.needs_forward));
+    });
 }
 
 /// A hidden window draws no frames, so a listing that only started from

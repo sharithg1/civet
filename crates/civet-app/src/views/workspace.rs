@@ -5,7 +5,7 @@
 //! and re-attaching replays a Full. While the worktree is being removed its
 //! panes are inert under a "Removing this worktree…" veil.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use civet_proto::PaneId;
@@ -17,6 +17,7 @@ use gpui::{
 use gpui_component::Sizable as _;
 use gpui_component::spinner::Spinner;
 
+use super::browser::{BrowserEvent, BrowserView};
 use super::chrome::kbd;
 use super::connection_banner::connection_banner;
 use super::diff_tab::DiffTab;
@@ -32,7 +33,7 @@ use kit::toasts::NewToast;
 use crate::app_state::AppState;
 use crate::logic::pane_tree::SplitDirection;
 use crate::models::prefs::RightTab;
-use crate::models::store::{FileTab, Store, Tab, TabId, ws_key};
+use crate::models::store::{BrowserTab, FileTab, Store, Tab, TabId, ws_key};
 use crate::terminal::TerminalPane;
 use crate::terminal::events::{
     OpenFileIn, TerminalEvent, ToastKind as TerminalToastKind, paste_as_file_tip,
@@ -59,6 +60,18 @@ pub struct WorkspaceView {
     diff_tab: Option<Entity<DiffTab>>,
     /// The host stats page (shown over the tab while open).
     stats: Entity<StatsView>,
+    /// Every browser tab's page, kept while its tab exists: only the shown
+    /// one is painted, which hides the others' web views (and keeps their
+    /// pages loaded).
+    browsers: HashMap<TabId, Entity<BrowserView>>,
+    /// Each page's [`BrowserEvent`]s, into the store.
+    browser_subs: HashMap<TabId, Subscription>,
+    /// The browser tab shown at the last sync (a newly shown one gets the
+    /// keys; one going away gives them back).
+    shown_browser: Option<TabId>,
+    /// Restored browser tabs whose port is being forwarded again (their
+    /// page waits for it).
+    forwarding: HashSet<TabId>,
     _subs: Vec<Subscription>,
 }
 
@@ -96,6 +109,10 @@ impl WorkspaceView {
             file_view: None,
             diff_tab: None,
             stats: cx.new(StatsView::new),
+            browsers: HashMap::new(),
+            browser_subs: HashMap::new(),
+            shown_browser: None,
+            forwarding: HashSet::new(),
             _subs: subs,
         }
     }
@@ -120,6 +137,7 @@ impl WorkspaceView {
     /// panes when it is a pane tab (and the stats page is closed), none
     /// otherwise; focus follows the store's focused pane.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_browsers(window, cx);
         self.sync_file_view(window, cx);
         self.sync_diff_tab(cx);
         let store = self.store.read(cx);
@@ -153,6 +171,103 @@ impl WorkspaceView {
             let handle = view.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
             self.focused = Some(want);
+        }
+    }
+
+    /// Makes a [`BrowserView`] for the shown browser tab (once), drops those
+    /// of closed tabs, and moves the keys: into a page as its tab shows, out
+    /// of one as it hides.
+    fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let stats = AppState::global(cx).layout.read(cx).stats_open;
+        let tabs: HashMap<TabId, (String, BrowserTab)> = store
+            .browser_tabs_by_host()
+            .map(|(h, t)| (t.id, (h.to_owned(), t.clone())))
+            .collect();
+        let shown = store.shown_browser_tab(stats).cloned();
+        let connected = shown
+            .as_ref()
+            .and_then(|t| tabs.get(&t.id))
+            .is_some_and(|(h, _)| store.is_connected(h));
+        self.browsers.retain(|id, _| tabs.contains_key(id));
+        self.browser_subs.retain(|id, _| tabs.contains_key(id));
+        // A tab sent somewhere else (a terminal link, the Ports tab).
+        for (id, view) in self.browsers.clone() {
+            if let Some((_, tab)) = tabs.get(&id)
+                && view.read(cx).load_seq() != tab.load_seq
+            {
+                view.update(cx, |v, cx| v.sync_tab(tab, window, cx));
+            }
+        }
+        // A restored tab on a remote host's dev server: forward its port
+        // again (once the host is connected) before the page loads.
+        if let Some(tab) = shown.as_ref().filter(|t| t.needs_forward)
+            && !self.forwarding.contains(&tab.id)
+            && let Some((host, _)) = tabs.get(&tab.id)
+            && connected
+        {
+            let id = tab.id;
+            self.forwarding.insert(id);
+            let ports = AppState::global(cx).ports.clone();
+            let reach = ports.update(cx, |p, cx| p.reach(host, &tab.url, cx));
+            cx.spawn(async move |this, cx| {
+                // Failed: a toast said why; the page shows its error.
+                let _ = reach.await;
+                let _ = this.update(cx, |w, cx| {
+                    w.forwarding.remove(&id);
+                    w.store.update(cx, |s, cx| s.browser_tab_forwarded(id, cx));
+                });
+            })
+            .detach();
+        }
+        if let Some(tab) = shown.as_ref().filter(|t| !t.needs_forward)
+            && !self.browsers.contains_key(&tab.id)
+        {
+            let host = tabs.get(&tab.id).map_or("", |(h, _)| h.as_str());
+            let view = cx.new(|cx| BrowserView::new(tab, host, window, cx));
+            let store = self.store.clone();
+            let id = tab.id;
+            // The tab strip follows the page's URL and title.
+            let sub = cx.subscribe(&view, move |_, _, e: &BrowserEvent, cx| {
+                store.update(cx, |s, cx| match e {
+                    BrowserEvent::PageChanged { url, title } => {
+                        s.set_browser_page(id, url.clone(), title.clone(), cx)
+                    }
+                    BrowserEvent::OpenTab(url) => {
+                        s.open_browser_tab_beside(id, url, cx);
+                    }
+                });
+            });
+            self.browser_subs.insert(tab.id, sub);
+            self.browsers.insert(tab.id, view);
+        }
+        let shown = shown.map(|t| t.id);
+        if shown == self.shown_browser {
+            return;
+        }
+        let left = self.shown_browser.and_then(|id| self.browsers.get(&id));
+        if left.is_some_and(|b| b.read(cx).contains_focused(window, cx)) {
+            // The root takes it back (its render focuses itself when
+            // nothing is focused); a pane tab's sync focuses its pane.
+            window.blur(cx);
+        }
+        if let Some(b) = shown.and_then(|id| self.browsers.get(&id)).cloned() {
+            b.update(cx, |b, cx| b.focus_page(window, cx));
+        }
+        self.shown_browser = shown;
+    }
+
+    /// The page of a browser tab, while its tab exists and has been shown.
+    pub fn browser_view(&self, tab: TabId) -> Option<&Entity<BrowserView>> {
+        self.browsers.get(&tab)
+    }
+
+    /// Takes the keys back from a web page (to its tab's own handle), when
+    /// one has them: a dialog is opening over it.
+    pub fn release_browser_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.browsers.values().cloned().collect();
+        for b in views {
+            b.update(cx, |b, cx| b.release_page_focus(window, cx));
         }
     }
 
@@ -236,6 +351,44 @@ impl WorkspaceView {
         }
     }
 
+    /// A ⌘-clicked link to a dev server (`http(s)://localhost:*`,
+    /// `127.0.0.1`, `0.0.0.0`) in pane `pane` of `host`: opened in a browser
+    /// tab of the pane's worktree, on a remote host through a forward of the
+    /// same port (`Ports::open_in_civet`, which reuses a tab on the same
+    /// origin). None (the system browser's) for any other URL.
+    pub fn open_url_in_civet(
+        &mut self,
+        host: &str,
+        pane: PaneId,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !crate::logic::browser::opens_in_civet(url) {
+            return false;
+        }
+        let store = self.store.read(cx);
+        let worktree = store
+            .pane(host, pane)
+            .and_then(|p| p.info.worktree.as_ref())
+            .map(|w| w.0.clone())
+            .or_else(|| {
+                store
+                    .active
+                    .as_ref()
+                    .filter(|a| a.host_id == host)
+                    .map(|a| a.worktree.clone())
+            });
+        let Some(worktree) = worktree else {
+            return false;
+        };
+        let ports = AppState::global(cx).ports.clone();
+        // Detached: dropping it would cancel a forward in flight.
+        ports
+            .update(cx, |p, cx| p.open_in_civet(host, &worktree, url, cx))
+            .detach();
+        true
+    }
+
     /// What a pane asks of the workspace (`TerminalEvent`).
     fn on_pane_event(
         &mut self,
@@ -248,6 +401,9 @@ impl WorkspaceView {
         let state = AppState::global(cx).clone();
         match event {
             TerminalEvent::OpenUrl(url) => {
+                if self.open_url_in_civet(host, pane, url, cx) {
+                    return;
+                }
                 let url = url.clone();
                 let toaster = state.toaster.clone();
                 let open = state
@@ -451,6 +607,29 @@ impl WorkspaceView {
                     .clone()
                     .map_or_else(|| div().into_any_element(), |t| t.into_any_element())
             }
+            // Made by `sync_browsers`; the only one painted.
+            Some(Tab::Browser(b)) => match self.browsers.get(&b.id) {
+                Some(v) => v.clone().into_any_element(),
+                // Restored, its port not forwarded yet.
+                None if b.needs_forward => {
+                    let port = crate::logic::browser::parse_web_url(&b.url).map(|u| u.port);
+                    div()
+                        .id("browser-forwarding")
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(p.dim)
+                        .child(match port {
+                            Some(n) => {
+                                format!("Forwarding port {n} from {}…", store.host_label(host))
+                            }
+                            None => "Forwarding…".to_owned(),
+                        })
+                        .into_any_element()
+                }
+                None => div().into_any_element(),
+            },
             None => {
                 let hint = div()
                     .flex()
@@ -540,6 +719,16 @@ impl Render for WorkspaceView {
                 .child(self.empty_state("Select a worktree", hint, None, cx))
                 .into_any_element();
         };
+        if tracing::enabled!(tracing::Level::DEBUG) && !self.browsers.is_empty() {
+            // Where AppKit put each web view once this frame is drawn (the
+            // offscreen screenshots can't show them).
+            let views: Vec<_> = self.browsers.iter().map(|(t, v)| (*t, v.clone())).collect();
+            window.on_next_frame(move |_, cx| {
+                for (tab, v) in &views {
+                    tracing::debug!(%tab, "browser: {}", v.read(cx).debug_state());
+                }
+            });
+        }
         let key = ws_key(&active.host_id, &active.worktree);
         let removing = self.store.read(cx).removing.contains(&key);
         let banner = connection_banner(self.store.read(cx), &active.host_id, cx);

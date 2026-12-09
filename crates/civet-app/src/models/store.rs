@@ -132,10 +132,54 @@ pub struct FileTab {
     pub preview: bool,
 }
 
+/// A web page in an embedded browser (`views::browser`). Only the app
+/// knows of it: no daemon state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowserTab {
+    pub id: TabId,
+    /// The URL the tab was last asked to load (opened with, or sent to by
+    /// [`Store::navigate_browser_tab`]); the page may have moved on since.
+    pub url: String,
+    /// Bumped with each load request after the first: the tab's view loads
+    /// `url` again when it changes.
+    pub load_seq: u64,
+    /// What the page shows now (its view reports it), if it has loaded.
+    pub page_url: Option<String>,
+    /// The page's title, if it has one.
+    pub title: Option<String>,
+    /// Restored at launch on a remote host's loopback URL: its port is
+    /// forwarded again (`Ports::reach`) before the page loads.
+    pub needs_forward: bool,
+}
+
+impl BrowserTab {
+    pub fn new(id: TabId, url: &str) -> Self {
+        Self {
+            id,
+            url: url.to_owned(),
+            load_seq: 0,
+            page_url: None,
+            title: None,
+            needs_forward: false,
+        }
+    }
+
+    /// The page's URL, else the requested one.
+    pub fn current_url(&self) -> &str {
+        self.page_url.as_deref().unwrap_or(&self.url)
+    }
+
+    /// The tab strip's label: the page title, else host:port.
+    pub fn label(&self) -> String {
+        crate::logic::browser::tab_title(self.title.as_deref(), self.current_url())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tab {
     Panes(PaneTab),
     File(FileTab),
+    Browser(BrowserTab),
 }
 
 impl Tab {
@@ -143,28 +187,36 @@ impl Tab {
         match self {
             Tab::Panes(t) => t.id,
             Tab::File(t) => t.id,
+            Tab::Browser(t) => t.id,
         }
     }
 
-    /// `tabPanes`: the panes of a tab (none for a file tab).
+    /// `tabPanes`: the panes of a tab (none for a file or browser tab).
     pub fn panes(&self) -> Vec<PaneId> {
         match self {
             Tab::Panes(t) => t.root.leaves(),
-            Tab::File(_) => Vec::new(),
+            Tab::File(_) | Tab::Browser(_) => Vec::new(),
         }
     }
 
     pub fn as_panes(&self) -> Option<&PaneTab> {
         match self {
             Tab::Panes(t) => Some(t),
-            Tab::File(_) => None,
+            _ => None,
         }
     }
 
     pub fn as_file(&self) -> Option<&FileTab> {
         match self {
             Tab::File(t) => Some(t),
-            Tab::Panes(_) => None,
+            _ => None,
+        }
+    }
+
+    pub fn as_browser(&self) -> Option<&BrowserTab> {
+        match self {
+            Tab::Browser(t) => Some(t),
+            _ => None,
         }
     }
 }
@@ -410,6 +462,33 @@ impl Store {
         Some((a.host_id.clone(), tab.focused))
     }
 
+    /// The browser tab to show: the active worktree's active tab, while the
+    /// stats view (which replaces the tab) is closed. Every other browser
+    /// tab's web view stays alive but unpainted, which hides it.
+    pub fn shown_browser_tab(&self, stats_open: bool) -> Option<&BrowserTab> {
+        if stats_open {
+            return None;
+        }
+        self.active_workspace()?.active()?.as_browser()
+    }
+
+    /// Every browser tab of every worktree (their web views live on while
+    /// hidden; the rest are dropped).
+    pub fn browser_tabs(&self) -> impl Iterator<Item = &BrowserTab> {
+        self.browser_tabs_by_host().map(|(_, t)| t)
+    }
+
+    /// [`Self::browser_tabs`] with the host each is on.
+    pub fn browser_tabs_by_host(&self) -> impl Iterator<Item = (&str, &BrowserTab)> {
+        self.workspaces.iter().flat_map(|(key, w)| {
+            let host = split_key(key).0;
+            w.tabs
+                .iter()
+                .filter_map(Tab::as_browser)
+                .map(move |t| (host, t))
+        })
+    }
+
     /// `isRemoving`: no new tabs or panes there.
     pub fn is_removing(&self, host_id: &str, worktree: &str) -> bool {
         self.removing.contains(&ws_key(host_id, worktree))
@@ -617,7 +696,74 @@ impl Store {
         if before != after && self.active_key().as_deref() == Some(key) {
             self.layout.update(cx, |l, cx| l.set_stats_open(false, cx));
         }
+        self.save_browser_tabs(cx);
         cx.notify();
+    }
+
+    /// Every worktree's browser tabs (their current URLs), as the prefs
+    /// keep them for the next launch.
+    pub fn browser_tab_urls(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        self.workspaces
+            .iter()
+            .filter_map(|(key, w)| {
+                let urls: Vec<String> = w
+                    .tabs
+                    .iter()
+                    .filter_map(Tab::as_browser)
+                    .map(|b| b.current_url().to_owned())
+                    .collect();
+                (!urls.is_empty()).then(|| (key.clone(), urls))
+            })
+            .collect()
+    }
+
+    /// Writes [`Self::browser_tab_urls`] to the prefs when it changed.
+    pub(crate) fn save_browser_tabs(&self, cx: &mut Context<Self>) {
+        let urls = self.browser_tab_urls();
+        if self.prefs.read(cx).get().browser_tabs != urls {
+            self.prefs
+                .update(cx, |p, cx| p.update(cx, |v| v.browser_tabs = urls));
+        }
+    }
+
+    /// At launch: the browser tabs the prefs kept, at the end of their
+    /// worktrees' tabs, not active (a pane tab is, once the host's panes
+    /// arrive). Their pages load when first shown; a remote host's dev
+    /// server after its port is forwarded again (forwards don't outlive
+    /// the app unless pinned).
+    pub fn restore_browser_tabs(&mut self, cx: &mut Context<Self>) {
+        let saved = self.prefs.read(cx).get().browser_tabs.clone();
+        for (key, urls) in saved {
+            let remote = !super::fileops::is_local_host(split_key(&key).0);
+            for url in urls {
+                let id = self.next_tab_id();
+                let mut tab = BrowserTab::new(id, &url);
+                tab.needs_forward = remote && crate::logic::browser::opens_in_civet(&url);
+                self.workspaces
+                    .entry(key.clone())
+                    .or_default()
+                    .tabs
+                    .push(Tab::Browser(tab));
+            }
+        }
+        cx.notify();
+    }
+
+    /// A restored browser tab's port is forwarded (or that failed, and a
+    /// toast said so): its page may load.
+    pub fn browser_tab_forwarded(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(key) = self.workspace_of_browser_tab(tab) else {
+            return;
+        };
+        self.update_workspace(
+            &key,
+            |w| {
+                if let Some(Tab::Browser(b)) = w.tabs.iter_mut().find(|t| t.id() == tab) {
+                    b.needs_forward = false;
+                }
+            },
+            cx,
+        );
     }
 
     /// Drops a pane from `panes` and from every tab of its host; tabs left
@@ -643,7 +789,7 @@ impl Store {
             let mut tabs = Vec::new();
             for t in &before {
                 match t {
-                    Tab::File(_) => tabs.push(t.clone()),
+                    Tab::File(_) | Tab::Browser(_) => tabs.push(t.clone()),
                     Tab::Panes(pt) => {
                         let Some(root) = crate::logic::pane_tree::remove_leaf(&pt.root, pane)
                         else {

@@ -48,6 +48,8 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     Lock,
     // kit's colour theme picker (its header).
     Palette,
+    // The browser tab's Reload button.
+    RotateCw,
     // The file tab's Save button.
     Save,
     Send,

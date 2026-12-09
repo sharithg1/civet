@@ -188,7 +188,9 @@ impl TitleBar {
                 .child(status_dot(dot, 6., cx))
                 .into_any_element();
         }
-        let glyph = if t.diff {
+        let glyph = if t.browser {
+            IconName::Globe
+        } else if t.diff {
             IconName::Diff
         } else if let Some(f) = &t.file {
             file_icon(f)
@@ -343,6 +345,7 @@ impl TitleBar {
                 let (h1, w1) = (host.clone(), wt.clone());
                 let (h2, w2) = (host.clone(), wt.clone());
                 let (h3, w3) = (host.clone(), wt.clone());
+                let (h4, w4) = (host.clone(), wt.clone());
                 menu.min_w(px(200.))
                     .item(menu_item("Claude Code", "⌥C").on_click(move |_, _, cx| {
                         let (h, w) = (h1.clone(), w1.clone());
@@ -359,6 +362,13 @@ impl TitleBar {
                     .item(menu_item("Terminal", "⌥T").on_click(move |_, _, cx| {
                         let (h, w) = (h3.clone(), w3.clone());
                         store_update(cx, |s, cx| s.new_terminal_tab(&h, &w, None, cx).detach());
+                    }))
+                    .item(menu_item("Browser", "⇧⌘O").on_click(move |_, _, cx| {
+                        let (h, w) = (h4.clone(), w4.clone());
+                        let url = super::browser::default_url();
+                        store_update(cx, |s, cx| {
+                            s.open_browser_tab(&h, &w, &url, cx);
+                        });
                     }))
                     .separator()
                     .item(menu_item("Split right", "⌘D").on_click(|_, window, cx| {
