@@ -296,10 +296,14 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         let d = e.drag(cx);
-        if d.host_id != host_id || d.section != section {
+        let y = e.event.position.y;
+        // Over this row only: unlike the hosts, a section's first / last
+        // row doesn't take the space beyond it (another section is there).
+        let over = y >= e.bounds.top() && y < e.bounds.bottom();
+        if d.host_id != host_id || d.section != section || !over {
             return;
         }
-        let Some(to) = insertion_index(e.event.position.y, e.bounds, i, n) else {
+        let Some(to) = insertion_index(y, e.bounds, i, n) else {
             return;
         };
         let at = (
@@ -851,28 +855,46 @@ impl Sidebar {
         section.into_any_element()
     }
 
-    /// One section's project rows (folder rows and project groups).
+    /// One section's project rows (folder rows and project groups). A
+    /// drag of this section's project that leaves them drops nothing.
     fn project_rows(
         &mut self,
-        mut list: Stateful<Div>,
+        list: Stateful<Div>,
         host: &HostView,
         section: Section,
         ids: &[String],
         folders: &HashMap<String, (bool, String)>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let h = host.host_id.clone();
+        let mut rows = div()
+            .id(SharedString::from(format!("section-rows:{h}:{section:?}")))
+            .on_drag_move(
+                cx.listener(move |this, e: &DragMoveEvent<RepoDrag>, _, cx| {
+                    let y = e.event.position.y;
+                    let outside = y < e.bounds.top() || y >= e.bounds.bottom();
+                    let ours = this
+                        .repo_drag
+                        .as_ref()
+                        .is_some_and(|(dh, ds, _)| *dh == h && *ds == section);
+                    if outside && ours {
+                        this.repo_drag = None;
+                        cx.notify();
+                    }
+                }),
+            );
         for (i, id) in ids.iter().enumerate() {
             let Some((folder, name)) = folders.get(id).cloned() else {
                 continue;
             };
             let slot = Slot { section, i, ids };
-            list = list.child(if folder {
+            rows = rows.child(if folder {
                 self.folder_row(host, id, &name, slot, cx)
             } else {
                 self.project_group(host, id, &name, slot, cx)
             });
         }
-        list
+        list.child(rows)
     }
 }
 

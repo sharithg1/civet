@@ -1269,3 +1269,78 @@ fn the_selected_project_is_in_recent(cx: &mut TestAppContext) {
         assert_eq!(sec.section_of("w"), Some(Section::Pinned));
     });
 }
+
+#[gpui::test]
+fn a_session_running_without_an_agent_hint_counts_as_working(cx: &mut TestAppContext) {
+    let state = working_set(cx);
+    // `claude` typed into a shell pane of t: its hooks report running.
+    state.store.update(cx, |s, cx| {
+        let mut p = pane(20);
+        p.info.worktree = Some(civet_proto::WorktreeId("tmain".into()));
+        p.info.status = civet_proto::AgentStatus::Running;
+        s.panes.get_mut("h").unwrap().insert(PaneId(20), p);
+        cx.notify();
+    });
+    cx.read(|cx| {
+        let store = state.store.read(cx);
+        let prefs = state.prefs.read(cx).get();
+        assert_eq!(store.project_activity("h", "t", prefs).working, 1);
+        assert_eq!(
+            store.project_sections("h", cx).section_of("t"),
+            Some(Section::Recent)
+        );
+    });
+}
+
+#[gpui::test]
+fn the_walk_reaches_folder_projects_in_other_projects(cx: &mut TestAppContext) {
+    let state = working_set(cx);
+    state.store.update(cx, |s, cx| {
+        s.repos
+            .get_mut("h")
+            .unwrap()
+            .push(repo("notes", RepoKind::Folder));
+        s.worktrees
+            .insert(wt_key("h", "notes"), vec![wt("notes-root", "notes", true)]);
+        s.toggle_other_projects("h", cx);
+    });
+    cx.read(|cx| {
+        let store = state.store.read(cx);
+        assert_eq!(
+            store.project_sections("h", cx).section_of("notes"),
+            Some(Section::Other)
+        );
+        // A folder is one row, drawn and reachable; git projects there
+        // start collapsed.
+        let walk: Vec<String> = store
+            .all_worktrees(true, cx)
+            .into_iter()
+            .map(|(_, w)| w.id.0)
+            .collect();
+        assert!(walk.contains(&"notes-root".to_owned()), "{walk:?}");
+        assert!(!walk.contains(&"tmain".to_owned()), "{walk:?}");
+    });
+}
+
+#[gpui::test]
+fn dragging_a_project_into_another_section_drops_nothing(cx: &mut TestAppContext) {
+    let state = working_set(cx);
+    let (_view, vcx) = open(cx);
+    // u (Recent) over w's top half (Pinned): no target there.
+    let u = bounds(vcx, "project-head:u").unwrap();
+    let w = bounds(vcx, "project-head:w").unwrap();
+    drag(vcx, u.center(), point(w.center().x, w.top() + px(4.)));
+    vcx.update(|_, cx| {
+        assert!(state.prefs.read(cx).get().repo_order.is_empty());
+        let sec = state.store.read(cx).project_sections("h", cx);
+        assert_eq!(sec.recent, ids(&["r", "s", "u"]));
+    });
+    // Within Recent it moves: u onto r's top half.
+    let u = bounds(vcx, "project-head:u").unwrap();
+    let r = bounds(vcx, "project-head:r").unwrap();
+    drag(vcx, u.center(), point(r.center().x, r.top() + px(4.)));
+    vcx.update(|_, cx| {
+        let sec = state.store.read(cx).project_sections("h", cx);
+        assert_eq!(sec.recent, ids(&["u", "r", "s"]));
+    });
+}

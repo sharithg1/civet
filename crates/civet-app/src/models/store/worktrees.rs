@@ -922,7 +922,15 @@ impl Store {
                 .collect();
             for (repo, section) in repos {
                 let k = wt_key(&host_id, &repo);
-                if visible_only && self.repo_collapsed_in(&host_id, &repo, section, prefs) {
+                // Folder projects and workspaces are single rows: never
+                // collapsed.
+                let single = self
+                    .repo(&host_id, &repo)
+                    .is_some_and(|r| is_folder_repo(Some(r)) || is_workspace_repo(Some(r)));
+                if visible_only
+                    && !single
+                    && self.repo_collapsed_in(&host_id, &repo, section, prefs)
+                {
                     continue;
                 }
                 for wt in self.worktrees.get(&k).into_iter().flatten() {

@@ -89,9 +89,9 @@ fn trailing_el(id: &str, t: &Trailing, now: u64, cx: &App) -> Option<AnyElement>
                     )
                 }),
             if *n == 1 {
-                "An agent is working".to_owned()
+                "1 session working".to_owned()
             } else {
-                format!("{n} agents are working")
+                format!("{n} sessions working")
             },
         ),
         Trailing::Ago(ms) => (

@@ -13,7 +13,7 @@ use crate::models::prefs::{PrefValues, SidebarTabs};
 impl Store {
     /// A project's activity: the newest stamp or session start over its
     /// worktrees, the agents working there now, and whether it holds the
-    /// selection.
+    /// selection. "Working" is any live pane the daemon reports running.
     pub fn project_activity(&self, host_id: &str, repo: &str, prefs: &PrefValues) -> Activity {
         let mut a = Activity {
             selected: self.active.as_ref().is_some_and(|s| {
@@ -38,7 +38,9 @@ impl Store {
             );
             for p in self.panes_of_worktree(host_id, &wt.id.0) {
                 a.touch(Some(p.created_at_ms).filter(|t| *t > 0));
-                if p.agent.is_some() && !p.exited && p.status == AgentStatus::Running {
+                // Not only spawned agents: one started in a shell has no
+                // `agent` hint, only its hooks' status.
+                if !p.exited && p.status == AgentStatus::Running {
                     a.working += 1;
                 }
             }

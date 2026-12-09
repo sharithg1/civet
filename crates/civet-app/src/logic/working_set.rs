@@ -37,7 +37,8 @@ pub enum Section {
 pub struct Activity {
     /// The newest interaction (ms): a saved stamp, or a session started.
     pub last: Option<u64>,
-    /// Agents working (running, not exited) in its worktrees now.
+    /// Sessions working (reported running, not exited) in its worktrees
+    /// now: agents, spawned or started in a shell.
     pub working: usize,
     /// It holds the selected worktree.
     pub selected: bool,
