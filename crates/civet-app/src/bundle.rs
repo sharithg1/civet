@@ -74,6 +74,32 @@ mod tests {
     }
 
     #[test]
+    fn may_ask_for_the_microphone_and_camera() {
+        // A browser tab's getUserMedia: macOS kills an app that uses a
+        // device without its usage description, and the hardened runtime
+        // blocks it without the entitlement.
+        let plist = include_str!("../bundle/Info.plist");
+        for key in ["NSMicrophoneUsageDescription", "NSCameraUsageDescription"] {
+            assert!(
+                plist.contains(&format!("<key>{key}</key>\n\t<string>")),
+                "Info.plist has {key}"
+            );
+        }
+        let ent = include_str!("../bundle/Civet.entitlements");
+        for key in [
+            "com.apple.security.device.audio-input",
+            "com.apple.security.device.camera",
+        ] {
+            assert!(
+                ent.contains(&format!("<key>{key}</key>\n\t<true/>")),
+                "{key} is granted"
+            );
+        }
+        let bundle = include_str!("../../../scripts/bundle.sh");
+        assert!(bundle.contains("--entitlements \"$entitlements\""));
+    }
+
+    #[test]
     fn keeps_the_tauri_apps_identity() {
         let plist = include_str!("../bundle/Info.plist");
         for (key, value) in [

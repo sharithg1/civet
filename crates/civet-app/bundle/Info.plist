@@ -32,8 +32,12 @@
 	<true/>
 	<key>LSUIElement</key>
 	<false/>
+	<key>NSCameraUsageDescription</key>
+	<string>A web page in a Civet browser tab (a dev server on localhost) wants to use the camera.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>A web page in a Civet browser tab (a dev server on localhost) wants to use the microphone.</string>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
 </dict>

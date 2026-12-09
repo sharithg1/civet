@@ -69,6 +69,13 @@
 //!   memory unless [`PERSIST_ENV`] is set, and even then under their own
 //!   UUID; before macOS 14 it is in memory too. Settings → Hosts → "Clear
 //!   browser data" empties a host's store ([`clear_host_browser_data`]).
+//! - Microphone / camera (`getUserMedia`): the `WKUIDelegate`
+//!   media-capture decision grants them to loopback origins (a dev server,
+//!   here or forwarded to the same port) and denies everything else
+//!   (`logic::browser::media_decision`); macOS then asks once for Civet
+//!   itself (`NSMicrophoneUsageDescription` / `NSCameraUsageDescription` in
+//!   `bundle/Info.plist`, and the hardened runtime's audio-input / camera
+//!   entitlements in `bundle/Civet.entitlements`).
 //! - `inspectable` for Safari's Web Inspector (macOS 13.3+).
 //!
 //! Opening one: ⇧⌘O ([`crate::actions::NewBrowserTab`]) on
@@ -525,11 +532,10 @@ impl BrowserView {
     /// The URL the bar shows when not being edited: the failed one on the
     /// error page, else the page's, else the one asked for.
     pub fn shown_url(&self) -> String {
-        self.error
-            .as_ref()
-            .and_then(|e| e.url.clone())
-            .or_else(|| self.page.url.clone())
-            .unwrap_or_else(|| self.url.clone())
+        match &self.error {
+            Some(e) => e.url.clone().unwrap_or_else(|| self.url.clone()),
+            None => self.page.url.clone().unwrap_or_else(|| self.url.clone()),
+        }
     }
 
     /// Sets the URL bar's text unless it is being edited.
@@ -545,7 +551,9 @@ impl BrowserView {
         match ev {
             WebEvent::Changed => {}
             WebEvent::Started => self.error = None,
-            WebEvent::Failed(f) => {
+            WebEvent::Failed(mut f) => {
+                // No failing URL from WebKit: the one we asked for.
+                f.url = f.url.or_else(|| Some(self.url.clone()));
                 if shows_error(&f) {
                     tracing::debug!(?f, "browser: load failed");
                     // The web view stops being painted: keep the keys on
@@ -848,12 +856,12 @@ mod platform {
         NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest, NSUUID,
     };
     use objc2_web_kit::{
-        WKNavigation, WKNavigationDelegate, WKUIDelegate, WKWebView, WKWebViewConfiguration,
-        WKWebsiteDataStore,
+        WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationDelegate, WKPermissionDecision,
+        WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
     };
 
     use super::WebEvent;
-    use crate::logic::browser::{DataStore, LoadFailure};
+    use crate::logic::browser::{DataStore, LoadFailure, MediaDecision, media_decision};
 
     thread_local! {
         /// Each host's WebKit data store, made once: an in-memory one then
@@ -1008,7 +1016,30 @@ mod platform {
             }
         }
 
-        unsafe impl WKUIDelegate for Delegate {}
+        unsafe impl WKUIDelegate for Delegate {
+            // getUserMedia (macOS 12+; before, WebKit's default applies):
+            // `logic::browser::media_decision`. macOS then asks the user
+            // once for Civet itself (Info.plist's usage descriptions).
+            #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+            fn media_capture(
+                &self,
+                _web: &WKWebView,
+                origin: &WKSecurityOrigin,
+                _frame: &WKFrameInfo,
+                kind: WKMediaCaptureType,
+                decision_handler: &block2::DynBlock<dyn Fn(WKPermissionDecision)>,
+            ) {
+                // SAFETY: getters on the main thread.
+                let (protocol, host) =
+                    unsafe { (origin.protocol().to_string(), origin.host().to_string()) };
+                let decision = media_decision(&protocol, &host);
+                tracing::info!(protocol, host, kind = kind.0, ?decision, "browser: media capture");
+                decision_handler.call((match decision {
+                    MediaDecision::Grant => WKPermissionDecision::Grant,
+                    MediaDecision::Deny => WKPermissionDecision::Deny,
+                },));
+            }
+        }
     );
 
     impl Delegate {
@@ -1027,10 +1058,18 @@ mod platform {
     /// An `NSError` from WebKit as a [`LoadFailure`].
     fn failure(error: &NSError) -> LoadFailure {
         let info = error.userInfo();
+        // WebKit sets the NSURL (`NSURLErrorFailingURLErrorKey`); the string
+        // form is often missing.
         let url = info
-            .objectForKey(&NSString::from_str("NSErrorFailingURLStringKey"))
-            .and_then(|o| o.downcast::<NSString>().ok())
-            .map(|s| s.to_string());
+            .objectForKey(&NSString::from_str("NSErrorFailingURLKey"))
+            .and_then(|o| o.downcast::<NSURL>().ok())
+            .and_then(|u| u.absoluteString())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                info.objectForKey(&NSString::from_str("NSErrorFailingURLStringKey"))
+                    .and_then(|o| o.downcast::<NSString>().ok())
+                    .map(|s| s.to_string())
+            });
         LoadFailure {
             url,
             domain: error.domain().to_string(),

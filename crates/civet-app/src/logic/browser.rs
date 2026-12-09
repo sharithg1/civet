@@ -325,6 +325,28 @@ pub fn data_store_id(state_dir: &str, host_id: &str) -> [u8; 16] {
     id
 }
 
+/// What a page asking for the microphone / camera (`getUserMedia`) gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaDecision {
+    /// Granted (macOS still asks the user once for Civet itself).
+    Grant,
+    Deny,
+}
+
+/// The media-capture decision for a requesting origin (`WKSecurityOrigin`'s
+/// protocol and host): granted to a loopback `http(s)` origin, which in a
+/// Civet tab is a dev server, on this Mac or a host's port forwarded to the
+/// same local port; denied to everything else (no prompt: the tab is for
+/// dev servers, and a stray page never gets the microphone).
+pub fn media_decision(protocol: &str, host: &str) -> MediaDecision {
+    let web = matches!(protocol.to_ascii_lowercase().as_str(), "http" | "https");
+    if web && is_loopback_host(host) {
+        MediaDecision::Grant
+    } else {
+        MediaDecision::Deny
+    }
+}
+
 /// `NSURLErrorDomain`.
 pub const URL_ERROR_DOMAIN: &str = "NSURLErrorDomain";
 /// `WebKitErrorDomain`.
@@ -599,6 +621,20 @@ mod tests {
         let opted = data_store(true, true, "/tmp/s/state", "h");
         assert!(opted.persistent);
         assert_eq!(opted.id, dev.id);
+    }
+
+    #[test]
+    fn only_dev_servers_get_the_microphone() {
+        use MediaDecision::*;
+        assert_eq!(media_decision("http", "localhost"), Grant);
+        assert_eq!(media_decision("https", "127.0.0.1"), Grant);
+        assert_eq!(media_decision("HTTP", "LOCALHOST"), Grant);
+        assert_eq!(media_decision("http", "::1"), Grant);
+        assert_eq!(media_decision("http", "app.localhost"), Grant);
+        assert_eq!(media_decision("https", "example.com"), Deny);
+        assert_eq!(media_decision("http", "10.0.0.5"), Deny);
+        assert_eq!(media_decision("file", "localhost"), Deny);
+        assert_eq!(media_decision("http", ""), Deny);
     }
 
     fn failure(domain: &str, code: i64) -> LoadFailure {

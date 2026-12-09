@@ -479,3 +479,40 @@ fn a_page_keeps_its_hosts_cookies(cx: &mut TestAppContext) {
     assert_eq!(a, super::browser::data_store_for("h"));
     assert_ne!(a.id, super::browser::data_store_for("g").id);
 }
+
+#[gpui::test]
+fn an_error_without_a_url_names_the_url_asked_for(cx: &mut TestAppContext) {
+    let (state, root, vcx) = open(cx);
+    vcx.simulate_keystrokes("cmd-shift-o");
+    let tab = active_tab(&state, vcx).unwrap().id();
+    let b = browser(&root, tab, vcx);
+    report(
+        &b,
+        super::browser::PageSnapshot {
+            url: Some("http://localhost:3000/".into()),
+            ..Default::default()
+        },
+        vcx,
+    );
+    vcx.simulate_keystrokes("cmd-l");
+    vcx.simulate_input("3001");
+    vcx.simulate_keystrokes("enter");
+    // WebKit's error often has no failing URL; the page still shows the
+    // last one.
+    vcx.update(|_, cx| {
+        b.read(cx).send_web_event(super::browser::WebEvent::Failed(
+            crate::logic::browser::LoadFailure {
+                url: None,
+                domain: crate::logic::browser::URL_ERROR_DOMAIN.into(),
+                code: -1004,
+                message: "Could not connect to the server.".into(),
+            },
+        ))
+    });
+    vcx.run_until_parked();
+    assert_eq!(url_bar_text(&b, vcx), "http://localhost:3001");
+    vcx.update(|_, cx| {
+        let e = b.read(cx).error().cloned().unwrap();
+        assert_eq!(e.url.as_deref(), Some("http://localhost:3001"));
+    });
+}
