@@ -304,7 +304,14 @@ impl WorkspaceView {
                 }
             }
             TerminalEvent::Focused => {
-                self.store.update(cx, |s, cx| s.focus_pane(host, pane, cx));
+                self.store.update(cx, |s, cx| {
+                    s.note_pane_interaction(host, pane, cx);
+                    s.focus_pane(host, pane, cx)
+                });
+            }
+            TerminalEvent::Input => {
+                self.store
+                    .update(cx, |s, cx| s.note_pane_interaction(host, pane, cx));
             }
             // The tab title comes from the daemon's PaneInfo; a closed pane
             // leaves through the daemon's events.

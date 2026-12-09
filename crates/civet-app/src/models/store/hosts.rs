@@ -157,10 +157,17 @@ impl Store {
                         );
                     }
                 });
+                // The first worktree the sidebar shows (not an interaction:
+                // the project doesn't become recent for it).
                 if s.active.is_none() {
-                    let first = s.worktrees_of(&host_id).first().map(|w| w.id.0.clone());
+                    let first = s
+                        .all_worktrees(true, cx)
+                        .into_iter()
+                        .find(|(h, _)| *h == host_id)
+                        .map(|(_, w)| w.id.0)
+                        .or_else(|| s.worktrees_of(&host_id).first().map(|w| w.id.0.clone()));
                     if let Some(first) = first {
-                        s.select_worktree(&host_id, &first, cx);
+                        s.show_worktree(&host_id, &first, cx);
                     }
                 }
             })

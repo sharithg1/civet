@@ -792,3 +792,18 @@ fn cmd_click_opens_a_link_while_the_program_reports_the_mouse(cx: &mut TestAppCo
     assert!(h.vcx.update(|_, cx| pane.read(cx).file_menu_open()));
     assert_eq!(sent_since(&h, n), "");
 }
+
+#[gpui::test]
+fn typing_reports_input_at_most_every_30_seconds(cx: &mut TestAppContext) {
+    let mut h = open_pane(cx);
+    h.show(b"$ ");
+    h.vcx.simulate_keystrokes("a b c");
+    assert_eq!(h.io.sent_text(), "abc");
+    let inputs = h
+        .events
+        .borrow()
+        .iter()
+        .filter(|e| **e == TerminalEvent::Input)
+        .count();
+    assert_eq!(inputs, 1, "throttled: the sidebar's stamp needs one");
+}

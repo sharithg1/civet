@@ -894,8 +894,10 @@ impl Store {
             .collect()
     }
 
-    /// `allWorktrees`: (host, worktree) in sidebar order; `visible_only`
-    /// skips collapsed hosts and repos and archived worktrees.
+    /// `allWorktrees`: (host, worktree) in sidebar order (floating
+    /// workspaces, then the projects by section); `visible_only` skips
+    /// collapsed hosts and repos, a closed "Other projects" group and
+    /// archived worktrees.
     pub fn all_worktrees(&self, visible_only: bool, cx: &gpui::App) -> Vec<(String, WorktreeInfo)> {
         let prefs = self.prefs.read(cx).get();
         let mut out = Vec::new();
@@ -903,8 +905,18 @@ impl Store {
             if visible_only && prefs.collapsed_hosts.contains_key(&host_id) {
                 continue;
             }
-            for r in self.sorted_repos(&host_id, cx) {
-                let k = wt_key(&host_id, &r.repo.id.0);
+            let workspaces = self
+                .sorted_repos(&host_id, cx)
+                .into_iter()
+                .filter(|r| is_workspace_repo(Some(r)))
+                .map(|r| r.repo.id.0.clone());
+            let sections = self.project_sections(&host_id, cx);
+            let other_open = !visible_only || self.other_projects_open(&host_id, cx);
+            let repos: Vec<String> = workspaces
+                .chain(sections.walk(other_open).cloned())
+                .collect();
+            for repo in repos {
+                let k = wt_key(&host_id, &repo);
                 if visible_only && prefs.collapsed_repos.contains_key(&k) {
                     continue;
                 }

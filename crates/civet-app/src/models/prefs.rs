@@ -144,6 +144,24 @@ pub struct PrefValues {
     pub collapsed_hosts: BTreeMap<String, bool>,
     /// By `wtKey(host, repo)`.
     pub collapsed_repos: BTreeMap<String, bool>,
+    /// Projects pinned to the top of their host, by `wtKey(host, repo)`.
+    #[serde(default)]
+    pub pinned_repos: BTreeMap<String, bool>,
+    /// Projects kept out of Pinned / Recent (still under "Other
+    /// projects"), by `wtKey(host, repo)`.
+    #[serde(default)]
+    pub hidden_repos: BTreeMap<String, bool>,
+    /// Hosts whose "Other projects" group is open (closed by default).
+    #[serde(default)]
+    pub open_other_projects: BTreeMap<String, bool>,
+    /// A project's override of which worktrees list their tabs (true: all,
+    /// false: none; else `sidebar_tabs`), by `wtKey(host, repo)`.
+    #[serde(default)]
+    pub repo_worktree_tabs: BTreeMap<String, bool>,
+    /// The last interaction (ms since the epoch) with a worktree, by
+    /// `wsKey(host, worktree)`: a selection, a pane focus, typing.
+    #[serde(default)]
+    pub worktree_activity: BTreeMap<String, u64>,
     pub sidebar_width: f64,
     pub right_panel_width: f64,
     pub sidebar_open: Option<bool>,
@@ -183,6 +201,11 @@ impl Default for PrefValues {
             repo_order: BTreeMap::new(),
             collapsed_hosts: BTreeMap::new(),
             collapsed_repos: BTreeMap::new(),
+            pinned_repos: BTreeMap::new(),
+            hidden_repos: BTreeMap::new(),
+            open_other_projects: BTreeMap::new(),
+            repo_worktree_tabs: BTreeMap::new(),
+            worktree_activity: BTreeMap::new(),
             sidebar_width: 260.,
             right_panel_width: 360.,
             sidebar_open: None,
@@ -247,6 +270,11 @@ impl PrefValues {
             repo_order: self.repo_order.clone(),
             collapsed_hosts: self.collapsed_hosts.clone(),
             collapsed_repos: self.collapsed_repos.clone(),
+            pinned_repos: self.pinned_repos.clone(),
+            hidden_repos: self.hidden_repos.clone(),
+            open_other_projects: self.open_other_projects.clone(),
+            repo_worktree_tabs: self.repo_worktree_tabs.clone(),
+            worktree_activity: self.worktree_activity.clone(),
             sidebar_open: self.sidebar_open,
             sidebar_width: self.sidebar_width,
             right_panel_width: self.right_panel_width,
@@ -480,6 +508,41 @@ mod tests {
         assert_eq!(again, p, "round-trips");
         assert_eq!(PrefValues::from_json("[1]"), PrefValues::default());
         assert_eq!(PrefValues::from_json("{nope"), PrefValues::default());
+    }
+
+    #[test]
+    fn the_working_set_prefs_load_from_old_files_and_round_trip() {
+        // A prefs file from before the working set: the new maps are empty.
+        let old = PrefValues::from_json(r#"{"collapsedRepos":{"h\u0000r":true}}"#);
+        assert!(old.pinned_repos.is_empty());
+        assert!(old.hidden_repos.is_empty());
+        assert!(old.open_other_projects.is_empty());
+        assert!(old.repo_worktree_tabs.is_empty());
+        assert!(old.worktree_activity.is_empty());
+        assert_eq!(old.collapsed_repos.len(), 1);
+        let p = PrefValues::from_json(
+            r#"{"pinnedRepos":{"h\u0000r":true},"hiddenRepos":{"h\u0000s":true},
+                "openOtherProjects":{"h":true},"repoWorktreeTabs":{"h\u0000r":false},
+                "worktreeActivity":{"h\u0000a":1700000000000,"bad":"x"}}"#,
+        );
+        assert_eq!(p.pinned_repos.get("h\0r"), Some(&true));
+        assert_eq!(p.hidden_repos.get("h\0s"), Some(&true));
+        assert_eq!(p.open_other_projects.get("h"), Some(&true));
+        assert_eq!(p.repo_worktree_tabs.get("h\0r"), Some(&false));
+        // A broken map keeps its default rather than failing the load.
+        assert!(p.worktree_activity.is_empty());
+        let json = p.to_json();
+        assert!(json.contains("\"pinnedRepos\""), "camelCase: {json}");
+        assert_eq!(PrefValues::from_json(&json), p, "round-trips");
+        // Reset keeps them (saved data, like the collapsed groups).
+        let mut q = p.clone();
+        q.worktree_activity.insert("h\0a".into(), 5);
+        let r = q.reset();
+        assert_eq!(r.pinned_repos, q.pinned_repos);
+        assert_eq!(r.hidden_repos, q.hidden_repos);
+        assert_eq!(r.open_other_projects, q.open_other_projects);
+        assert_eq!(r.repo_worktree_tabs, q.repo_worktree_tabs);
+        assert_eq!(r.worktree_activity, q.worktree_activity);
     }
 
     #[test]
