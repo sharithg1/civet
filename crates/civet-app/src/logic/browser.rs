@@ -267,6 +267,64 @@ pub fn same_page(a: &str, b: &str) -> bool {
     }
 }
 
+/// Where a host's browser tabs keep cookies and storage: one store per
+/// Civet host (so `localhost:3000` on two hosts doesn't share a login),
+/// named by a UUID ([`data_store_id`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DataStore {
+    /// The store's identifier (`WKWebsiteDataStore dataStoreForIdentifier:`).
+    pub id: [u8; 16],
+    /// Kept on disk across launches; else in memory for this run (still
+    /// shared by the host's tabs).
+    pub persistent: bool,
+}
+
+/// A host's store: persistent, except in a dev run (background mode or a
+/// scratch `$CIVET_STATE_DIR`), which never touches the real stores unless
+/// `persist_opt_in` (`$CIVET_BROWSER_PERSIST`); its identifier comes from
+/// the state dir anyway, so a dev run's store is never the installed app's.
+pub fn data_store(
+    dev_run: bool,
+    persist_opt_in: bool,
+    state_dir: &str,
+    host_id: &str,
+) -> DataStore {
+    DataStore {
+        id: data_store_id(state_dir, host_id),
+        persistent: !dev_run || persist_opt_in,
+    }
+}
+
+/// A stable UUID (version 8, RFC 9562) for a host's store under a state
+/// dir: FNV-1a (128-bit) of both, so it is the same on every launch and
+/// differs between hosts and between state dirs (`~/.civet`,
+/// `~/.civet-dev`, a scratch dir).
+pub fn data_store_id(state_dir: &str, host_id: &str) -> [u8; 16] {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut h = OFFSET;
+    for b in "civet-browser"
+        .bytes()
+        .chain([0])
+        .chain(state_dir.bytes())
+        .chain([0])
+        .chain(host_id.bytes())
+    {
+        h ^= u128::from(b);
+        h = h.wrapping_mul(PRIME);
+    }
+    let mut id = h.to_be_bytes();
+    // Version 8 (custom), variant 10.
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    // Never all zero (WebKit throws on a nil UUID); FNV can't produce
+    // that here, but be sure.
+    if id == [0; 16] {
+        id[15] = 1;
+    }
+    id
+}
+
 /// `NSURLErrorDomain`.
 pub const URL_ERROR_DOMAIN: &str = "NSURLErrorDomain";
 /// `WebKitErrorDomain`.
@@ -510,6 +568,37 @@ mod tests {
             "http://localhost:3000/?q=1",
             "http://localhost:3000/"
         ));
+    }
+
+    #[test]
+    fn each_host_and_state_dir_has_its_own_store() {
+        let a = data_store_id("/Users/me/.civet", "devbox");
+        assert_eq!(a, data_store_id("/Users/me/.civet", "devbox"), "stable");
+        assert_ne!(a, data_store_id("/Users/me/.civet", "local"));
+        assert_ne!(a, data_store_id("/Users/me/.civet-dev", "devbox"));
+        assert_ne!(a, data_store_id("/tmp/scratch/state", "devbox"));
+        // No ambiguity between the parts.
+        assert_ne!(data_store_id("a", "bc"), data_store_id("ab", "c"));
+        // A version 8 UUID; the exact bytes never change between releases
+        // (they name the store on disk).
+        assert_eq!(a[6] >> 4, 8);
+        assert_eq!(a[8] >> 6, 0b10);
+        assert_eq!(
+            data_store_id("/Users/me/.civet", "devbox"),
+            data_store_id(&String::from("/Users/me/.civet"), &String::from("devbox"))
+        );
+    }
+
+    #[test]
+    fn dev_runs_keep_browser_data_in_memory() {
+        let real = data_store(false, false, "/Users/me/.civet", "h");
+        assert!(real.persistent);
+        let dev = data_store(true, false, "/tmp/s/state", "h");
+        assert!(!dev.persistent);
+        assert_ne!(dev.id, real.id);
+        let opted = data_store(true, true, "/tmp/s/state", "h");
+        assert!(opted.persistent);
+        assert_eq!(opted.id, dev.id);
     }
 
     fn failure(domain: &str, code: i64) -> LoadFailure {

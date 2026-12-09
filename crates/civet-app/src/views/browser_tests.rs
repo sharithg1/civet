@@ -460,3 +460,22 @@ fn a_failed_load_shows_an_error_page_with_retry(cx: &mut TestAppContext) {
     page(vcx);
     assert!(vcx.debug_bounds("browser-error").is_none());
 }
+
+#[gpui::test]
+fn a_page_keeps_its_hosts_cookies(cx: &mut TestAppContext) {
+    let (state, root, vcx) = open(cx);
+    vcx.simulate_keystrokes("cmd-shift-o");
+    let first = active_tab(&state, vcx).unwrap().id();
+    vcx.simulate_keystrokes("cmd-shift-o");
+    let second = active_tab(&state, vcx).unwrap().id();
+    let store = |tab, vcx: &mut VisualTestContext| {
+        let b = browser(&root, tab, vcx);
+        vcx.update(|_, cx| b.read(cx).fake_web().unwrap().store)
+    };
+    vcx.simulate_keystrokes("alt-1");
+    let (a, b) = (store(first, vcx), store(second, vcx));
+    // One store per host, shared by its tabs; another host has its own.
+    assert_eq!(a, b);
+    assert_eq!(a, super::browser::data_store_for("h"));
+    assert_ne!(a.id, super::browser::data_store_for("g").id);
+}

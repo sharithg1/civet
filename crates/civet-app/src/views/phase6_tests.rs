@@ -331,6 +331,28 @@ fn settings_hosts_page_lists_hosts_in_order_with_their_actions(cx: &mut TestAppC
         );
     });
     vcx.update(|_, cx| state.layout.update(cx, |l, cx| l.set_add_project(None, cx)));
+    // Clear browser data: the host's store (its browser tabs' logins).
+    click(vcx, "host-clear-browser-h");
+    assert_eq!(
+        super::browser::cleared_stores(),
+        [super::browser::data_store_for("h")]
+    );
+    vcx.update(|_, cx| {
+        let titles: Vec<String> = state
+            .toaster
+            .toasts
+            .read(cx)
+            .toasts()
+            .iter()
+            .map(|t| t.title.to_string())
+            .collect();
+        assert!(
+            titles
+                .iter()
+                .any(|t| t.starts_with("Cleared browser data for")),
+            "{titles:?}"
+        );
+    });
     click(vcx, "settings-connect-host");
     vcx.update(|_, cx| assert!(state.layout.read(cx).show_connect));
 }

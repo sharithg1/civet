@@ -59,9 +59,17 @@
 //!   wants it; `RootView` does the same while a dialog is open, so the page
 //!   never keeps the keys under an overlay. A newly shown tab focuses its
 //!   page.
-//! - A non-persistent `WKWebsiteDataStore` (no cookies or storage outlive
-//!   the tab, nothing is written under ~/Library or the real state), and
-//!   `inspectable` for Safari's Web Inspector (macOS 13.3+).
+//! - Cookies and storage per Civet host ([`data_store_for`]): one
+//!   `WKWebsiteDataStore` per host, so `localhost:3000` on two hosts never
+//!   shares a login, persistent (`dataStoreForIdentifier:`, macOS 14+;
+//!   under `~/Library/WebKit/<bundle id>/WebsiteDataStore/<uuid>`) so a
+//!   login survives closing the tab and relaunching. The UUID is derived
+//!   from the state dir and the host id (`logic::browser::data_store_id`).
+//!   Dev runs (background mode, a scratch `$CIVET_STATE_DIR`) keep it in
+//!   memory unless [`PERSIST_ENV`] is set, and even then under their own
+//!   UUID; before macOS 14 it is in memory too. Settings → Hosts → "Clear
+//!   browser data" empties a host's store ([`clear_host_browser_data`]).
+//! - `inspectable` for Safari's Web Inspector (macOS 13.3+).
 //!
 //! Opening one: ⇧⌘O ([`crate::actions::NewBrowserTab`]) on
 //! `$CIVET_BROWSER_URL`, else `http://localhost:3000` ([`default_url`]);
@@ -124,7 +132,9 @@ use gpui_component::input::{Input, InputEvent, InputState};
 
 use super::chrome::{IconName, icon_button};
 use crate::actions::*;
-use crate::logic::browser::{LoadFailure, error_text, normalize_url_input, shows_error};
+use crate::logic::browser::{
+    DataStore, LoadFailure, data_store, error_text, normalize_url_input, shows_error,
+};
 use crate::models::store::{BrowserTab, TabId};
 use crate::theme::{ActivePalette as _, MONO_FONT, Palette, text};
 
@@ -143,6 +153,48 @@ pub fn default_url() -> String {
         .ok()
         .filter(|u| !u.trim().is_empty())
         .unwrap_or_else(|| "http://localhost:3000".into())
+}
+
+/// Set (non-empty, not `0`) to give a dev run (background mode, a scratch
+/// `$CIVET_STATE_DIR`) persistent browser data anyway, keyed off its state
+/// dir (never the installed app's stores): to check a login survives a
+/// relaunch.
+pub const PERSIST_ENV: &str = "CIVET_BROWSER_PERSIST";
+
+/// The cookies / storage of `host_id`'s browser tabs ([`data_store`]).
+pub fn data_store_for(host_id: &str) -> DataStore {
+    let scratch = std::env::var_os(civet_proto::ENV_STATE_DIR).is_some_and(|d| !d.is_empty());
+    let dev_run = crate::app::background() || scratch;
+    let opt_in = std::env::var_os(PERSIST_ENV).is_some_and(|v| !v.is_empty() && v != "0");
+    let dir = crate::client::state_dir();
+    data_store(dev_run, opt_in, &dir.to_string_lossy(), host_id)
+}
+
+/// Clears `host_id`'s browser data (cookies, storage, caches: a login),
+/// open tabs included; a toast says when it is done.
+pub fn clear_host_browser_data(host_id: &str, label: &str, cx: &mut App) {
+    let done = platform::clear_data(data_store_for(host_id));
+    let toaster = crate::app_state::AppState::global(cx).toaster.clone();
+    let label = label.to_owned();
+    cx.spawn(async move |cx| {
+        let _ = done.await;
+        cx.update(|cx| {
+            toaster.push(
+                cx,
+                kit::toasts::NewToast::info(format!("Cleared browser data for {label}")).body(
+                    "Cookies and storage of its browser tabs; reload a tab to sign in again.",
+                ),
+                Some(std::time::Duration::from_millis(5000)),
+            )
+        });
+    })
+    .detach();
+}
+
+/// Tests: the stores [`clear_host_browser_data`] cleared on this thread.
+#[cfg(test)]
+pub fn cleared_stores() -> Vec<DataStore> {
+    platform::CLEARED.with_borrow(Clone::clone)
 }
 
 /// The actions whose bindings apply before the page sees the key: the
@@ -238,10 +290,18 @@ impl EventEmitter<BrowserEvent> for BrowserView {}
 
 impl BrowserView {
     #[allow(unsafe_code)]
-    pub fn new(tab: &BrowserTab, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// The page of `tab`, on host `host_id` (whose cookies / storage it
+    /// uses: [`data_store_for`]).
+    pub fn new(
+        tab: &BrowserTab,
+        host_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (tx, mut rx) = mpsc::unbounded();
         let url = tab.url.clone();
-        let native = platform::WebView::new(&url, tx.clone()).and_then(|web| {
+        let store = data_store_for(host_id);
+        let native = platform::WebView::new(&url, store, tx.clone()).and_then(|web| {
             // SAFETY: `web.ptr()` is a live NSView (or, in tests, a
             // placeholder the test platform never dereferences) that is in
             // no view hierarchy; `web` keeps it alive past the handle, and
@@ -771,13 +831,21 @@ mod platform {
     use std::ffi::c_void;
     use std::ptr::NonNull;
 
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+
+    use block2::RcBlock;
     use futures::channel::mpsc::UnboundedSender;
+    use futures::channel::oneshot;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-    use objc2::{DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2::{
+        ClassType as _, DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class,
+        msg_send, sel,
+    };
     use objc2_foundation::{
-        NSError, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration as _, NSPoint,
-        NSRect, NSSize, NSString, NSURL, NSURLRequest,
+        NSDate, NSError, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration as _,
+        NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest, NSUUID,
     };
     use objc2_web_kit::{
         WKNavigation, WKNavigationDelegate, WKUIDelegate, WKWebView, WKWebViewConfiguration,
@@ -785,7 +853,68 @@ mod platform {
     };
 
     use super::WebEvent;
-    use crate::logic::browser::LoadFailure;
+    use crate::logic::browser::{DataStore, LoadFailure};
+
+    thread_local! {
+        /// Each host's WebKit data store, made once: an in-memory one then
+        /// lives as long as the app and is shared by the host's tabs.
+        static STORES: RefCell<HashMap<[u8; 16], Retained<WKWebsiteDataStore>>> =
+            RefCell::default();
+    }
+
+    /// The WebKit store for `store`: `dataStoreForIdentifier:` (macOS 14+)
+    /// when persistent, else (or on older systems) a non-persistent one.
+    fn website_data_store(store: DataStore, mtm: MainThreadMarker) -> Retained<WKWebsiteDataStore> {
+        STORES.with_borrow_mut(|stores| {
+            stores
+                .entry(store.id)
+                .or_insert_with(|| {
+                    let by_id =
+                        WKWebsiteDataStore::class().responds_to(sel!(dataStoreForIdentifier:));
+                    // SAFETY: main thread (`mtm`); the identifier is never
+                    // nil (`data_store_id`), and the selector exists.
+                    unsafe {
+                        if store.persistent && by_id {
+                            WKWebsiteDataStore::dataStoreForIdentifier(
+                                &NSUUID::from_bytes(store.id),
+                                mtm,
+                            )
+                        } else {
+                            if store.persistent {
+                                tracing::info!("browser data is in memory only before macOS 14");
+                            }
+                            WKWebsiteDataStore::nonPersistentDataStore(mtm)
+                        }
+                    }
+                })
+                .clone()
+        })
+    }
+
+    /// Removes everything in `store` (cookies, storage, caches), live
+    /// pages' included. Resolves when WebKit is done.
+    pub fn clear_data(store: DataStore) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let Some(mtm) = MainThreadMarker::new() else {
+            return rx;
+        };
+        let ds = website_data_store(store, mtm);
+        let tx = Cell::new(Some(tx));
+        let done = RcBlock::new(move || {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        });
+        // SAFETY: main thread; WebKit copies the block.
+        unsafe {
+            ds.removeDataOfTypes_modifiedSince_completionHandler(
+                &WKWebsiteDataStore::allWebsiteDataTypes(mtm),
+                &NSDate::distantPast(),
+                &done,
+            );
+        }
+        rx
+    }
 
     /// What the page shows and can do (read after each [`WebEvent`]).
     #[derive(Debug, Clone, Default, PartialEq)]
@@ -917,7 +1046,11 @@ mod platform {
     }
 
     impl WebView {
-        pub fn new(url: &str, events: UnboundedSender<WebEvent>) -> Result<Self, String> {
+        pub fn new(
+            url: &str,
+            store: DataStore,
+            events: UnboundedSender<WebEvent>,
+        ) -> Result<Self, String> {
             let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
             let delegate = Delegate::new(mtm, events);
             // SAFETY: plain WebKit calls on the main thread (`mtm`), with
@@ -926,9 +1059,8 @@ mod platform {
             // observers before either goes.
             let view = unsafe {
                 let config = WKWebViewConfiguration::new(mtm);
-                // Nothing (cookies, storage, cache) outlives the tab or
-                // touches the user's state.
-                config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+                // The host's cookies and storage (`data_store_for`).
+                config.setWebsiteDataStore(&website_data_store(store, mtm));
                 // GPUI sets the frame on the first frame that paints it.
                 let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(640., 480.));
                 let view =
@@ -1060,8 +1192,23 @@ mod platform {
     use std::ptr::NonNull;
 
     use futures::channel::mpsc::UnboundedSender;
+    use futures::channel::oneshot;
 
     use super::WebEvent;
+    use crate::logic::browser::DataStore;
+
+    thread_local! {
+        /// Tests: every store [`clear_data`] cleared.
+        pub static CLEARED: RefCell<Vec<DataStore>> = RefCell::default();
+    }
+
+    /// Records the store as cleared; done at once.
+    pub fn clear_data(store: DataStore) -> oneshot::Receiver<()> {
+        CLEARED.with_borrow_mut(|c| c.push(store));
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(());
+        rx
+    }
 
     /// What the page shows and can do (read after each [`WebEvent`]).
     #[derive(Debug, Clone, Default, PartialEq)]
@@ -1081,16 +1228,23 @@ mod platform {
         pub calls: RefCell<Vec<String>>,
         /// What [`Self::snapshot`] reports.
         pub page: RefCell<PageSnapshot>,
+        /// The data store it was made with.
+        pub store: DataStore,
     }
 
     impl WebView {
-        pub fn new(url: &str, _events: UnboundedSender<WebEvent>) -> Result<Self, String> {
+        pub fn new(
+            url: &str,
+            store: DataStore,
+            _events: UnboundedSender<WebEvent>,
+        ) -> Result<Self, String> {
             if !cfg!(test) {
                 return Err("browser tabs need macOS".into());
             }
             let web = Self {
                 calls: RefCell::default(),
                 page: RefCell::default(),
+                store,
             };
             web.load(url);
             Ok(web)

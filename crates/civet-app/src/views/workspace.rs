@@ -176,14 +176,16 @@ impl WorkspaceView {
     fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         let stats = AppState::global(cx).layout.read(cx).stats_open;
-        let tabs: HashMap<TabId, BrowserTab> =
-            store.browser_tabs().map(|t| (t.id, t.clone())).collect();
+        let tabs: HashMap<TabId, (String, BrowserTab)> = store
+            .browser_tabs_by_host()
+            .map(|(h, t)| (t.id, (h.to_owned(), t.clone())))
+            .collect();
         let shown = store.shown_browser_tab(stats).cloned();
         self.browsers.retain(|id, _| tabs.contains_key(id));
         self.browser_subs.retain(|id, _| tabs.contains_key(id));
         // A tab sent somewhere else (a terminal link, the Ports tab).
         for (id, view) in self.browsers.clone() {
-            if let Some(tab) = tabs.get(&id)
+            if let Some((_, tab)) = tabs.get(&id)
                 && view.read(cx).load_seq() != tab.load_seq
             {
                 view.update(cx, |v, cx| v.sync_tab(tab, window, cx));
@@ -192,7 +194,8 @@ impl WorkspaceView {
         if let Some(tab) = &shown
             && !self.browsers.contains_key(&tab.id)
         {
-            let view = cx.new(|cx| BrowserView::new(tab, window, cx));
+            let host = tabs.get(&tab.id).map_or("", |(h, _)| h.as_str());
+            let view = cx.new(|cx| BrowserView::new(tab, host, window, cx));
             let store = self.store.clone();
             let id = tab.id;
             // The tab strip follows the page's URL and title.
