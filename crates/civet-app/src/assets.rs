@@ -27,6 +27,8 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     ArrowRightLeft,
     ArrowRightToLine,
     Brush,
+    // The sidebar's project menu (Show all sessions).
+    ChevronsUpDown,
     CloudUpload,
     // The status bar's Keep Mac Awake cup.
     Coffee,
@@ -37,6 +39,7 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     FileCode,
     FileImage,
     FolderGit2,
+    FolderMinus,
     FolderPlus,
     GitBranch,
     GitBranchPlus,
@@ -48,6 +51,8 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     Lock,
     // kit's colour theme picker (its header).
     Palette,
+    // The sidebar project menu's Unpin.
+    PinOff,
     // The browser tab's Reload button.
     RotateCw,
     // The file tab's Save button.

@@ -1,16 +1,22 @@
 //! Sidebar.tsx: the worktree sidebar, laid out like Cursor's. It runs the
 //! full window height: the traffic lights, the sidebar toggle and the
-//! previous / next worktree arrows on top, then the nav (New worktree ⌥N,
-//! Search ⌘K, Add project ⌘O, New workspace, Send prompt ⇧⌘B), then one
+//! previous / next worktree arrows on top, then the nav (Search ⌘K), then one
 //! section per host holding its floating workspaces, its projects and their
 //! worktree rows (status dot, task / branch label, age of the newest
 //! session; the selected one lists its tabs). Settings (and an Update pill
 //! when a daemon upgrade waits) at the bottom.
 //!
+//! A host's projects are grouped by its working set (`logic::working_set`):
+//! PINNED, RECENT (touched in the last 48 h, or an agent working), then a
+//! collapsible "Other projects" row. A project row shows its aggregate
+//! activity even when collapsed: a spinner while agents work, else the age
+//! of its last interaction, a pin, or muted text when inactive.
+//!
 //! Hosts and projects collapse on a click of their header and reorder by
-//! dragging it (`logic::reorder`); the order is saved in the prefs. Right
-//! click: a project's "Stop tracking", a workspace's roots / removal, a
-//! worktree's menu (`menus`). ⌘-click picks worktrees for "Send prompt".
+//! dragging it within their section (`logic::reorder`); the order is saved
+//! in the prefs. Right click: a project's pin / expand all / hide / stop
+//! tracking, a workspace's roots / removal, a worktree's menu (`menus`).
+//! ⌘-click picks worktrees for "Send prompt".
 //! What other phases own (prompts, lifecycle, spend…) goes through `stubs`.
 
 pub mod menus;
@@ -39,20 +45,32 @@ use super::chrome::{
 };
 use crate::app_state::AppState;
 use crate::logic::reorder::{DropLine, drop_line, move_to};
-use crate::models::layout::{AddProjectRequest, NewWorktreeRequest, SettingsPage};
+use crate::logic::working_set::{Section, merge_section_order};
+use crate::models::layout::{AddProjectRequest, SettingsPage};
 use crate::models::prefs::apply_order;
-use crate::models::store::{HostView, Store, is_folder_repo, is_workspace_repo};
+use crate::models::store::{HostView, is_folder_repo, is_workspace_repo};
 use crate::theme::ActivePalette as _;
 
 /// What a host header carries while dragged.
 #[derive(Debug, Clone)]
 pub struct HostDrag(pub String);
 
-/// What a project header carries while dragged.
+/// What a project header carries while dragged (it drops within its
+/// section only).
 #[derive(Debug, Clone)]
 pub struct RepoDrag {
     pub host_id: String,
     pub repo: String,
+    pub section: Section,
+}
+
+/// Where a project row sits: its section, its index there and the
+/// section's projects (the drag targets).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Slot<'a> {
+    pub section: Section,
+    pub i: usize,
+    pub ids: &'a [String],
 }
 
 /// The drag preview: nothing (the dragged item dims in place, as the TS).
@@ -76,8 +94,8 @@ pub struct Sidebar {
     state: AppState,
     scroll: ScrollHandle,
     host_drag: Option<DragAt>,
-    /// (host, drag) of a project.
-    repo_drag: Option<(String, DragAt)>,
+    /// (host, section, drag) of a project.
+    repo_drag: Option<(String, Section, DragAt)>,
     /// Projects (wtKey) whose "Archived" group is open.
     show_archived: HashSet<String>,
     /// The `seen` stamp that last opened a project's archived group (a
@@ -142,33 +160,6 @@ pub(crate) fn insertion_index(
     } else {
         Some(i + 1)
     }
-}
-
-/// `newWorktreeTarget`: the selected worktree's host and repo, else the
-/// first connected host.
-pub fn new_worktree_target(store: &Store) -> Option<NewWorktreeRequest> {
-    if let Some(a) = store
-        .active
-        .as_ref()
-        .filter(|a| store.is_connected(&a.host_id))
-    {
-        // A folder project's root has no worktrees: the dialog picks a repo.
-        let repo = store
-            .worktree(&a.host_id, &a.worktree)
-            .map(|w| w.repo.0.clone());
-        return Some(NewWorktreeRequest {
-            host_id: a.host_id.clone(),
-            repo,
-        });
-    }
-    store
-        .host_order
-        .iter()
-        .find(|h| store.is_connected(h))
-        .map(|h| NewWorktreeRequest {
-            host_id: h.clone(),
-            repo: None,
-        })
 }
 
 /// The upgrade tooltip (`civetd vX running, vY available…`).
@@ -273,20 +264,26 @@ impl Sidebar {
     fn repo_drag_move(
         &mut self,
         host_id: &str,
+        section: Section,
         i: usize,
         n: usize,
         e: &DragMoveEvent<RepoDrag>,
         cx: &mut Context<Self>,
     ) {
         let d = e.drag(cx);
-        if d.host_id != host_id {
+        let y = e.event.position.y;
+        // Over this row only: unlike the hosts, a section's first / last
+        // row doesn't take the space beyond it (another section is there).
+        let over = y >= e.bounds.top() && y < e.bounds.bottom();
+        if d.host_id != host_id || d.section != section || !over {
             return;
         }
-        let Some(to) = insertion_index(e.event.position.y, e.bounds, i, n) else {
+        let Some(to) = insertion_index(y, e.bounds, i, n) else {
             return;
         };
         let at = (
             host_id.to_owned(),
+            section,
             DragAt {
                 id: d.repo.clone(),
                 to,
@@ -310,16 +307,25 @@ impl Sidebar {
         cx.notify();
     }
 
-    /// Drops a project where the drag last was; saves its host's order.
+    /// Drops a project where the drag last was within its section; saves
+    /// its host's order (the other sections' projects keep their slots).
     pub(crate) fn drop_repo(&mut self, d: &RepoDrag, cx: &mut Context<Self>) {
-        let Some((host, at)) = self
+        let Some((host, section, at)) = self
             .repo_drag
             .take()
-            .filter(|(h, a)| *h == d.host_id && a.id == d.repo)
+            .filter(|(h, s, a)| *h == d.host_id && *s == d.section && a.id == d.repo)
         else {
             return;
         };
-        let next = move_to(&self.repo_ids(&host, cx), &at.id, at.to);
+        let ids = self
+            .state
+            .store
+            .read(cx)
+            .project_sections(&host, cx)
+            .get(section)
+            .to_vec();
+        let moved = move_to(&ids, &at.id, at.to);
+        let next = merge_section_order(&self.repo_ids(&host, cx), &moved);
         self.state.prefs.update(cx, |p, cx| {
             p.update(cx, |v| {
                 v.repo_order.insert(host, next);
@@ -332,7 +338,7 @@ impl Sidebar {
     pub(crate) fn set_drag_for_test(
         &mut self,
         host: Option<DragAt>,
-        repo: Option<(String, DragAt)>,
+        repo: Option<(String, Section, DragAt)>,
     ) {
         self.host_drag = host;
         self.repo_drag = repo;
@@ -382,16 +388,11 @@ impl Sidebar {
         kit::chrome::WindowDrag::new().apply(row).into_any_element()
     }
 
-    /// `SidebarNav`.
+    /// `SidebarNav`: Search (⌘K). New worktree (⌥N, a project's +), Add
+    /// project (⌘O, a host's +), New workspace (a host's "…") and Send
+    /// prompt (⇧⌘B, a worktree's menu) live elsewhere.
     fn nav(&self, cx: &App) -> Div {
-        let any_connected = {
-            let s = self.state.store.read(cx);
-            s.host_order.iter().any(|h| s.is_connected(h))
-        };
         let layout = self.state.layout.clone();
-        let (l1, l2, l3) = (layout.clone(), layout.clone(), layout);
-        let store = self.state.store.clone();
-        let floating = self.state.floating.clone();
         div()
             .flex_none()
             .flex()
@@ -400,57 +401,12 @@ impl Sidebar {
             .px(px(8.))
             .pt(px(4.))
             .child(nav_item(
-                "nav-new-worktree",
-                IconName::SquarePen,
-                "New worktree",
-                Some("⌥N"),
-                !any_connected,
-                move |cx| {
-                    let target = new_worktree_target(store.read(cx));
-                    if let Some(t) = target {
-                        l1.update(cx, |l, cx| l.set_new_worktree(Some(t), cx));
-                    }
-                },
-                cx,
-            ))
-            .child(nav_item(
                 "nav-search",
                 IconName::Search,
                 "Search",
                 Some("⌘K"),
                 false,
-                move |cx| l2.update(cx, |l, cx| l.set_switcher_open(true, cx)),
-                cx,
-            ))
-            .child(nav_item(
-                "nav-add-project",
-                IconName::FolderPlus,
-                "Add project",
-                Some("⌘O"),
-                false,
-                move |cx| {
-                    l3.update(cx, |l, cx| {
-                        l.set_add_project(Some(AddProjectRequest { host_id: None }), cx)
-                    })
-                },
-                cx,
-            ))
-            .child(nav_item(
-                "nav-new-workspace",
-                IconName::Layers,
-                "New workspace",
-                None,
-                false,
-                move |cx| floating.update(cx, |f, cx| f.open(None, None, cx)),
-                cx,
-            ))
-            .child(nav_item(
-                "nav-send-prompt",
-                IconName::Send,
-                "Send prompt",
-                Some("⇧⌘B"),
-                !any_connected,
-                |cx| stubs::open_send_prompt(Vec::new(), cx),
+                move |cx| layout.update(cx, |l, cx| l.set_switcher_open(true, cx)),
                 cx,
             ))
     }
@@ -803,6 +759,13 @@ impl Sidebar {
         for w in &workspaces {
             section = section.child(self.workspace_row(host, w, cx));
         }
+        let (sections, other_open) = {
+            let store = self.state.store.read(cx);
+            (
+                store.project_sections(&host_id, cx),
+                store.other_projects_open(&host_id, cx),
+            )
+        };
         let host_for_drop = host_id.clone();
         let mut list = div()
             .id(SharedString::from(format!("repos:{host_id}")))
@@ -811,16 +774,24 @@ impl Sidebar {
                     this.drop_repo(d, cx)
                 }
             }));
-        let rn = repo_ids.len();
-        for (ri, id) in repo_ids.iter().enumerate() {
-            let Some((folder, name)) = folders.get(id).cloned() else {
+        for (section, label) in [(Section::Pinned, "Pinned"), (Section::Recent, "Recent")] {
+            let ids = sections.get(section);
+            if ids.is_empty() {
                 continue;
-            };
-            list = list.child(if folder {
-                self.folder_row(host, id, &name, ri, rn, &repo_ids, cx)
-            } else {
-                self.project_group(host, id, &name, ri, rn, &repo_ids, cx)
-            });
+            }
+            list = list.child(section_header(&host_id, label, cx));
+            list = self.project_rows(list, host, section, ids, &folders, cx);
+        }
+        if !sections.other.is_empty() {
+            list = list.child(other_projects_row(
+                &host_id,
+                sections.other.len(),
+                other_open,
+                cx,
+            ));
+            if other_open {
+                list = self.project_rows(list, host, Section::Other, &sections.other, &folders, cx);
+            }
         }
         section = section.child(list);
         if loaded && repo_ids.is_empty() {
@@ -857,6 +828,124 @@ impl Sidebar {
         }
         section.into_any_element()
     }
+
+    /// One section's project rows (folder rows and project groups). A
+    /// drag of this section's project that leaves them drops nothing.
+    fn project_rows(
+        &mut self,
+        list: Stateful<Div>,
+        host: &HostView,
+        section: Section,
+        ids: &[String],
+        folders: &HashMap<String, (bool, String)>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let h = host.host_id.clone();
+        let mut rows = div()
+            .id(SharedString::from(format!("section-rows:{h}:{section:?}")))
+            .on_drag_move(
+                cx.listener(move |this, e: &DragMoveEvent<RepoDrag>, _, cx| {
+                    let y = e.event.position.y;
+                    let outside = y < e.bounds.top() || y >= e.bounds.bottom();
+                    let ours = this
+                        .repo_drag
+                        .as_ref()
+                        .is_some_and(|(dh, ds, _)| *dh == h && *ds == section);
+                    if outside && ours {
+                        this.repo_drag = None;
+                        cx.notify();
+                    }
+                }),
+            );
+        for (i, id) in ids.iter().enumerate() {
+            let Some((folder, name)) = folders.get(id).cloned() else {
+                continue;
+            };
+            let slot = Slot { section, i, ids };
+            rows = rows.child(if folder {
+                self.folder_row(host, id, &name, slot, cx)
+            } else {
+                self.project_group(host, id, &name, slot, cx)
+            });
+        }
+        list.child(rows)
+    }
+}
+
+/// A section's label ("PINNED", "RECENT") over its projects.
+fn section_header(host_id: &str, label: &str, cx: &App) -> Div {
+    let p = cx.palette();
+    let sel = format!("section:{host_id}:{}", label.to_lowercase());
+    div()
+        .debug_selector(move || sel)
+        .mx(px(8.))
+        .px(px(8.))
+        .pt(px(8.))
+        .h(px(26.))
+        .flex()
+        .items_center()
+        .text_size(kit::theme::text::XXS)
+        .line_height(kit::theme::text::XXS_LINE)
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(p.dim)
+        .child(label.to_uppercase())
+}
+
+/// The collapsible "Other projects" row: everything outside Pinned /
+/// Recent, with its count.
+fn other_projects_row(host_id: &str, count: usize, open: bool, cx: &App) -> Stateful<Div> {
+    let p = cx.palette();
+    let (hover, body) = (p.hover, p.body);
+    let h = host_id.to_owned();
+    let sel = format!("other-projects:{host_id}");
+    let group: SharedString = sel.clone().into();
+    let quiet = p.quiet;
+    div()
+        .id(SharedString::from(sel.clone()))
+        .debug_selector(move || sel)
+        .group(group.clone())
+        .mx(px(8.))
+        .h(px(30.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .rounded(kit::theme::radius::MD)
+        .px(px(8.))
+        .text_size(kit::theme::text::BASE)
+        .text_color(p.quiet)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover).text_color(body))
+        .on_click(move |_, _, cx| {
+            if let Some(s) = AppState::try_store(cx) {
+                s.update(cx, |s, cx| s.toggle_other_projects(&h, cx));
+            }
+        })
+        .child(
+            div()
+                .flex_none()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(
+                    if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    },
+                    16.,
+                    p.dim,
+                )),
+        )
+        .child(div().min_w_0().flex_1().truncate().child("Other projects"))
+        .child(
+            div()
+                .flex_none()
+                .text_size(kit::theme::text::SM)
+                .text_color(p.dim)
+                .group_hover(group, move |s| s.text_color(quiet))
+                .child(count.to_string()),
+        )
 }
 
 /// `NavItem`: icon, label, the shortcut on hover.

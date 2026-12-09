@@ -19,4 +19,5 @@ pub mod stats;
 pub mod switcher;
 pub mod terminal_paths;
 pub mod usage;
+pub mod working_set;
 pub mod worktree_view;

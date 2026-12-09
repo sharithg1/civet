@@ -19,6 +19,7 @@ use super::new_worktree_dialog::{
     agent_step_kind, branch_for, default_steps, step_error, switched_cmd,
 };
 use super::remove_worktree_dialog::remove_plan;
+use super::sidebar::menus;
 use super::sidebar::stubs::TemplateDefaults;
 use super::workspace_dialog::add_root;
 use crate::app_state::AppState;
@@ -899,9 +900,8 @@ fn live_add_a_project_and_create_a_worktree_from_the_dialogs(cx: &mut TestAppCon
     );
     assert!(vcx.debug_bounds(sel(format!("wt:{main}"))).is_some());
 
-    // New worktree (the sidebar's item): the selected project; no steps;
-    // a task.
-    click(vcx, "nav-new-worktree");
+    // New worktree (the project's +): that project; no steps; a task.
+    click(vcx, &format!("project-new:{repo_id}"));
     let nw = vcx.update(|_, cx| {
         root.read(cx)
             .dialogs()
@@ -960,11 +960,14 @@ fn live_add_a_project_and_create_a_worktree_from_the_dialogs(cx: &mut TestAppCon
 fn add_project_and_workspace_close_with_their_x(cx: &mut TestAppContext) {
     let state = seeded(cx);
     let (_root, vcx) = open_root(cx);
-    click(vcx, "nav-add-project");
+    click(vcx, "host-add:h");
     vcx.update(|_, cx| assert!(state.layout.read(cx).add_project.is_some()));
     click(vcx, "add-project-close");
     vcx.update(|_, cx| assert!(state.layout.read(cx).add_project.is_none()));
-    click(vcx, "nav-new-workspace");
+    vcx.update(|_, cx| {
+        menus::run(&menus::MenuAction::NewWorkspace("h".into()), cx);
+    });
+    draw(vcx);
     vcx.update(|_, cx| assert!(state.floating.read(cx).request.is_some()));
     click(vcx, "workspace-close");
     vcx.update(|_, cx| assert!(state.floating.read(cx).request.is_none()));

@@ -1,6 +1,6 @@
 //! The sidebar's rows: a floating workspace, a folder project, a project
-//! group (header, worktrees, Archived), a worktree row with its tabs and
-//! queued prompts.
+//! group (header with its aggregate activity, worktrees, Archived), a
+//! worktree row with its tabs and queued prompts.
 
 use civet_client::events::RepoView;
 use civet_proto::WorktreeInfo;
@@ -13,19 +13,20 @@ use gpui_component::Sizable as _;
 use gpui_component::menu::ContextMenuExt as _;
 use gpui_component::spinner::Spinner;
 
-use super::menus::{self, WorktreeMenuCtx};
+use super::menus::{self, ProjectMenuCtx, WorktreeMenuCtx};
 use super::stubs;
-use super::{Ghost, RepoDrag, Sidebar, drop_line_el, row_action};
+use super::{Ghost, RepoDrag, Sidebar, Slot, drop_line_el, row_action};
 use crate::app_state::AppState;
 use crate::logic::prompts::prompt_preview;
 use crate::logic::reorder::drop_line;
+use crate::logic::working_set::{self, Trailing};
 use crate::logic::worktree_view::{
     ClearedLabel, agent_name, ago, basename, cleared_parts, now_ms, worktree_branch, worktree_dot,
     worktree_task,
 };
 use crate::models::layout::NewWorktreeRequest;
 use crate::models::prefs::{SidebarTabs, WorktreeLabel};
-use crate::models::store::{HostView, ws_key, wt_key};
+use crate::models::store::{HostView, shows_worktree_tabs, ws_key, wt_key};
 use crate::theme::ActivePalette as _;
 use crate::views::chrome::{
     DotKind, IconName, agent_logo, has_agent_logo, icon, status_dot, tooltip, worktree_tabs,
@@ -57,7 +58,113 @@ fn plain_row(id: SharedString, selected: bool, cx: &App) -> gpui::Stateful<gpui:
         .when(!selected, |d| d.hover(move |s| s.bg(hover)))
 }
 
+/// What a project row shows and its menu needs, from the store and prefs.
+struct ProjectState {
+    trailing: Trailing,
+    /// Worked on recently (or now): normal text, else muted.
+    active: bool,
+    /// The selected worktree is one of its worktrees.
+    holds_selection: bool,
+    menu: ProjectMenuCtx,
+}
+
+/// A project row's end (`working_set::trailing`): a spinner while agents
+/// work, the last interaction's age, a pin, or the hidden mark.
+fn trailing_el(id: &str, t: &Trailing, now: u64, cx: &App) -> Option<AnyElement> {
+    let p = cx.palette();
+    let (el, tip) = match t {
+        Trailing::None => return None,
+        Trailing::Working(n) => (
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(Spinner::new().xsmall().color(p.quiet))
+                .when(*n > 1, |d| {
+                    d.child(
+                        div()
+                            .text_size(kit::theme::text::SM)
+                            .text_color(p.quiet)
+                            .child(n.to_string()),
+                    )
+                }),
+            Some(if *n == 1 {
+                "1 session working".to_owned()
+            } else {
+                format!("{n} sessions working")
+            }),
+        ),
+        Trailing::Ago(ms) => (
+            div()
+                .text_size(kit::theme::text::SM)
+                .text_color(p.quiet)
+                .child(ago(*ms, now)),
+            // A text label: no tooltip.
+            None,
+        ),
+        Trailing::Pinned => (
+            div().child(icon(IconName::Pin, 12., p.dim)),
+            Some("Pinned".to_owned()),
+        ),
+        Trailing::Hidden => (
+            div().child(icon(IconName::EyeOff, 12., p.dim)),
+            Some("Hidden from Pinned and Recent".to_owned()),
+        ),
+    };
+    Some(
+        el.id(SharedString::from(format!("project-meta:{id}")))
+            .debug_selector({
+                let s = format!("project-meta:{id}");
+                move || s
+            })
+            .flex_none()
+            .when_some(tip, |d, tip| d.tooltip(tooltip(tip)))
+            .into_any_element(),
+    )
+}
+
 impl Sidebar {
+    /// A project's activity, its row's end and its menu's state.
+    fn project_state(
+        &self,
+        host_id: &str,
+        repo: &str,
+        connected: bool,
+        folder: bool,
+        now: u64,
+        cx: &App,
+    ) -> ProjectState {
+        let store = self.state.store.read(cx);
+        let prefs = self.state.prefs.read(cx).get();
+        let k = wt_key(host_id, repo);
+        let (pinned, hidden) = (
+            prefs.pinned_repos.contains_key(&k),
+            prefs.hidden_repos.contains_key(&k),
+        );
+        let activity = store.project_activity(host_id, repo, prefs);
+        let tabs = prefs
+            .repo_worktree_tabs
+            .get(&k)
+            .copied()
+            .or(match prefs.sidebar_tabs {
+                SidebarTabs::All => Some(true),
+                SidebarTabs::None => Some(false),
+                SidebarTabs::Selected => None,
+            });
+        ProjectState {
+            trailing: working_set::trailing(pinned, hidden, &activity, now),
+            active: activity.is_recent(now),
+            holds_selection: activity.selected,
+            menu: ProjectMenuCtx {
+                connected,
+                pinned,
+                hidden,
+                folder,
+                tabs,
+            },
+        }
+    }
+
     /// The root of a single-worktree project and whether it is selected.
     fn root_of(&self, host_id: &str, repo: &str, cx: &App) -> (Option<WorktreeInfo>, bool) {
         let store = self.state.store.read(cx);
@@ -126,48 +233,49 @@ impl Sidebar {
     }
 
     /// The wrapper of a reorderable project: drop line, dimmed while
-    /// dragged, the drag-move tracking.
+    /// dragged, the drag-move tracking (within its section).
     fn repo_wrapper(
         &self,
         host_id: &str,
         repo: &str,
-        i: usize,
-        n: usize,
-        ids: &[String],
+        slot: Slot,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let drag = self.repo_drag.as_ref().filter(|(h, _)| h == host_id);
-        let line = drag.and_then(|(_, d)| drop_line(ids, &d.id, d.to, i));
-        let dragging = drag.is_some_and(|(_, d)| d.id == repo);
+        let drag = self
+            .repo_drag
+            .as_ref()
+            .filter(|(h, s, _)| h == host_id && *s == slot.section);
+        let line = drag.and_then(|(_, _, d)| drop_line(slot.ids, &d.id, d.to, slot.i));
+        let dragging = drag.is_some_and(|(_, _, d)| d.id == repo);
         let h = host_id.to_owned();
+        let (section, i, n) = (slot.section, slot.i, slot.ids.len());
         div()
             .id(SharedString::from(format!("repo:{host_id}:{repo}")))
             .relative()
             .when(dragging, |d| d.opacity(0.5))
             .on_drag_move(
                 cx.listener(move |this, e: &DragMoveEvent<RepoDrag>, _, cx| {
-                    this.repo_drag_move(&h, i, n, e, cx)
+                    this.repo_drag_move(&h, section, i, n, e, cx)
                 }),
             )
             .children(drop_line_el(line, cx))
     }
 
     /// `FolderProjectRow`: a folder project is one row (its root).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn folder_row(
         &mut self,
         host: &HostView,
         repo: &str,
         name: &str,
-        i: usize,
-        n: usize,
-        ids: &[String],
+        slot: Slot,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = cx.palette().clone();
         let host_id = host.host_id.clone();
         let (wt, selected) = self.root_of(&host_id, repo, cx);
-        let entries = menus::project_menu(&host_id, repo, host.connected());
+        let now = now_ms();
+        let ps = self.project_state(&host_id, repo, host.connected(), true, now, cx);
+        let entries = menus::project_menu(&host_id, repo, &ps.menu);
         let wid = wt.map(|w| w.id.0);
         let h = host_id.clone();
         let id: SharedString = format!("folder:{host_id}:{repo}").into();
@@ -182,6 +290,7 @@ impl Sidebar {
                 RepoDrag {
                     host_id: host_id.clone(),
                     repo: repo.to_owned(),
+                    section: slot.section,
                 },
                 |_, _, _, cx| cx.new(|_| Ghost),
             )
@@ -192,31 +301,36 @@ impl Sidebar {
                     .flex_1()
                     .truncate()
                     .text_size(kit::theme::text::BASE)
-                    .text_color(if selected { p.body } else { p.soft })
+                    .text_color(if selected || ps.active {
+                        p.body
+                    } else {
+                        p.quiet
+                    })
                     .child(name.to_owned()),
             )
+            .children(trailing_el(repo, &ps.trailing, now, cx))
             .context_menu(menu);
-        self.repo_wrapper(&host_id, repo, i, n, ids, cx)
+        self.repo_wrapper(&host_id, repo, slot, cx)
             .child(row)
             .into_any_element()
     }
 
-    /// `ProjectGroup`: the header (collapse, Clean up, +) and its worktrees.
-    #[allow(clippy::too_many_arguments)]
+    /// `ProjectGroup`: the header (collapse, activity, Clean up, +) and its
+    /// worktrees.
     pub(super) fn project_group(
         &mut self,
         host: &HostView,
         repo: &str,
         name: &str,
-        i: usize,
-        n: usize,
-        ids: &[String],
+        slot: Slot,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = cx.palette().clone();
         let host_id = host.host_id.clone();
         let key = wt_key(&host_id, repo);
         let connected = host.connected();
+        let now = now_ms();
+        let ps = self.project_state(&host_id, repo, connected, false, now, cx);
         stubs::watch_repo_lifecycle(&host_id, repo, connected, cx);
         let stale = stubs::stale_count(&host_id, repo, cx);
         let (collapsed, live, archived, archived_selected_at) = {
@@ -233,7 +347,7 @@ impl Sidebar {
                 .as_ref()
                 .filter(|a| a.host_id == host_id && archived.iter().any(|w| w.id.0 == a.worktree))
                 .and_then(|a| store.seen.get(&ws_key(&host_id, &a.worktree)).copied());
-            (prefs.collapsed_repos.contains_key(&key), live, archived, at)
+            (store.repo_collapsed(&host_id, repo, cx), live, archived, at)
         };
         // Selecting an archived worktree (from the switcher, say) opens the
         // group, again on every re-selection.
@@ -275,7 +389,7 @@ impl Sidebar {
                 d.child(icon(IconName::ChevronDown, 16., p.quiet))
             });
         let head_id: SharedString = format!("project-head:{host_id}:{repo}").into();
-        let menu = self.row_menu(menus::project_menu(&host_id, repo, connected));
+        let menu = self.row_menu(menus::project_menu(&host_id, repo, &ps.menu));
         let (h_new, r_new) = (host_id.clone(), repo.to_owned());
         let plus = row_action(
             SharedString::from(format!("project-new:{host_id}:{repo}")),
@@ -287,7 +401,6 @@ impl Sidebar {
             let s = format!("project-new:{repo}");
             move || s
         })
-        .mr(px(-4.))
         .opacity(0.)
         .when(connected, |d| {
             d.group_hover(group.clone(), |s| s.opacity(1.))
@@ -350,7 +463,11 @@ impl Sidebar {
             .gap(px(10.))
             .rounded(kit::theme::radius::MD)
             .px(px(8.))
-            .hover(move |s| s.bg(hover))
+            // A collapsed project holding the selection keeps its highlight.
+            .when(collapsed && ps.holds_selection, |d| d.bg(p.muted))
+            .when(!(collapsed && ps.holds_selection), |d| {
+                d.hover(move |s| s.bg(hover))
+            })
             .on_click(move |_, _, cx| {
                 if let Some(s) = AppState::try_store(cx) {
                     s.update(cx, |s, cx| s.toggle_repo_collapsed(&h_click, &r_click, cx));
@@ -360,6 +477,7 @@ impl Sidebar {
                 RepoDrag {
                     host_id: host_id.clone(),
                     repo: repo.to_owned(),
+                    section: slot.section,
                 },
                 |_, _, _, cx| cx.new(|_| Ghost),
             )
@@ -370,16 +488,46 @@ impl Sidebar {
                     .flex_1()
                     .truncate()
                     .text_size(kit::theme::text::BASE)
-                    .text_color(p.soft)
+                    .text_color(if ps.active || ps.holds_selection {
+                        p.body
+                    } else {
+                        p.quiet
+                    })
                     .child(name.to_owned()),
             )
             .children(cleanup)
-            .child(plus)
+            // The activity gives way to the + on hover (by opacity: a
+            // hover style must not change the layout).
+            .child(
+                div()
+                    .flex_none()
+                    .relative()
+                    .h_full()
+                    .min_w(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .children(trailing_el(repo, &ps.trailing, now, cx).map(|t| {
+                        div()
+                            .when(connected, |d| {
+                                d.group_hover(group.clone(), |s| s.opacity(0.))
+                            })
+                            .child(t)
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right(px(-4.))
+                            .flex()
+                            .items_center()
+                            .child(plus),
+                    ),
+            )
             .context_menu(menu);
 
-        let mut wrapper = self
-            .repo_wrapper(&host_id, repo, i, n, ids, cx)
-            .child(header);
+        let mut wrapper = self.repo_wrapper(&host_id, repo, slot, cx).child(header);
         if !collapsed {
             let mut list = div().mb(px(4.)).flex().flex_col().gap(px(1.));
             for wt in &live {
@@ -537,9 +685,8 @@ impl Sidebar {
         };
         let clearable =
             (current.branch.is_some() && !hidden.branch) || (task.is_some() && !hidden.task);
-        let show_tabs = !tabs.is_empty()
-            && (prefs.sidebar_tabs == SidebarTabs::All
-                || (prefs.sidebar_tabs == SidebarTabs::Selected && selected));
+        let show_tabs =
+            !tabs.is_empty() && shows_worktree_tabs(&prefs, &host_id, &wt.repo.0, selected);
         let row_id: SharedString = format!("wt:{key}").into();
         let menu = menus::worktree_menu(
             &host_id,

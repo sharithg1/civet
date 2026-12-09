@@ -1,5 +1,6 @@
-//! The sidebar's menus as data: the host "…" menu, a project's and a
-//! workspace's right-click menu, a worktree row's right-click menu. Built
+//! The sidebar's menus as data: the host "…" menu, a project's (pin, show /
+//! hide all sessions, hide, stop tracking) and a workspace's
+//! right-click menu, a worktree row's right-click menu. Built
 //! from the store (pure, so tests check the items), turned into
 //! `PopupMenu`s by [`build`], and run by [`run`].
 
@@ -35,6 +36,25 @@ pub enum MenuAction {
     EditRoots {
         host_id: String,
         repo: String,
+    },
+    /// "Pin project" / "Unpin project".
+    SetPinned {
+        host_id: String,
+        repo: String,
+        pinned: bool,
+    },
+    /// "Hide from sidebar" / "Show in sidebar".
+    SetHidden {
+        host_id: String,
+        repo: String,
+        hidden: bool,
+    },
+    /// "Show all sessions" / "Hide all sessions": the lists under every
+    /// worktree of a project.
+    ShowSessions {
+        host_id: String,
+        repo: String,
+        show: bool,
     },
     SendPrompt(String),
     OpenPullRequest(PullRequestInfo),
@@ -149,19 +169,89 @@ pub fn host_menu(host: &HostView) -> Vec<MenuEntry> {
     m
 }
 
+/// What a project's menu depends on.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProjectMenuCtx {
+    pub connected: bool,
+    pub pinned: bool,
+    pub hidden: bool,
+    /// A folder project (one row, no worktrees to expand).
+    pub folder: bool,
+    /// Whether its worktrees list their tabs: Some(all / none), None:
+    /// only the selected one (the `sidebarTabs` default).
+    pub tabs: Option<bool>,
+}
+
 /// A project's (or folder project's) right-click menu (`ProjectMenu`).
-pub fn project_menu(host_id: &str, repo: &str, connected: bool) -> Vec<MenuEntry> {
-    vec![disabled(
+pub fn project_menu(host_id: &str, repo: &str, c: &ProjectMenuCtx) -> Vec<MenuEntry> {
+    let (h, r) = (host_id.to_owned(), repo.to_owned());
+    let mut m = vec![item(
+        if c.pinned {
+            "Unpin project"
+        } else {
+            "Pin project"
+        },
+        Some(if c.pinned {
+            IconName::PinOff
+        } else {
+            IconName::Pin
+        }),
+        MenuAction::SetPinned {
+            host_id: h.clone(),
+            repo: r.clone(),
+            pinned: !c.pinned,
+        },
+    )];
+    if !c.folder {
+        m.push(MenuEntry::Separator);
+        for (label, glyph, show) in [
+            ("Show all sessions", IconName::ChevronsUpDown, true),
+            ("Hide all sessions", IconName::ChevronsDownUp, false),
+        ] {
+            m.push(disabled(
+                item(
+                    label,
+                    Some(glyph),
+                    MenuAction::ShowSessions {
+                        host_id: h.clone(),
+                        repo: r.clone(),
+                        show,
+                    },
+                ),
+                c.tabs == Some(show),
+            ));
+        }
+    }
+    m.push(MenuEntry::Separator);
+    m.push(item(
+        if c.hidden {
+            "Show in sidebar"
+        } else {
+            "Hide from sidebar"
+        },
+        Some(if c.hidden {
+            IconName::Eye
+        } else {
+            IconName::EyeOff
+        }),
+        MenuAction::SetHidden {
+            host_id: h.clone(),
+            repo: r.clone(),
+            hidden: !c.hidden,
+        },
+    ));
+    m.push(disabled(
         item(
             "Stop tracking project…",
-            Some(IconName::EyeOff),
+            Some(IconName::FolderMinus),
             MenuAction::RemoveProject {
-                host_id: host_id.into(),
-                repo: repo.into(),
+                host_id: h,
+                repo: r,
             },
         ),
-        !connected,
-    )]
+        !c.connected,
+    ));
+    m
 }
 
 /// A floating workspace row's right-click menu.
@@ -348,6 +438,23 @@ pub fn run(action: &MenuAction, cx: &mut App) {
         MenuAction::EditRoots { host_id, repo } => state
             .floating
             .update(cx, |f, cx| f.open(Some(host_id), Some(repo), cx)),
+        MenuAction::SetPinned {
+            host_id,
+            repo,
+            pinned,
+        } => store.update(cx, |s, cx| s.set_repo_pinned(&host_id, &repo, pinned, cx)),
+        MenuAction::SetHidden {
+            host_id,
+            repo,
+            hidden,
+        } => store.update(cx, |s, cx| s.set_repo_hidden(&host_id, &repo, hidden, cx)),
+        MenuAction::ShowSessions {
+            host_id,
+            repo,
+            show,
+        } => store.update(cx, |s, cx| {
+            s.set_repo_sessions_shown(&host_id, &repo, show, cx)
+        }),
         MenuAction::SendPrompt(key) => stubs::open_send_prompt(vec![key], cx),
         MenuAction::OpenPullRequest(pr) => store.update(cx, |s, cx| s.open_pull_request(&pr, cx)),
         MenuAction::ClearLabel {

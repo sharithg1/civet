@@ -612,6 +612,43 @@ fn disconnect_forgets_the_host_and_shows_the_connect_screen(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn an_agent_status_change_is_session_activity(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    let stamped = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            state
+                .prefs
+                .read(cx)
+                .get()
+                .worktree_activity
+                .get(&ws_key("h", "a"))
+                .copied()
+        })
+    };
+    let status = |s: &mut Store, status, cx: &mut gpui::Context<Store>| {
+        s.on_daemon_event(
+            DaemonEventPayload {
+                host_id: "h".into(),
+                event: Event::AgentStatus(AgentStatusEvent {
+                    pane: PaneId(1),
+                    status,
+                    previous: AgentStatus::Unknown,
+                    source: AgentStatusSource::Hook,
+                    message: None,
+                    at_ms: 0,
+                }),
+            },
+            cx,
+        )
+    };
+    // The same status again (a resync) is not activity.
+    store.update(cx, |s, cx| status(s, AgentStatus::Unknown, cx));
+    assert_eq!(stamped(cx), None);
+    store.update(cx, |s, cx| status(s, AgentStatus::Running, cx));
+    assert!(stamped(cx).is_some());
+}
+
+#[gpui::test]
 fn browser_tabs_open_after_the_active_tab_and_show_only_while_active(cx: &mut TestAppContext) {
     let (state, store) = seeded(cx);
     let key = ws_key("h", "a");

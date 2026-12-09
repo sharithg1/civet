@@ -229,6 +229,14 @@ impl Store {
                     .then(|| prompt_label(e.message.as_deref()))
                     .flatten();
                 let status = e.status;
+                // A session's activity keeps its project in Recent (a
+                // change only: a resync repeats what the snapshot said).
+                let changed = self
+                    .pane(&host_id, e.pane)
+                    .is_some_and(|p| p.status != status);
+                if changed && status != AgentStatus::Unknown {
+                    self.note_pane_interaction(&host_id, e.pane, cx);
+                }
                 self.patch_pane(
                     &host_id,
                     e.pane,

@@ -97,6 +97,9 @@ pub enum TerminalEvent {
     /// The pane's terminal took focus (a click or the workspace focusing
     /// it): make it the focused pane of its tab (`focusPane`).
     Focused,
+    /// The user typed into the pane (at most every 30 s): the worktree's
+    /// last interaction, for the sidebar's Recent section.
+    Input,
     /// The pane closed on the daemon (killed, or removed): its channel
     /// ended with a close record. The screen stays readable.
     Closed,

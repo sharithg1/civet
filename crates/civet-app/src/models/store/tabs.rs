@@ -9,9 +9,11 @@ use gpui::{Context, Task};
 
 use super::{
     BrowserTab, DEFAULT_SPAWN_SIZE, DiffTarget, FileTab, PaneTab, Store, Tab, TabId, Workspace,
-    gone, on_host, surviving_active, ws_key, wt_key,
+    gone, is_workspace_repo, on_host, surviving_active, ws_key, wt_key,
 };
 use crate::logic::pane_tree::{SplitDirection, leaf, split_leaf};
+use crate::logic::working_set::Section;
+use crate::logic::worktree_view::now_ms;
 use crate::models::layout::{ConfirmRequest, WorktreeRef};
 
 /// How many worktrees the MRU keeps.
@@ -37,10 +39,27 @@ impl Store {
     /// the MRU, closes the switcher and the stats view. On a first visit a
     /// tab opens for every pane already running there.
     pub fn select_worktree(&mut self, host_id: &str, worktree: &str, cx: &mut Context<Self>) {
+        self.note_worktree_interaction(host_id, worktree, cx);
+        self.select_worktree_as(host_id, worktree, true, cx);
+    }
+
+    /// [`Self::select_worktree`] without stamping an interaction or opening
+    /// "Other projects": a selection the app made (on connect).
+    pub fn show_worktree(&mut self, host_id: &str, worktree: &str, cx: &mut Context<Self>) {
+        self.select_worktree_as(host_id, worktree, false, cx);
+    }
+
+    fn select_worktree_as(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        user: bool,
+        cx: &mut Context<Self>,
+    ) {
         let key = ws_key(host_id, worktree);
-        self.reveal_worktree(host_id, worktree, cx);
+        self.reveal_worktree(host_id, worktree, user, cx);
         self.unread.remove(&key);
-        let now = crate::logic::worktree_view::now_ms();
+        let now = now_ms();
         if let Some(prev) = self.active_key()
             && prev != key
         {
@@ -92,24 +111,47 @@ impl Store {
         }
     }
 
-    /// Expands the sidebar host and project holding a worktree.
-    fn reveal_worktree(&mut self, host_id: &str, worktree: &str, cx: &mut Context<Self>) {
+    /// Expands the sidebar host and project holding a worktree, and the
+    /// host's "Other projects" group when the project is in it (`other`).
+    fn reveal_worktree(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        other: bool,
+        cx: &mut Context<Self>,
+    ) {
         let repo = self
             .worktree_info(host_id, worktree)
+            .filter(|(r, _)| !is_workspace_repo(Some(r)))
             .map(|(r, _)| r.repo.id.0.clone());
-        let repo_key = repo.map(|r| wt_key(host_id, &r));
+        let repo_key = repo.as_ref().map(|r| wt_key(host_id, r));
         let p = self.prefs.read(cx).get();
         let host_collapsed = p.collapsed_hosts.get(host_id).copied().unwrap_or(false);
-        let repo_collapsed = repo_key
+        let section = repo
             .as_ref()
-            .is_some_and(|k| p.collapsed_repos.get(k).copied().unwrap_or(false));
-        if host_collapsed || repo_collapsed {
+            .map(|r| self.project_section(host_id, r, p, now_ms()));
+        let repo_collapsed = repo
+            .as_ref()
+            .zip(section)
+            .is_some_and(|(r, s)| self.repo_collapsed_in(host_id, r, s, p));
+        let in_closed_other = other
+            && !p.open_other_projects.contains_key(host_id)
+            && section == Some(Section::Other);
+        if host_collapsed || repo_collapsed || in_closed_other {
             let host_id = host_id.to_owned();
             self.prefs.update(cx, |p, cx| {
                 p.update(cx, |v| {
                     v.collapsed_hosts.remove(&host_id);
-                    if let Some(k) = &repo_key {
-                        v.collapsed_repos.remove(k);
+                    if let Some(k) = repo_key.as_ref().filter(|_| repo_collapsed) {
+                        // Open by hand only where the default is collapsed.
+                        if section == Some(Section::Other) {
+                            super::working_set::set_collapsed(v, k, false);
+                        } else {
+                            v.collapsed_repos.remove(k);
+                        }
+                    }
+                    if in_closed_other {
+                        v.open_other_projects.insert(host_id.clone(), true);
                     }
                 })
             });

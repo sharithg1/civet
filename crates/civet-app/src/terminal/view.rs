@@ -51,6 +51,9 @@ pub use super::options::SCROLLBAR_WIDTH;
 /// input-queue.ts `INPUT_ERROR_INTERVAL_MS`: at most one input error toast
 /// per this long.
 pub const INPUT_ERROR_INTERVAL: Duration = Duration::from_millis(5000);
+
+/// [`ViewEvent::Input`] is emitted at most this often.
+pub const INPUT_EVENT_INTERVAL: Duration = Duration::from_secs(30);
 /// How long the slider stays after a scroll with the pointer elsewhere
 /// (VS Code's scrollbar fade).
 const SLIDER_LINGER: Duration = Duration::from_millis(800);
@@ -111,6 +114,9 @@ pub enum ViewEvent {
     TitleChanged(String),
     /// The terminal took focus.
     Focused,
+    /// The user typed or pasted into the pane (at most once per
+    /// [`INPUT_EVENT_INTERVAL`]).
+    Input,
 }
 
 /// Timings for the Phase 0 measurements (docs/GPUI-PORT.md): how long the
@@ -360,6 +366,8 @@ pub struct TerminalView {
     /// Input errors: when the last was reported, and whether they may be
     /// (the host is connected).
     last_input_error: Option<Instant>,
+    /// When [`ViewEvent::Input`] was last emitted.
+    last_input_event: Option<Instant>,
     report_input_errors: bool,
     title: String,
     _records: Option<Task<()>>,
@@ -419,6 +427,7 @@ impl TerminalView {
             pager: ScrollbackPager::default(),
             gaps: Vec::new(),
             last_input_error: None,
+            last_input_event: None,
             report_input_errors: true,
             title: String::new(),
             _records: None,
@@ -544,6 +553,14 @@ impl TerminalView {
                 self.last_input_error = Some(now);
                 cx.emit(ViewEvent::Error(format!("input: {e}")));
             }
+        }
+        let now = Instant::now();
+        if self
+            .last_input_event
+            .is_none_or(|at| now.duration_since(at) >= INPUT_EVENT_INTERVAL)
+        {
+            self.last_input_event = Some(now);
+            cx.emit(ViewEvent::Input);
         }
         self.restart_blink(cx);
         if self.screen.scroll_to_bottom() {
