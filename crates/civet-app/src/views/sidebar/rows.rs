@@ -17,7 +17,7 @@ use super::menus::{self, WorktreeMenuCtx};
 use super::stubs;
 use super::{Ghost, RepoDrag, Sidebar, drop_line_el, row_action};
 use crate::app_state::AppState;
-use crate::logic::prompts::{prompt_preview, trigger_label};
+use crate::logic::prompts::prompt_preview;
 use crate::logic::reorder::drop_line;
 use crate::logic::worktree_view::{
     ClearedLabel, agent_name, ago, basename, cleared_parts, now_ms, worktree_branch, worktree_dot,
@@ -87,15 +87,6 @@ impl Sidebar {
         let repo = ws.repo.id.0.clone();
         let (wt, selected) = self.root_of(&host_id, &repo, cx);
         let roots = ws.roots.clone().unwrap_or_default();
-        let mut title = vec![
-            format!("{} · workspace", ws.repo.name),
-            format!("{}:{}", host.label, ws.repo.path),
-        ];
-        title.extend(
-            roots
-                .iter()
-                .map(|r| format!("→ {}{}", r.path, if r.missing { " (missing)" } else { "" })),
-        );
         let missing = roots.iter().any(|r| r.missing);
         let count = if roots.len() == 1 {
             "1 root".to_owned()
@@ -105,10 +96,8 @@ impl Sidebar {
         let entries = menus::workspace_menu(&host_id, &repo, host.connected());
         let wid = wt.map(|w| w.id.0);
         let id: SharedString = format!("ws:{host_id}:{repo}").into();
-        let menu = self.row_menu(id.clone(), entries, cx);
-        let menu_open = self.row_menu_is_open(&id);
+        let menu = self.row_menu(entries);
         plain_row(id, selected, cx)
-            .when(!menu_open, |d| d.tooltip(tooltip(title.join("\n"))))
             .on_click(move |_, _, cx| {
                 if let Some(w) = &wid {
                     select(&host_id, w, cx);
@@ -178,19 +167,12 @@ impl Sidebar {
         let p = cx.palette().clone();
         let host_id = host.host_id.clone();
         let (wt, selected) = self.root_of(&host_id, repo, cx);
-        let title = format!(
-            "{name} · folder (no git)\n{}:{}",
-            host.label,
-            wt.as_ref().map_or("", |w| w.path.as_str())
-        );
         let entries = menus::project_menu(&host_id, repo, host.connected());
         let wid = wt.map(|w| w.id.0);
         let h = host_id.clone();
         let id: SharedString = format!("folder:{host_id}:{repo}").into();
-        let menu = self.row_menu(id.clone(), entries, cx);
-        let menu_open = self.row_menu_is_open(&id);
+        let menu = self.row_menu(entries);
         let row = plain_row(id, selected, cx)
-            .when(!menu_open, |d| d.tooltip(tooltip(title)))
             .on_click(move |_, _, cx| {
                 if let Some(w) = &wid {
                     select(&h, w, cx);
@@ -293,12 +275,7 @@ impl Sidebar {
                 d.child(icon(IconName::ChevronDown, 16., p.quiet))
             });
         let head_id: SharedString = format!("project-head:{host_id}:{repo}").into();
-        let menu = self.row_menu(
-            head_id.clone(),
-            menus::project_menu(&host_id, repo, connected),
-            cx,
-        );
-        let menu_open = self.row_menu_is_open(&head_id);
+        let menu = self.row_menu(menus::project_menu(&host_id, repo, connected));
         let (h_new, r_new) = (host_id.clone(), repo.to_owned());
         let plus = row_action(
             SharedString::from(format!("project-new:{host_id}:{repo}")),
@@ -374,9 +351,6 @@ impl Sidebar {
             .rounded(kit::theme::radius::MD)
             .px(px(8.))
             .hover(move |s| s.bg(hover))
-            .when(!menu_open, |d| {
-                d.tooltip(tooltip("Click to collapse, drag to reorder"))
-            })
             .on_click(move |_, _, cx| {
                 if let Some(s) = AppState::try_store(cx) {
                     s.update(cx, |s, cx| s.toggle_repo_collapsed(&h_click, &r_click, cx));
@@ -485,7 +459,6 @@ impl Sidebar {
         let connected = host.connected();
         let picked = stubs::prompt_picked(&key, cx);
         let life = stubs::worktree_lifecycle(&host_id, &wt.repo.0, &wt.id.0, cx);
-        let spend = stubs::worktree_spend(&host_id, &wt.id.0, cx);
         let busy = stubs::changes_busy(&key, cx);
         let lifecycle_supported = stubs::lifecycle_supported(&host_id, cx);
         let prefs = self.state.prefs.read(cx).get().clone();
@@ -535,8 +508,6 @@ impl Sidebar {
                 (p.id, format!("{kind} {n}"))
             })
             .collect();
-        let pane_titles: std::collections::HashMap<_, _> =
-            panes.iter().map(|p| (p.id, p.title.clone())).collect();
 
         let current = ClearedLabel {
             branch: wt.branch.clone(),
@@ -569,28 +540,7 @@ impl Sidebar {
         let show_tabs = !tabs.is_empty()
             && (prefs.sidebar_tabs == SidebarTabs::All
                 || (prefs.sidebar_tabs == SidebarTabs::Selected && selected));
-        let tooltip_text = if removing {
-            format!("Removing {}:{}…", host.label, wt.path)
-        } else {
-            let ahead_behind = life.as_ref().and_then(|l| {
-                let base = l.base.as_deref()?;
-                (l.ahead > 0 || l.behind > 0)
-                    .then(|| stubs::ahead_behind_title(l.ahead, l.behind, base))
-            });
-            [
-                use_task.then(|| branch.clone()),
-                Some(format!("{}:{}", host.label, wt.path)),
-                wt.is_main.then(|| "Default worktree".to_owned()),
-                ahead_behind,
-                spend,
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n")
-        };
         let row_id: SharedString = format!("wt:{key}").into();
-        let menu_open = self.row_menu_is_open(&row_id);
         let menu = menus::worktree_menu(
             &host_id,
             wt,
@@ -722,9 +672,6 @@ impl Sidebar {
                         .gap(px(8.))
                         .pl(px(26.))
                         .text_size(kit::theme::text::SM)
-                        .when(!menu_open, |d| {
-                            d.tooltip(tooltip(format!("{} · {}", t.label, t.what.text)))
-                        })
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             let Some(s) = AppState::try_store(cx) else {
@@ -779,11 +726,6 @@ impl Sidebar {
             let mut col = div().mt(px(-2.)).mb(px(4.)).flex().flex_col();
             for (qi, q) in queued.iter().enumerate() {
                 let next = qi == 0 || queued[qi - 1].pane != q.pane;
-                let pane_title = pane_titles
-                    .get(&q.pane)
-                    .filter(|t| !t.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| format!("pane {}", q.pane.0));
                 let g: SharedString = format!("qp:{key}:{}", q.id).into();
                 let (h1, h2, id) = (host_id.clone(), host_id.clone(), q.id);
                 let (soft, hs, body) = (p.soft, p.hover_strong, p.body);
@@ -797,14 +739,6 @@ impl Sidebar {
                         .gap(px(8.))
                         .pl(px(26.))
                         .text_size(kit::theme::text::SM)
-                        .when(!menu_open, |d| {
-                            d.tooltip(tooltip(format!(
-                                "Queued for {pane_title}, sent {}{}\n\n{}",
-                                trigger_label(q.trigger),
-                                if next { "" } else { " (after the one above)" },
-                                q.text
-                            )))
-                        })
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             stubs::edit_queued_prompt(&h1, id, cx);
@@ -871,7 +805,6 @@ impl Sidebar {
             .when(!selected && !removing, |d| d.hover(move |s| s.bg(hover)))
             .when(archived && !selected, |d| d.opacity(0.6))
             .when(removing, |d| d.opacity(0.5))
-            .when(!menu_open, |d| d.tooltip(tooltip(tooltip_text)))
             .on_click(move |e: &ClickEvent, _: &mut Window, cx: &mut App| {
                 if removing {
                     return;
@@ -901,8 +834,7 @@ impl Sidebar {
         if removing {
             row.into_any_element()
         } else {
-            row.context_menu(self.row_menu(row_id, menu, cx))
-                .into_any_element()
+            row.context_menu(self.row_menu(menu)).into_any_element()
         }
     }
 }

@@ -1069,8 +1069,7 @@ impl ChangesTab {
                     .font_family(MONO_FONT)
                     .text_size(text::XS)
                     .text_color(p.soft)
-                    .child(name.clone())
-                    .tooltip(tooltip(name.clone())),
+                    .child(name.clone()),
             );
         if let Some(up) = &branch.upstream
             && (branch.ahead > 0 || branch.behind > 0)
@@ -1332,11 +1331,7 @@ impl ChangesTab {
     ) -> AnyElement {
         let p = cx.palette().clone();
         let (name, dir) = split_path(&change.path);
-        let (letter, label, color) = change_kind(change.kind);
-        let title = match &change.old_path {
-            Some(old) => format!("{label}: {old} → {}", change.path),
-            None => format!("{label}: {}", change.path),
-        };
+        let (letter, _, color) = change_kind(change.kind);
         let deleted = change.kind == civet_proto::GitChangeKind::Deleted;
         let path = change.path.clone();
         let targets = self.targets(side, &path, cx);
@@ -1411,7 +1406,6 @@ impl ChangesTab {
                     .pl(px(6.))
                     .cursor_pointer()
                     .text_size(text::SM)
-                    .tooltip(tooltip(title))
                     .on_click(move |e: &ClickEvent, _, cx| {
                         let (mods, count) = (e.modifiers(), e.click_count());
                         let _ = this

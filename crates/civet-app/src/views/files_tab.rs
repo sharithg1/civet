@@ -29,8 +29,8 @@ use gpui::{
 use gpui_component::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 
-use super::chrome::{IconName, icon, icon_button, tooltip};
-use super::file_view::{abs_path, copy_with_toast, format_bytes};
+use super::chrome::{IconName, icon, icon_button};
+use super::file_view::{abs_path, copy_with_toast};
 use crate::app_state::AppState;
 use crate::logic::fuzzy::{FUZZY_LIMIT, FuzzyMatch, fuzzy_filter};
 use crate::models::fileops::{
@@ -223,10 +223,6 @@ pub struct FilesTab {
     menu: MenuTarget,
     /// A row took this right-click (else the root did).
     menu_from_row: bool,
-    /// No row tooltips until the pointer enters a row again: the menu
-    /// opens at the pointer, so the right-clicked row stays hovered and
-    /// its tooltip would cover the menu's first item.
-    tips_off: bool,
     focus: FocusHandle,
     /// The folder a drag would drop into ("" the root).
     drop_target: Option<String>,
@@ -320,7 +316,6 @@ impl FilesTab {
             name: None,
             menu: MenuTarget::default(),
             menu_from_row: false,
-            tips_off: false,
             focus: cx.focus_handle(),
             drop_target: None,
             in_tree: false,
@@ -629,7 +624,6 @@ impl FilesTab {
             paths,
         };
         self.menu_from_row = true;
-        self.tips_off = true;
         cx.notify();
     }
 
@@ -1433,11 +1427,6 @@ impl FilesTab {
     ) -> AnyElement {
         let dir = entry.kind == FileKind::Dir;
         let hover = p.hover;
-        let title = if dir {
-            path.to_owned()
-        } else {
-            format!("{path} · {}", format_bytes(entry.size))
-        };
         let fg = if selected {
             p.body
         } else if entry.ignored {
@@ -1480,13 +1469,6 @@ impl FilesTab {
             .when(selected, |d| d.bg(p.card))
             .hover(move |s| s.bg(hover))
             .when(cut, |d| d.opacity(0.5))
-            .when(!self.tips_off, |d| d.tooltip(tooltip(title)))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if *hovered && this.tips_off {
-                    this.tips_off = false;
-                    cx.notify();
-                }
-            }))
             .child(Self::chevron(dir, open, p))
             .child(icon(entry_icon(entry, open), 14., p.quiet))
             .child(div().min_w_0().truncate().child(entry.name.clone()))

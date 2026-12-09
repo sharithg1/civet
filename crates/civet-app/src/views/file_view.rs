@@ -633,7 +633,6 @@ impl FileView {
                     .font_family(MONO_FONT)
                     .text_size(text::XS)
                     .text_color(p.soft)
-                    .tooltip(tooltip(self.path.clone()))
                     .child(self.path.clone()),
             )
             .children(edit_state)
