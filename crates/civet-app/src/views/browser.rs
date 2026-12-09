@@ -76,7 +76,14 @@
 //!   itself (`NSMicrophoneUsageDescription` / `NSCameraUsageDescription` in
 //!   `bundle/Info.plist`, and the hardened runtime's audio-input / camera
 //!   entitlements in `bundle/Civet.entitlements`).
+//! - `window.open` / `target=_blank` open the URL in a new browser tab
+//!   beside the page's (`createWebViewWithConfiguration:…` returns nil);
+//!   `window.opener` is then null, so popup-based logins don't work
+//!   (redirect-based ones, like Okta's here, do).
 //! - `inspectable` for Safari's Web Inspector (macOS 13.3+).
+//! - Browser tabs come back after a relaunch (their current URLs, by
+//!   worktree, in the prefs' `browserTabs`; `Store::restore_browser_tabs`),
+//!   after the worktree's pane tabs; a page loads when its tab first shows.
 //!
 //! Opening one: ⇧⌘O ([`crate::actions::NewBrowserTab`]) on
 //! `$CIVET_BROWSER_URL`, else `http://localhost:3000` ([`default_url`]);
@@ -97,11 +104,21 @@
 //! when their tab closes; focus moves into a shown page and out on a press
 //! elsewhere, a dialog, or the tab hiding; the Workspace shortcuts dispatch
 //! from the page's focus; the toolbar and navigation keys drive the page;
-//! navigation events update the URL bar, the tab title and the error page.
-//! The WebKit side (delegate, KVO) can't run in `#[gpui::test]`s (a
-//! placeholder stands in), so it needs a visible run. The user's visible
-//! run of the prototype confirmed placement, overlays over the page, focus
-//! and the key-equivalent round trip.
+//! navigation events update the URL bar, the tab title and the error page;
+//! opening from the Ports tab and terminal links (same-port forward,
+//! origin reuse, taken-port toast); per-host stores and clearing them;
+//! `window.open` tabs; restoring tabs.
+//!
+//! The WebKit side (delegate, KVO, data stores) can't run in
+//! `#[gpui::test]`s (a placeholder stands in). A hidden dev run
+//! (`CIVET_DEV_BACKGROUND`, offscreen screenshots) confirmed it against
+//! real WebKit: a page's title and URL reach the tab and URL bar, ⌘L /
+//! typing / Enter load, ⌘[ goes back, a dead port shows the error page with
+//! the failing URL. Not yet seen on screen: the mic / camera prompts (they
+//! need the bundled, signed app), persistence across a relaunch, a remote
+//! host's forwarded port, `window.open`. The user's visible run of the
+//! prototype confirmed placement, overlays over the page, focus and the
+//! key-equivalent round trip.
 //!
 //! # Remaining risks
 //!
@@ -120,6 +137,13 @@
 //!   `NSAllowsArbitraryLoadsInWebContent` in the bundle's plist.
 //! - A page's own ⌘K / ⌘D / ⌘, / ⌘L / ⌘R / ⌘[ / ⌘] never fire (reserved
 //!   for the app).
+//! - Before macOS 14 cookies live in memory only (no
+//!   `dataStoreForIdentifier:`): a login lasts until the app quits.
+//! - Mic / camera: an unbundled `cargo run` has no usage descriptions, so
+//!   macOS may refuse (or kill the app on) a capture; test it from
+//!   `scripts/bundle.sh`'s app. Non-loopback origins are always denied.
+//! - Saved browser tabs of a worktree removed while Civet wasn't running
+//!   stay in the prefs (harmless, never shown) until that key is reused.
 //!
 //! `#[gpui::test]`s can't show a WKWebView (offscreen windows), but the test
 //! platform attaches any pointer as a native view, so the tests use a
@@ -246,6 +270,8 @@ pub enum WebEvent {
     Started,
     /// A load failed (shown unless it was only cancelled).
     Failed(LoadFailure),
+    /// The page opened a window (`window.open`, `target=_blank`): its URL.
+    OpenWindow(String),
 }
 
 /// What a [`BrowserView`] tells the workspace.
@@ -256,6 +282,8 @@ pub enum BrowserEvent {
         url: Option<String>,
         title: Option<String>,
     },
+    /// The page opened a window: a new browser tab beside this one.
+    OpenTab(String),
 }
 
 /// One browser tab's page.
@@ -551,6 +579,13 @@ impl BrowserView {
         match ev {
             WebEvent::Changed => {}
             WebEvent::Started => self.error = None,
+            WebEvent::OpenWindow(url) => {
+                // A blank window the page would write into can't be a tab.
+                if crate::logic::browser::parse_web_url(&url).is_some() {
+                    cx.emit(BrowserEvent::OpenTab(url));
+                }
+                return;
+            }
             WebEvent::Failed(mut f) => {
                 // No failing URL from WebKit: the one we asked for.
                 f.url = f.url.or_else(|| Some(self.url.clone()));
@@ -856,8 +891,9 @@ mod platform {
         NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest, NSUUID,
     };
     use objc2_web_kit::{
-        WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationDelegate, WKPermissionDecision,
-        WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+        WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction, WKNavigationDelegate,
+        WKPermissionDecision, WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration,
+        WKWebsiteDataStore, WKWindowFeatures,
     };
 
     use super::WebEvent;
@@ -1017,6 +1053,28 @@ mod platform {
         }
 
         unsafe impl WKUIDelegate for Delegate {
+            // `window.open` / `target=_blank`: no second web view here; the
+            // URL opens in a new tab beside this one (`window.opener` is
+            // then null: popup-based logins don't work, redirects do).
+            #[unsafe(method(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+            fn create_web_view(
+                &self,
+                _web: &WKWebView,
+                _config: &WKWebViewConfiguration,
+                action: &WKNavigationAction,
+                _features: &WKWindowFeatures,
+            ) -> *mut WKWebView {
+                // SAFETY: getters on the main thread.
+                let url = unsafe { action.request().URL() }
+                    .and_then(|u| u.absoluteString())
+                    .map(|s| s.to_string());
+                if let Some(url) = url {
+                    self.send(WebEvent::OpenWindow(url));
+                }
+                // nil: WebKit opens no window of its own.
+                std::ptr::null_mut()
+            }
+
             // getUserMedia (macOS 12+; before, WebKit's default applies):
             // `logic::browser::media_decision`. macOS then asks the user
             // once for Civet itself (Info.plist's usage descriptions).

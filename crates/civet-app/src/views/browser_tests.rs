@@ -516,3 +516,35 @@ fn an_error_without_a_url_names_the_url_asked_for(cx: &mut TestAppContext) {
         assert_eq!(e.url.as_deref(), Some("http://localhost:3001"));
     });
 }
+
+#[gpui::test]
+fn a_window_the_page_opens_becomes_a_tab_beside_it(cx: &mut TestAppContext) {
+    let (state, root, vcx) = open(cx);
+    vcx.simulate_keystrokes("cmd-shift-o");
+    let tab = active_tab(&state, vcx).unwrap().id();
+    let b = browser(&root, tab, vcx);
+    // about:blank (a window the page writes into) is not a tab.
+    vcx.update(|_, cx| {
+        let b = b.read(cx);
+        b.send_web_event(super::browser::WebEvent::OpenWindow("about:blank".into()));
+        b.send_web_event(super::browser::WebEvent::OpenWindow(
+            "http://localhost:3000/docs".into(),
+        ));
+    });
+    vcx.run_until_parked();
+    let Some(Tab::Browser(opened)) = active_tab(&state, vcx) else {
+        panic!("a browser tab is active");
+    };
+    assert_ne!(opened.id, tab);
+    assert_eq!(opened.url, "http://localhost:3000/docs");
+    vcx.update(|_, cx| {
+        let ws = state.store.read(cx).active_workspace().unwrap();
+        let ids: Vec<_> = ws.tabs.iter().map(|t| t.id()).collect();
+        let at = ids.iter().position(|i| *i == tab).unwrap();
+        assert_eq!(ids.get(at + 1), Some(&opened.id), "right after it");
+        assert_eq!(
+            ws.tabs.iter().filter(|t| t.as_browser().is_some()).count(),
+            2
+        );
+    });
+}

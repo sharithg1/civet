@@ -200,9 +200,13 @@ impl WorkspaceView {
             let id = tab.id;
             // The tab strip follows the page's URL and title.
             let sub = cx.subscribe(&view, move |_, _, e: &BrowserEvent, cx| {
-                let BrowserEvent::PageChanged { url, title } = e;
-                store.update(cx, |s, cx| {
-                    s.set_browser_page(id, url.clone(), title.clone(), cx)
+                store.update(cx, |s, cx| match e {
+                    BrowserEvent::PageChanged { url, title } => {
+                        s.set_browser_page(id, url.clone(), title.clone(), cx)
+                    }
+                    BrowserEvent::OpenTab(url) => {
+                        s.open_browser_tab_beside(id, url, cx);
+                    }
                 });
             });
             self.browser_subs.insert(tab.id, sub);

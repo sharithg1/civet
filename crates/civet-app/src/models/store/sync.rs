@@ -221,6 +221,9 @@ impl Store {
             self.unread.remove(key);
         }
         self.mru.retain(|key| !gone.contains(key));
+        if !gone.is_empty() {
+            self.save_browser_tabs(cx);
+        }
         let main = list.iter().find(|w| w.is_main).map(|w| w.id.0.clone());
         self.worktrees.insert(k, list);
         cx.notify();

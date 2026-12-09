@@ -692,6 +692,51 @@ impl Store {
         if before != after && self.active_key().as_deref() == Some(key) {
             self.layout.update(cx, |l, cx| l.set_stats_open(false, cx));
         }
+        self.save_browser_tabs(cx);
+        cx.notify();
+    }
+
+    /// Every worktree's browser tabs (their current URLs), as the prefs
+    /// keep them for the next launch.
+    pub fn browser_tab_urls(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        self.workspaces
+            .iter()
+            .filter_map(|(key, w)| {
+                let urls: Vec<String> = w
+                    .tabs
+                    .iter()
+                    .filter_map(Tab::as_browser)
+                    .map(|b| b.current_url().to_owned())
+                    .collect();
+                (!urls.is_empty()).then(|| (key.clone(), urls))
+            })
+            .collect()
+    }
+
+    /// Writes [`Self::browser_tab_urls`] to the prefs when it changed.
+    pub(crate) fn save_browser_tabs(&self, cx: &mut Context<Self>) {
+        let urls = self.browser_tab_urls();
+        if self.prefs.read(cx).get().browser_tabs != urls {
+            self.prefs
+                .update(cx, |p, cx| p.update(cx, |v| v.browser_tabs = urls));
+        }
+    }
+
+    /// At launch: the browser tabs the prefs kept, at the end of their
+    /// worktrees' tabs, not active (a pane tab is, once the host's panes
+    /// arrive). Their pages load when first shown.
+    pub fn restore_browser_tabs(&mut self, cx: &mut Context<Self>) {
+        let saved = self.prefs.read(cx).get().browser_tabs.clone();
+        for (key, urls) in saved {
+            for url in urls {
+                let id = self.next_tab_id();
+                self.workspaces
+                    .entry(key.clone())
+                    .or_default()
+                    .tabs
+                    .push(Tab::Browser(BrowserTab::new(id, &url)));
+            }
+        }
         cx.notify();
     }
 

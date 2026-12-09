@@ -60,7 +60,13 @@ impl Store {
         });
         cx.notify();
 
-        if self.workspaces.get(&key).is_none_or(|w| w.tabs.is_empty()) {
+        // Browser tabs restored at launch don't count: the panes still
+        // need their tabs.
+        if self
+            .workspaces
+            .get(&key)
+            .is_none_or(|w| w.tabs.iter().all(|t| t.as_browser().is_some()))
+        {
             let panes: Vec<PaneId> = self
                 .panes_of_worktree(host_id, worktree)
                 .iter()
@@ -69,11 +75,17 @@ impl Store {
             for p in panes {
                 self.open_pane_in_tab(host_id, worktree, p, false, cx);
             }
-            let first = self
-                .workspaces
-                .get(&key)
-                .and_then(|w| w.tabs.first())
-                .map(Tab::id);
+            // Restored browser tabs go after the pane tabs.
+            if let Some(w) = self.workspaces.get_mut(&key) {
+                w.tabs.sort_by_key(|t| t.as_browser().is_some());
+            }
+            let first = self.workspaces.get(&key).and_then(|w| {
+                w.tabs
+                    .iter()
+                    .find(|t| t.as_panes().is_some())
+                    .or(w.tabs.first())
+                    .map(Tab::id)
+            });
             if let Some(first) = first {
                 self.update_workspace(&key, |w| w.active_tab = Some(first), cx);
             }
@@ -366,6 +378,20 @@ impl Store {
             }
             _ => self.open_browser_tab(host_id, worktree, url, cx),
         }
+    }
+
+    /// A new browser tab on `url` in the worktree of browser tab `tab`
+    /// (its page opened a window), right after the active tab.
+    pub fn open_browser_tab_beside(
+        &mut self,
+        tab: TabId,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<TabId> {
+        let key = self.workspace_of_browser_tab(tab)?;
+        let (host, worktree) = super::split_key(&key);
+        let (host, worktree) = (host.to_owned(), worktree.to_owned());
+        self.open_browser_tab(&host, &worktree, url, cx)
     }
 
     /// The wsKey of the workspace holding browser tab `tab`.
