@@ -14,6 +14,7 @@ use gpui::{Context, Task};
 
 use super::{DEFAULT_SPAWN_SIZE, Store, gone, is_folder_repo, is_workspace_repo, ws_key, wt_key};
 use crate::logic::shell_words::{agent_of, parse_command};
+use crate::logic::working_set::Section;
 use crate::logic::worktree_view::{ClearedLabel, worktree_branch};
 use crate::models::layout::ConfirmRequest;
 use crate::models::prefs::{AgentKind, CreateStep, apply_order, step_agent};
@@ -118,9 +119,7 @@ impl Store {
             this.update(cx, |s, cx| {
                 let id = repo.repo.id.0.clone();
                 let k = wt_key(&host_id, &id);
-                if s.prefs.read(cx).get().collapsed_repos.contains_key(&k) {
-                    s.toggle_repo_collapsed(&host_id, &id, cx);
-                }
+                // Selecting it stamps it into Recent and opens it.
                 let list = s.worktrees.get(&k).cloned().unwrap_or_default();
                 let main = list.iter().find(|w| w.is_main).or(list.first());
                 if let Some(main) = main {
@@ -912,12 +911,18 @@ impl Store {
                 .map(|r| r.repo.id.0.clone());
             let sections = self.project_sections(&host_id, cx);
             let other_open = !visible_only || self.other_projects_open(&host_id, cx);
-            let repos: Vec<String> = workspaces
-                .chain(sections.walk(other_open).cloned())
+            // Floating workspaces: never collapsed by default.
+            let repos: Vec<(String, Section)> = workspaces
+                .map(|r| (r, Section::Recent))
+                .chain(
+                    sections
+                        .walk(other_open)
+                        .map(|r| (r.clone(), sections.section_of(r).unwrap_or(Section::Other))),
+                )
                 .collect();
-            for repo in repos {
+            for (repo, section) in repos {
                 let k = wt_key(&host_id, &repo);
-                if visible_only && prefs.collapsed_repos.contains_key(&k) {
+                if visible_only && self.repo_collapsed_in(&host_id, &repo, section, prefs) {
                     continue;
                 }
                 for wt in self.worktrees.get(&k).into_iter().flatten() {
@@ -1027,16 +1032,10 @@ impl Store {
         self.select_worktree(&h, &w, cx);
     }
 
+    /// A project header's click (opening a project is not activity).
     pub fn toggle_repo_collapsed(&mut self, host_id: &str, repo: &str, cx: &mut Context<Self>) {
-        let k = wt_key(host_id, repo);
-        self.prefs.update(cx, |p, cx| {
-            p.update(cx, |v| {
-                if v.collapsed_repos.remove(&k).is_none() {
-                    v.collapsed_repos.insert(k, true);
-                }
-            })
-        });
-        cx.notify();
+        let collapsed = self.repo_collapsed(host_id, repo, cx);
+        self.set_repo_collapsed(host_id, repo, !collapsed, cx);
     }
 
     pub fn toggle_host_collapsed(&mut self, host_id: &str, cx: &mut Context<Self>) {

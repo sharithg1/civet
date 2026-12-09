@@ -115,21 +115,28 @@ impl Store {
         let repo_key = repo.as_ref().map(|r| wt_key(host_id, r));
         let p = self.prefs.read(cx).get();
         let host_collapsed = p.collapsed_hosts.get(host_id).copied().unwrap_or(false);
-        let repo_collapsed = repo_key
+        let section = repo
             .as_ref()
-            .is_some_and(|k| p.collapsed_repos.get(k).copied().unwrap_or(false));
+            .map(|r| self.project_section(host_id, r, p, now_ms()));
+        let repo_collapsed = repo
+            .as_ref()
+            .zip(section)
+            .is_some_and(|(r, s)| self.repo_collapsed_in(host_id, r, s, p));
         let in_closed_other = other
             && !p.open_other_projects.contains_key(host_id)
-            && repo
-                .as_ref()
-                .is_some_and(|r| self.project_section(host_id, r, p, now_ms()) == Section::Other);
+            && section == Some(Section::Other);
         if host_collapsed || repo_collapsed || in_closed_other {
             let host_id = host_id.to_owned();
             self.prefs.update(cx, |p, cx| {
                 p.update(cx, |v| {
                     v.collapsed_hosts.remove(&host_id);
-                    if let Some(k) = &repo_key {
-                        v.collapsed_repos.remove(k);
+                    if let Some(k) = repo_key.as_ref().filter(|_| repo_collapsed) {
+                        // Open by hand only where the default is collapsed.
+                        if section == Some(Section::Other) {
+                            super::working_set::set_collapsed(v, k, false);
+                        } else {
+                            v.collapsed_repos.remove(k);
+                        }
                     }
                     if in_closed_other {
                         v.open_other_projects.insert(host_id.clone(), true);

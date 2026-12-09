@@ -3,13 +3,15 @@
 //! saved per-worktree "last interaction" stamps behind it.
 //!
 //! - **Pinned**: pinned by hand (and not hidden).
-//! - **Recent**: interacted with in the last [`RECENT_WINDOW_MS`], or an
-//!   agent is working in one of its worktrees right now.
-//! - **Other projects**: everything else, hidden projects included.
+//! - **Recent** (the working set): activity in the last
+//!   [`RECENT_WINDOW_MS`] (an interaction, a session started, an agent's
+//!   status changing), an agent working right now, or the selection.
+//! - **Other projects** (the library): everything else, hidden projects
+//!   included. Its projects start collapsed.
 //!
-//! Sections never sort by activity: each keeps the user's drag order, and a
-//! project only moves between sections (pin / unpin, hide, entering or
-//! leaving the window).
+//! Pinned projects never age out. Sections never sort by activity: each
+//! keeps the user's drag order, and a project only moves between sections
+//! (pin / unpin, hide, entering or leaving the window).
 
 use std::collections::BTreeMap;
 
@@ -37,6 +39,8 @@ pub struct Activity {
     pub last: Option<u64>,
     /// Agents working (running, not exited) in its worktrees now.
     pub working: usize,
+    /// It holds the selected worktree.
+    pub selected: bool,
 }
 
 impl Activity {
@@ -45,9 +49,10 @@ impl Activity {
         self.last = self.last.max(at);
     }
 
-    /// Worked on within the window (or now).
+    /// Worked on within the window, now, or selected.
     pub fn is_recent(&self, now: u64) -> bool {
         self.working > 0
+            || self.selected
             || self
                 .last
                 .is_some_and(|t| now.saturating_sub(t) < RECENT_WINDOW_MS)
@@ -64,6 +69,18 @@ pub fn section_of(pinned: bool, hidden: bool, activity: &Activity, now: u64) -> 
         Section::Recent
     } else {
         Section::Other
+    }
+}
+
+/// Whether a project shows collapsed: as the user last set it, else
+/// collapsed in Other projects (the library) and open elsewhere.
+pub fn is_collapsed(collapsed: bool, expanded: bool, section: Section) -> bool {
+    if collapsed {
+        true
+    } else if expanded {
+        false
+    } else {
+        section == Section::Other
     }
 }
 
@@ -188,16 +205,23 @@ mod tests {
         let idle = Activity::default();
         let fresh = Activity {
             last: Some(NOW - 5 * H),
-            working: 0,
+            ..Activity::default()
         };
         let stale = Activity {
             last: Some(NOW - 49 * H),
-            working: 0,
+            ..Activity::default()
         };
         let working = Activity {
             last: Some(NOW - 200 * H),
             working: 2,
+            ..Activity::default()
         };
+        let selected = Activity {
+            last: Some(NOW - 200 * H),
+            selected: true,
+            ..Activity::default()
+        };
+        assert_eq!(section_of(false, false, &selected, NOW), Section::Recent);
         assert_eq!(section_of(false, false, &idle, NOW), Section::Other);
         assert_eq!(section_of(false, false, &fresh, NOW), Section::Recent);
         assert_eq!(section_of(false, false, &stale, NOW), Section::Other);
@@ -209,7 +233,7 @@ mod tests {
         // The window's edge: 48 h ago is out.
         let edge = Activity {
             last: Some(NOW - 48 * H),
-            working: 0,
+            ..Activity::default()
         };
         assert_eq!(section_of(false, false, &edge, NOW), Section::Other);
     }
@@ -248,15 +272,15 @@ mod tests {
     fn the_trailing_slot_prefers_working_then_age_then_the_pin() {
         let fresh = Activity {
             last: Some(NOW - 5 * H),
-            working: 0,
+            ..Activity::default()
         };
         let stale = Activity {
             last: Some(NOW - 72 * H),
-            working: 0,
+            ..Activity::default()
         };
         let one = Activity {
-            last: None,
             working: 1,
+            ..Activity::default()
         };
         assert_eq!(trailing(false, false, &one, NOW), Trailing::Working(1));
         assert_eq!(trailing(true, true, &one, NOW), Trailing::Working(1));
@@ -267,6 +291,16 @@ mod tests {
         assert_eq!(trailing(true, false, &stale, NOW), Trailing::Pinned);
         assert_eq!(trailing(false, false, &stale, NOW), Trailing::None);
         assert_eq!(trailing(false, true, &fresh, NOW), Trailing::Hidden);
+    }
+
+    #[test]
+    fn other_projects_start_collapsed_unless_set_by_hand() {
+        assert!(is_collapsed(false, false, Section::Other));
+        assert!(!is_collapsed(false, false, Section::Recent));
+        assert!(!is_collapsed(false, false, Section::Pinned));
+        // Set by hand: kept in every section.
+        assert!(!is_collapsed(false, true, Section::Other));
+        assert!(is_collapsed(true, false, Section::Recent));
     }
 
     #[test]

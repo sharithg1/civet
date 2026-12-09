@@ -599,8 +599,8 @@ fn project_and_workspace_menus() {
         [
             "Pin project",
             "---",
-            "Expand all worktrees",
-            "Collapse all worktrees",
+            "Show all sessions",
+            "Hide all sessions",
             "---",
             "Hide from sidebar",
             "Stop tracking project…"
@@ -618,8 +618,8 @@ fn project_and_workspace_menus() {
         [
             "Unpin project",
             "---",
-            "(Expand all worktrees)",
-            "Collapse all worktrees",
+            "(Show all sessions)",
+            "Hide all sessions",
             "---",
             "Hide from sidebar",
             "(Stop tracking project…)"
@@ -1042,9 +1042,18 @@ fn option_arrows_walk_the_sections_in_order(cx: &mut TestAppContext) {
         walk(cx),
         ids(&["wmain", "main", "a", "b", "smain", "umain"])
     );
+    // Open, its projects are still collapsed until opened by hand.
     state
         .store
         .update(cx, |s, cx| s.toggle_other_projects("h", cx));
+    assert_eq!(
+        walk(cx),
+        ids(&["wmain", "main", "a", "b", "smain", "umain"])
+    );
+    state.store.update(cx, |s, cx| {
+        s.toggle_repo_collapsed("h", "t", cx);
+        s.toggle_repo_collapsed("h", "v", cx);
+    });
     assert_eq!(
         walk(cx),
         ids(&[
@@ -1159,15 +1168,15 @@ fn the_project_menu_pins_hides_and_expands(cx: &mut TestAppContext) {
     assert!(bounds(vcx, "project-head:s").is_some());
     assert!(bounds(vcx, "other-projects:h").is_none());
 
-    // Expand all: every worktree of r lists its tabs (a has a session).
+    // Show all sessions: under every worktree of r (a has a session).
     let h = |vcx: &mut VisualTestContext| bounds(vcx, "wt:a").unwrap().size.height;
     let before = h(vcx);
     run(
         vcx,
-        MenuAction::ExpandWorktrees {
+        MenuAction::ShowSessions {
             host_id: "h".into(),
             repo: "r".into(),
-            expand: true,
+            show: true,
         },
     );
     assert!(h(vcx) > before);
@@ -1182,15 +1191,81 @@ fn the_project_menu_pins_hides_and_expands(cx: &mut TestAppContext) {
             Some(&true)
         )
     });
-    // Collapse all: none do, the selected one included.
+    // Hide all sessions: none, the selected one included; its row stays.
     click(vcx, "wt:a", Modifiers::none());
     run(
         vcx,
-        MenuAction::ExpandWorktrees {
+        MenuAction::ShowSessions {
             host_id: "h".into(),
             repo: "r".into(),
-            expand: false,
+            show: false,
         },
     );
     assert_eq!(h(vcx), before);
+}
+
+#[gpui::test]
+fn other_projects_start_collapsed_and_keep_a_manual_open(cx: &mut TestAppContext) {
+    let state = working_set(cx);
+    // From an older prefs file: r collapsed by hand stays collapsed.
+    state.prefs.update(cx, |p, cx| {
+        p.update(cx, |v| {
+            v.collapsed_repos.insert(wt_key("h", "r"), true);
+        })
+    });
+    state
+        .store
+        .update(cx, |s, cx| s.toggle_other_projects("h", cx));
+    let (_view, vcx) = open(cx);
+    assert!(bounds(vcx, "wt:a").is_none(), "r kept collapsed");
+    assert!(bounds(vcx, "wt:smain").is_some(), "Recent opens by default");
+    // The library: headers only.
+    assert!(bounds(vcx, "project-head:t").is_some());
+    assert!(bounds(vcx, "wt:tmain").is_none());
+    assert!(bounds(vcx, "wt:vmain").is_none());
+    // Opening one by hand sticks; opening is not activity (t stays put).
+    click(vcx, "project-head:t", Modifiers::none());
+    assert!(bounds(vcx, "wt:tmain").is_some());
+    vcx.update(|_, cx| {
+        let p = state.prefs.read(cx).get();
+        assert!(p.expanded_repos.contains_key(&wt_key("h", "t")));
+        assert!(now_ms() - p.worktree_activity[&ws_key("h", "tmain")] >= 72 * HOUR);
+        assert_eq!(
+            state
+                .store
+                .read(cx)
+                .project_sections("h", cx)
+                .section_of("t"),
+            Some(Section::Other)
+        );
+    });
+    // s aging out of Recent collapses into the library.
+    vcx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.worktree_activity
+                    .insert(ws_key("h", "smain"), now_ms() - 50 * HOUR);
+            })
+        });
+    });
+    draw(vcx);
+    assert!(bounds(vcx, "project-head:s").is_some());
+    assert!(bounds(vcx, "wt:smain").is_none());
+}
+
+#[gpui::test]
+fn the_selected_project_is_in_recent(cx: &mut TestAppContext) {
+    let state = working_set(cx);
+    // An app-made selection stamps nothing, yet t is the working set now.
+    state
+        .store
+        .update(cx, |s, cx| s.show_worktree("h", "tmain", cx));
+    cx.read(|cx| {
+        let store = state.store.read(cx);
+        let sec = store.project_sections("h", cx);
+        assert_eq!(sec.section_of("t"), Some(Section::Recent));
+        assert!(!store.repo_collapsed("h", "t", cx));
+        // Pinned projects never age out.
+        assert_eq!(sec.section_of("w"), Some(Section::Pinned));
+    });
 }

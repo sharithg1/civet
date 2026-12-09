@@ -141,12 +141,6 @@ impl Sidebar {
             prefs.hidden_repos.contains_key(&k),
         );
         let activity = store.project_activity(host_id, repo, prefs);
-        let holds_selection = store.active.as_ref().is_some_and(|a| {
-            a.host_id == host_id
-                && store
-                    .worktree(host_id, &a.worktree)
-                    .is_some_and(|w| w.repo.0 == repo)
-        });
         let tabs = prefs
             .repo_worktree_tabs
             .get(&k)
@@ -159,7 +153,7 @@ impl Sidebar {
         ProjectState {
             trailing: working_set::trailing(pinned, hidden, &activity, now),
             active: activity.is_recent(now),
-            holds_selection,
+            holds_selection: activity.selected,
             menu: ProjectMenuCtx {
                 connected,
                 pinned,
@@ -370,7 +364,7 @@ impl Sidebar {
                 .as_ref()
                 .filter(|a| a.host_id == host_id && archived.iter().any(|w| w.id.0 == a.worktree))
                 .and_then(|a| store.seen.get(&ws_key(&host_id, &a.worktree)).copied());
-            (prefs.collapsed_repos.contains_key(&key), live, archived, at)
+            (store.repo_collapsed(&host_id, repo, cx), live, archived, at)
         };
         // Selecting an archived worktree (from the switcher, say) opens the
         // group, again on every re-selection.

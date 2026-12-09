@@ -1,5 +1,5 @@
-//! The sidebar's menus as data: the host "…" menu, a project's (pin, expand
-//! / collapse its worktrees, hide, stop tracking) and a workspace's
+//! The sidebar's menus as data: the host "…" menu, a project's (pin, show /
+//! hide all sessions, hide, stop tracking) and a workspace's
 //! right-click menu, a worktree row's right-click menu. Built
 //! from the store (pure, so tests check the items), turned into
 //! `PopupMenu`s by [`build`], and run by [`run`].
@@ -49,11 +49,12 @@ pub enum MenuAction {
         repo: String,
         hidden: bool,
     },
-    /// "Expand all worktrees" / "Collapse all worktrees": their tab lists.
-    ExpandWorktrees {
+    /// "Show all sessions" / "Hide all sessions": the lists under every
+    /// worktree of a project.
+    ShowSessions {
         host_id: String,
         repo: String,
-        expand: bool,
+        show: bool,
     },
     SendPrompt(String),
     OpenPullRequest(PullRequestInfo),
@@ -203,21 +204,21 @@ pub fn project_menu(host_id: &str, repo: &str, c: &ProjectMenuCtx) -> Vec<MenuEn
     )];
     if !c.folder {
         m.push(MenuEntry::Separator);
-        for (label, glyph, expand) in [
-            ("Expand all worktrees", IconName::ChevronsUpDown, true),
-            ("Collapse all worktrees", IconName::ChevronsDownUp, false),
+        for (label, glyph, show) in [
+            ("Show all sessions", IconName::ChevronsUpDown, true),
+            ("Hide all sessions", IconName::ChevronsDownUp, false),
         ] {
             m.push(disabled(
                 item(
                     label,
                     Some(glyph),
-                    MenuAction::ExpandWorktrees {
+                    MenuAction::ShowSessions {
                         host_id: h.clone(),
                         repo: r.clone(),
-                        expand,
+                        show,
                     },
                 ),
-                c.tabs == Some(expand),
+                c.tabs == Some(show),
             ));
         }
     }
@@ -447,12 +448,12 @@ pub fn run(action: &MenuAction, cx: &mut App) {
             repo,
             hidden,
         } => store.update(cx, |s, cx| s.set_repo_hidden(&host_id, &repo, hidden, cx)),
-        MenuAction::ExpandWorktrees {
+        MenuAction::ShowSessions {
             host_id,
             repo,
-            expand,
+            show,
         } => store.update(cx, |s, cx| {
-            s.set_repo_worktrees_expanded(&host_id, &repo, expand, cx)
+            s.set_repo_sessions_shown(&host_id, &repo, show, cx)
         }),
         MenuAction::SendPrompt(key) => stubs::open_send_prompt(vec![key], cx),
         MenuAction::OpenPullRequest(pr) => store.update(cx, |s, cx| s.open_pull_request(&pr, cx)),

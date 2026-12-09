@@ -27,7 +27,7 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     ArrowRightLeft,
     ArrowRightToLine,
     Brush,
-    // The sidebar's project menu (Expand all worktrees).
+    // The sidebar's project menu (Show all sessions).
     ChevronsUpDown,
     CloudUpload,
     // The status bar's Keep Mac Awake cup.

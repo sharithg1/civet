@@ -1,6 +1,6 @@
 //! The sidebar's working set (`logic::working_set`) over the store: each
-//! project's activity and section, the interaction stamps, and the project
-//! menu's pin / hide / expand-all actions.
+//! project's activity, section and collapsed state, the activity stamps,
+//! and the project menu's pin / hide / show-all-sessions actions.
 
 use civet_proto::{AgentStatus, PaneId};
 use gpui::{App, Context};
@@ -12,9 +12,18 @@ use crate::models::prefs::{PrefValues, SidebarTabs};
 
 impl Store {
     /// A project's activity: the newest stamp or session start over its
-    /// worktrees, and the agents working there now.
+    /// worktrees, the agents working there now, and whether it holds the
+    /// selection.
     pub fn project_activity(&self, host_id: &str, repo: &str, prefs: &PrefValues) -> Activity {
-        let mut a = Activity::default();
+        let mut a = Activity {
+            selected: self.active.as_ref().is_some_and(|s| {
+                s.host_id == host_id
+                    && self
+                        .worktree(host_id, &s.worktree)
+                        .is_some_and(|w| w.repo.0 == repo)
+            }),
+            ..Activity::default()
+        };
         for wt in self
             .worktrees
             .get(&wt_key(host_id, repo))
@@ -66,6 +75,45 @@ impl Store {
         let prefs = self.prefs.read(cx).get();
         let now = now_ms();
         Sections::split(&ids, |id| self.project_section(host_id, id, prefs, now))
+    }
+
+    /// Whether a project shows collapsed in `section` (see
+    /// [`working_set::is_collapsed`]).
+    pub fn repo_collapsed_in(
+        &self,
+        host_id: &str,
+        repo: &str,
+        section: Section,
+        prefs: &PrefValues,
+    ) -> bool {
+        let k = wt_key(host_id, repo);
+        working_set::is_collapsed(
+            prefs.collapsed_repos.contains_key(&k),
+            prefs.expanded_repos.contains_key(&k),
+            section,
+        )
+    }
+
+    /// Whether a project shows collapsed now.
+    pub fn repo_collapsed(&self, host_id: &str, repo: &str, cx: &App) -> bool {
+        let prefs = self.prefs.read(cx).get();
+        let section = self.project_section(host_id, repo, prefs, now_ms());
+        self.repo_collapsed_in(host_id, repo, section, prefs)
+    }
+
+    /// Collapses or opens a project by hand (kept in every section).
+    pub fn set_repo_collapsed(
+        &mut self,
+        host_id: &str,
+        repo: &str,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let k = wt_key(host_id, repo);
+        self.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| set_collapsed(v, &k, collapsed))
+        });
+        cx.notify();
     }
 
     /// Whether a host's "Other projects" group is open.
@@ -173,14 +221,14 @@ impl Store {
         cx.notify();
     }
 
-    /// "Expand all worktrees" (`expand`: every worktree of the project
-    /// lists its tabs; the project opens) / "Collapse all worktrees" (none
-    /// do). An override equal to the global setting is dropped.
-    pub fn set_repo_worktrees_expanded(
+    /// "Show all sessions" (`show`: every worktree of the project lists
+    /// its sessions; the project opens) / "Hide all sessions" (none do; the
+    /// worktrees stay). An override equal to the global setting is dropped.
+    pub fn set_repo_sessions_shown(
         &mut self,
         host_id: &str,
         repo: &str,
-        expand: bool,
+        show: bool,
         cx: &mut Context<Self>,
     ) {
         let k = wt_key(host_id, repo);
@@ -191,17 +239,28 @@ impl Store {
                     SidebarTabs::None => Some(false),
                     SidebarTabs::Selected => None,
                 };
-                if global == Some(expand) {
+                if global == Some(show) {
                     v.repo_worktree_tabs.remove(&k);
                 } else {
-                    v.repo_worktree_tabs.insert(k.clone(), expand);
+                    v.repo_worktree_tabs.insert(k.clone(), show);
                 }
-                if expand {
-                    v.collapsed_repos.remove(&k);
+                if show {
+                    set_collapsed(v, &k, false);
                 }
             })
         });
         cx.notify();
+    }
+}
+
+/// Records a project collapsed or opened by hand (`wtKey`).
+pub(super) fn set_collapsed(v: &mut PrefValues, k: &str, collapsed: bool) {
+    if collapsed {
+        v.collapsed_repos.insert(k.to_owned(), true);
+        v.expanded_repos.remove(k);
+    } else {
+        v.collapsed_repos.remove(k);
+        v.expanded_repos.insert(k.to_owned(), true);
     }
 }
 

@@ -144,6 +144,11 @@ pub struct PrefValues {
     pub collapsed_hosts: BTreeMap<String, bool>,
     /// By `wtKey(host, repo)`.
     pub collapsed_repos: BTreeMap<String, bool>,
+    /// Projects the user opened by hand, by `wtKey(host, repo)`: they stay
+    /// open in Other projects, where the rest start collapsed. A project
+    /// in neither map shows its section's default.
+    #[serde(default)]
+    pub expanded_repos: BTreeMap<String, bool>,
     /// Projects pinned to the top of their host, by `wtKey(host, repo)`.
     #[serde(default)]
     pub pinned_repos: BTreeMap<String, bool>,
@@ -201,6 +206,7 @@ impl Default for PrefValues {
             repo_order: BTreeMap::new(),
             collapsed_hosts: BTreeMap::new(),
             collapsed_repos: BTreeMap::new(),
+            expanded_repos: BTreeMap::new(),
             pinned_repos: BTreeMap::new(),
             hidden_repos: BTreeMap::new(),
             open_other_projects: BTreeMap::new(),
@@ -270,6 +276,7 @@ impl PrefValues {
             repo_order: self.repo_order.clone(),
             collapsed_hosts: self.collapsed_hosts.clone(),
             collapsed_repos: self.collapsed_repos.clone(),
+            expanded_repos: self.expanded_repos.clone(),
             pinned_repos: self.pinned_repos.clone(),
             hidden_repos: self.hidden_repos.clone(),
             open_other_projects: self.open_other_projects.clone(),
@@ -515,18 +522,20 @@ mod tests {
         // A prefs file from before the working set: the new maps are empty.
         let old = PrefValues::from_json(r#"{"collapsedRepos":{"h\u0000r":true}}"#);
         assert!(old.pinned_repos.is_empty());
+        assert!(old.expanded_repos.is_empty());
         assert!(old.hidden_repos.is_empty());
         assert!(old.open_other_projects.is_empty());
         assert!(old.repo_worktree_tabs.is_empty());
         assert!(old.worktree_activity.is_empty());
         assert_eq!(old.collapsed_repos.len(), 1);
         let p = PrefValues::from_json(
-            r#"{"pinnedRepos":{"h\u0000r":true},"hiddenRepos":{"h\u0000s":true},
+            r#"{"pinnedRepos":{"h\u0000r":true},"expandedRepos":{"h\u0000t":true},"hiddenRepos":{"h\u0000s":true},
                 "openOtherProjects":{"h":true},"repoWorktreeTabs":{"h\u0000r":false},
                 "worktreeActivity":{"h\u0000a":1700000000000,"bad":"x"}}"#,
         );
         assert_eq!(p.pinned_repos.get("h\0r"), Some(&true));
         assert_eq!(p.hidden_repos.get("h\0s"), Some(&true));
+        assert_eq!(p.expanded_repos.get("h\0t"), Some(&true));
         assert_eq!(p.open_other_projects.get("h"), Some(&true));
         assert_eq!(p.repo_worktree_tabs.get("h\0r"), Some(&false));
         // A broken map keeps its default rather than failing the load.
@@ -539,6 +548,7 @@ mod tests {
         q.worktree_activity.insert("h\0a".into(), 5);
         let r = q.reset();
         assert_eq!(r.pinned_repos, q.pinned_repos);
+        assert_eq!(r.expanded_repos, q.expanded_repos);
         assert_eq!(r.hidden_repos, q.hidden_repos);
         assert_eq!(r.open_other_projects, q.open_other_projects);
         assert_eq!(r.repo_worktree_tabs, q.repo_worktree_tabs);
