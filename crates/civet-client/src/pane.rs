@@ -288,6 +288,11 @@ mod tests {
         }
     }
 
+    /// Everything the pump delivered once its batch deadline has passed.
+    /// Tests using it run with paused time (`start_paused`): the runtime
+    /// then lets the pump run and fires its earlier flush deadline before
+    /// this sleep ends. On a wall clock a loaded runner can wake this sleep
+    /// and the flush together and poll the test first, seeing nothing.
     async fn drain(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<(RecordHeader, Vec<u8>)> {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let mut out = Vec::new();
@@ -299,7 +304,7 @@ mod tests {
         out
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn records_flags_and_cached_reattach() {
         let size = TermSize::new(20, 4);
         let mut srv = Server::new(size);
@@ -373,7 +378,7 @@ mod tests {
         assert_eq!(r[0].0.kind, RecordKind::PaneClosed);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn reset_input_after_a_fresh_session() {
         let size = TermSize::new(20, 4);
         let mut srv = Server::new(size);
