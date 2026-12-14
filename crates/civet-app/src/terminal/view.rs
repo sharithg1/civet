@@ -938,6 +938,13 @@ impl TerminalView {
         self.pager.exhausted(self.screen.oldest_local_line())
     }
 
+    /// Whether the history view would show anything: pages already loaded,
+    /// or older lines the daemon still retains. False when the live
+    /// scrollback already reaches the start of the pane's output.
+    pub fn has_older_history(&self) -> bool {
+        !self.pager.lines.is_empty() || !self.history_exhausted()
+    }
+
     /// The I/O (the history view fetches gaps with it).
     pub fn io(&self) -> Option<Rc<dyn PaneIo>> {
         self.io.clone()
