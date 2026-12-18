@@ -299,6 +299,22 @@ impl Render for HistoryView {
             })
             .child(actions);
 
+        let empty = self.gap_view.is_none() && first.is_none() && exhausted && !loading;
+        let body = if empty {
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(MONO_FONT)
+                .text_size(text::XS)
+                .text_color(p.faint)
+                .child("No older history: the terminal below already starts at the beginning")
+        } else {
+            div().flex_1().min_h(px(0.)).child(self.term.clone())
+        };
+
         div()
             .size_full()
             .flex()
@@ -307,6 +323,6 @@ impl Render for HistoryView {
             .border_color(p.border)
             .bg(p.chrome)
             .child(header)
-            .child(div().flex_1().min_h(px(0.)).child(self.term.clone()))
+            .child(body)
     }
 }

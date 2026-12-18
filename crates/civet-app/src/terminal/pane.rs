@@ -392,8 +392,12 @@ impl TerminalPane {
                 cx.notify();
             }
             ViewEvent::ScrollTop => {
-                self.open_history(cx);
-                self.terminal.update(cx, |t, cx| t.load_older_history(cx));
+                // Nothing older than the live scrollback: an empty history
+                // view would only take half the pane.
+                if self.terminal.read(cx).has_older_history() {
+                    self.open_history(cx);
+                    self.terminal.update(cx, |t, cx| t.load_older_history(cx));
+                }
             }
             ViewEvent::TitleChanged(t) => cx.emit(TerminalEvent::TitleChanged(t.clone())),
             ViewEvent::Focused => cx.emit(TerminalEvent::Focused),

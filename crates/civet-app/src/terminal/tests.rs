@@ -525,6 +525,35 @@ fn scrolling_to_the_top_opens_the_history_and_pages_it(cx: &mut TestAppContext) 
     assert!(shown >= 500, "{shown}");
 }
 
+#[gpui::test]
+fn scrolling_to_the_top_with_no_older_history_keeps_the_history_closed(cx: &mut TestAppContext) {
+    let mut h = open_pane(cx);
+    // A Full whose replayed history starts at line 0: nothing older exists.
+    let mut hd = RecordHeader::new(RecordKind::Screen);
+    (hd.cols, hd.rows, hd.state) = (60, 10, 2);
+    hd.flags = civet_client::records::flags::FULL;
+    (hd.history_start, hd.history_lines) = (0, 3);
+    h.tx.unbounded_send(encode(
+        &hd,
+        b"a\r\nb\r\nc\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\nlive",
+    ))
+    .unwrap();
+    h.vcx.run_until_parked();
+    let at = h.cell(2., 2.);
+    h.vcx.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Lines(point(0., 20.)),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: Default::default(),
+    });
+    h.vcx.run_until_parked();
+    let pane = h.pane.clone();
+    let open = h.vcx.update(|_, cx| pane.read(cx).history().is_some());
+    assert!(!open, "no empty history view");
+    assert!(h.io.queries.borrow().is_empty(), "nothing to fetch");
+}
+
 // ── Against a real daemon ─────────────────────────────────────────────
 
 #[gpui::test]
