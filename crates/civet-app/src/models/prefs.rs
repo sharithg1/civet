@@ -183,6 +183,10 @@ pub struct PrefValues {
     pub show_host_stats: bool,
     pub host_stats_sparkline: bool,
     pub sidebar_spend: bool,
+    /// Experimental: the sidebar lists agent threads across projects
+    /// (`logic::threads`) instead of hosts, projects and worktrees.
+    #[serde(default)]
+    pub threads_sidebar: bool,
     /// The colour theme's id (`kit::theme::THEMES`); an unknown one shows
     /// the default theme and is kept as saved.
     pub theme: String,
@@ -228,6 +232,7 @@ impl Default for PrefValues {
             show_host_stats: true,
             host_stats_sparkline: true,
             sidebar_spend: true,
+            threads_sidebar: false,
             theme: kit::theme::DEFAULT_THEME.into(),
             extra: Map::new(),
         }
@@ -558,6 +563,17 @@ mod tests {
         assert_eq!(r.open_other_projects, q.open_other_projects);
         assert_eq!(r.repo_worktree_tabs, q.repo_worktree_tabs);
         assert_eq!(r.worktree_activity, q.worktree_activity);
+    }
+
+    #[test]
+    fn the_threads_sidebar_is_off_by_default_and_round_trips() {
+        assert!(!PrefValues::default().threads_sidebar);
+        // A prefs file from before the toggle: off.
+        assert!(!PrefValues::from_json(r#"{"sidebarSpend":false}"#).threads_sidebar);
+        let p = PrefValues::from_json(r#"{"threadsSidebar":true}"#);
+        assert!(p.threads_sidebar);
+        assert!(p.to_json().contains(r#""threadsSidebar": true"#));
+        assert_eq!(PrefValues::from_json(&p.to_json()), p);
     }
 
     #[test]
