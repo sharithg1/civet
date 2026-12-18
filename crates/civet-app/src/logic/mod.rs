@@ -18,6 +18,7 @@ pub mod shell_words;
 pub mod stats;
 pub mod switcher;
 pub mod terminal_paths;
+pub mod threads;
 pub mod usage;
 pub mod working_set;
 pub mod worktree_view;

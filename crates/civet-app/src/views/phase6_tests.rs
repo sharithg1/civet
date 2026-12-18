@@ -141,7 +141,7 @@ fn settings_lists_the_sections_and_search_filters_them(cx: &mut TestAppContext) 
         "General shows Reset to defaults"
     );
     let all = vcx.update(|_, cx| view.read(cx).shown_rows(cx));
-    assert_eq!(all.len(), 11);
+    assert_eq!(all.len(), 12);
     assert_eq!(
         super::settings::SettingsView::pref_ids(),
         [
@@ -155,7 +155,8 @@ fn settings_lists_the_sections_and_search_filters_them(cx: &mut TestAppContext) 
             "showHostStats",
             "hostStatsSparkline",
             "sidebarSpend",
-            "prediction"
+            "prediction",
+            "threadsSidebar"
         ]
     );
     // Another page; ⌘F and typing go back to General, filtered.
@@ -1178,4 +1179,29 @@ fn a_template_that_lands_after_new_worktree_opens_fills_its_steps_and_task(
         // The prefilled task names no branch.
         assert_eq!(d.branch(cx).0, "");
     });
+}
+
+#[gpui::test]
+fn the_threads_view_switch_swaps_the_sidebar_live(cx: &mut TestAppContext) {
+    let (state, _root, vcx) = open(cx);
+    // Tall enough for the last settings row (Experimental).
+    vcx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(2400.)));
+    seed(&state, "9.9.9", Vec::new(), vcx);
+    assert!(drawn(vcx, "host-head:h"), "the tree by default");
+    assert!(!drawn(vcx, "threads-filter-row"));
+    vcx.simulate_keystrokes("cmd-,");
+    click(vcx, "pref-threadsSidebar");
+    vcx.update(|_, cx| assert!(state.prefs.read(cx).get().threads_sidebar));
+    vcx.simulate_keystrokes("escape");
+    vcx.update(|_, cx| assert!(state.layout.read(cx).settings.is_none()));
+    assert!(drawn(vcx, "threads-filter-row"), "the threads view");
+    assert!(drawn(vcx, "threads-empty"), "no agent panes yet");
+    assert!(!drawn(vcx, "host-head:h"));
+    // Off again: the tree is back.
+    vcx.simulate_keystrokes("cmd-,");
+    click(vcx, "pref-threadsSidebar");
+    vcx.simulate_keystrokes("escape");
+    vcx.update(|_, cx| assert!(!state.prefs.read(cx).get().threads_sidebar));
+    assert!(drawn(vcx, "host-head:h"));
+    assert!(!drawn(vcx, "threads-filter-row"));
 }

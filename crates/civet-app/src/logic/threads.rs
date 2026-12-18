@@ -1,0 +1,367 @@
+//! The experimental threads sidebar (`threadsSidebar` pref): every agent
+//! session across hosts and projects as one flat list, grouped and sorted
+//! by what it needs from the user.
+//!
+//! A **thread** is one agent pane: spawned as an agent, or labelled by its
+//! first prompt (an agent started in a shell that reports through hooks).
+//!
+//! - **Pinned**: the threads of pinned projects (the working set's pins),
+//!   whatever their state; pins never settle.
+//! - **Active**: a thread that needs input, failed, is working, finished
+//!   unseen, holds the selection, or was touched within
+//!   [`RECENT_WINDOW_MS`].
+//! - **Settled**: the rest, and every quiet thread of a hidden project or
+//!   an archived worktree. Collapsed by default.
+//!
+//! Pinned and Active sort by [`ThreadStatus`] (attention first), then the
+//! newest activity; Settled by activity alone. Ties keep the input order.
+
+use civet_proto::AgentStatus;
+
+pub use super::working_set::RECENT_WINDOW_MS;
+
+/// Whether a pane is a thread: an agent hint, or a first prompt.
+pub fn is_thread(agent: Option<&str>, prompt: Option<&str>) -> bool {
+    agent.is_some() || prompt.is_some()
+}
+
+/// What a thread is doing, most attention-worthy first (the sort order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ThreadStatus {
+    /// Blocked on the user (a permission prompt, a question).
+    NeedsInput,
+    /// Exited with a non-zero code.
+    Failed,
+    /// Running now.
+    Working,
+    /// Finished while the user was elsewhere (its worktree is unread).
+    Finished,
+    /// Quiet: idle, done and seen, or exited cleanly.
+    Idle,
+}
+
+impl ThreadStatus {
+    /// A pane's thread status. `unread` is its worktree's unread badge.
+    pub fn of(
+        status: AgentStatus,
+        exited: bool,
+        exit_code: Option<i32>,
+        unread: Option<AgentStatus>,
+    ) -> Self {
+        if exited {
+            return if exit_code.is_some_and(|c| c != 0) {
+                Self::Failed
+            } else {
+                Self::Idle
+            };
+        }
+        match status {
+            AgentStatus::NeedsInput => Self::NeedsInput,
+            AgentStatus::Running => Self::Working,
+            AgentStatus::Done if unread == Some(AgentStatus::Done) => Self::Finished,
+            _ => Self::Idle,
+        }
+    }
+
+    /// Wants the user: the card's age shows in the accent colour.
+    pub fn wants_attention(self) -> bool {
+        matches!(self, Self::NeedsInput | Self::Failed | Self::Finished)
+    }
+
+    /// Something to show for it now: never settled.
+    pub fn is_live(self) -> bool {
+        self != Self::Idle
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NeedsInput => "Needs input",
+            Self::Failed => "Exited with an error",
+            Self::Working => "Working",
+            Self::Finished => "Finished",
+            Self::Idle => "Idle",
+        }
+    }
+}
+
+/// What grouping needs to know about one thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadFacts {
+    pub status: ThreadStatus,
+    /// The newest activity (ms): the session's start or its worktree's
+    /// last interaction stamp.
+    pub last: u64,
+    /// Its project is pinned.
+    pub pinned: bool,
+    /// Its project is hidden or its worktree archived.
+    pub shelved: bool,
+    /// It is the focused pane of the selected worktree.
+    pub selected: bool,
+}
+
+/// Where a thread goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Group {
+    Pinned,
+    Active,
+    Settled,
+}
+
+/// The group of a thread at `now`.
+pub fn group_of(f: &ThreadFacts, now: u64) -> Group {
+    if f.pinned && !f.shelved {
+        return Group::Pinned;
+    }
+    if f.status.is_live() || f.selected {
+        return Group::Active;
+    }
+    if !f.shelved && now.saturating_sub(f.last) < RECENT_WINDOW_MS {
+        Group::Active
+    } else {
+        Group::Settled
+    }
+}
+
+/// The threads split into groups, each in display order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Groups<T> {
+    pub pinned: Vec<T>,
+    pub active: Vec<T>,
+    pub settled: Vec<T>,
+}
+
+impl<T> Default for Groups<T> {
+    fn default() -> Self {
+        Self {
+            pinned: Vec::new(),
+            active: Vec::new(),
+            settled: Vec::new(),
+        }
+    }
+}
+
+impl<T> Groups<T> {
+    pub fn len(&self) -> usize {
+        self.pinned.len() + self.active.len() + self.settled.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Groups and sorts `threads` (see the module docs).
+pub fn group<T>(threads: Vec<T>, facts: impl Fn(&T) -> ThreadFacts, now: u64) -> Groups<T> {
+    let mut g = Groups::default();
+    for t in threads {
+        match group_of(&facts(&t), now) {
+            Group::Pinned => g.pinned.push(t),
+            Group::Active => g.active.push(t),
+            Group::Settled => g.settled.push(t),
+        }
+    }
+    // Stable sorts: ties keep the input order.
+    let by_status = |a: &T, b: &T| {
+        let (a, b) = (facts(a), facts(b));
+        a.status.cmp(&b.status).then(b.last.cmp(&a.last))
+    };
+    g.pinned.sort_by(by_status);
+    g.active.sort_by(by_status);
+    g.settled.sort_by_key(|t| std::cmp::Reverse(facts(t).last));
+    g
+}
+
+/// A thread's title: the agent's own title, else its first prompt, else
+/// "<Agent> session".
+pub fn thread_title(own: Option<String>, prompt: Option<String>, agent_name: &str) -> String {
+    own.or(prompt)
+        .unwrap_or_else(|| format!("{agent_name} session"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use AgentStatus::*;
+
+    const H: u64 = 60 * 60 * 1000;
+    const NOW: u64 = 1_000 * H;
+
+    fn facts(status: ThreadStatus, ago: u64) -> ThreadFacts {
+        ThreadFacts {
+            status,
+            last: NOW - ago,
+            pinned: false,
+            shelved: false,
+            selected: false,
+        }
+    }
+
+    #[test]
+    fn a_thread_is_an_agent_pane_or_one_with_a_prompt() {
+        assert!(is_thread(Some("claude"), None));
+        assert!(is_thread(None, Some("Fix the build")));
+        assert!(!is_thread(None, None));
+    }
+
+    #[test]
+    fn statuses_come_from_the_pane_and_its_unread_badge() {
+        assert_eq!(
+            ThreadStatus::of(NeedsInput, false, None, None),
+            ThreadStatus::NeedsInput
+        );
+        assert_eq!(
+            ThreadStatus::of(Running, false, None, None),
+            ThreadStatus::Working
+        );
+        // Done is only news while its worktree is unread.
+        assert_eq!(
+            ThreadStatus::of(Done, false, None, Some(Done)),
+            ThreadStatus::Finished
+        );
+        assert_eq!(
+            ThreadStatus::of(Done, false, None, None),
+            ThreadStatus::Idle
+        );
+        assert_eq!(
+            ThreadStatus::of(Idle, false, None, None),
+            ThreadStatus::Idle
+        );
+        assert_eq!(
+            ThreadStatus::of(Unknown, false, None, None),
+            ThreadStatus::Idle
+        );
+        // Exit wins over the last status.
+        assert_eq!(
+            ThreadStatus::of(Running, true, Some(1), None),
+            ThreadStatus::Failed
+        );
+        assert_eq!(
+            ThreadStatus::of(Running, true, Some(0), None),
+            ThreadStatus::Idle
+        );
+        assert_eq!(
+            ThreadStatus::of(Running, true, None, None),
+            ThreadStatus::Idle
+        );
+    }
+
+    #[test]
+    fn attention_comes_first_in_the_status_order() {
+        let mut v = [
+            ThreadStatus::Idle,
+            ThreadStatus::Working,
+            ThreadStatus::Finished,
+            ThreadStatus::NeedsInput,
+            ThreadStatus::Failed,
+        ];
+        v.sort();
+        assert_eq!(
+            v,
+            [
+                ThreadStatus::NeedsInput,
+                ThreadStatus::Failed,
+                ThreadStatus::Working,
+                ThreadStatus::Finished,
+                ThreadStatus::Idle,
+            ]
+        );
+        assert!(ThreadStatus::Finished.wants_attention());
+        assert!(!ThreadStatus::Working.wants_attention());
+        assert!(!ThreadStatus::Idle.is_live());
+    }
+
+    #[test]
+    fn groups_follow_pins_status_recency_and_shelving() {
+        let idle_old = facts(ThreadStatus::Idle, 72 * H);
+        let idle_new = facts(ThreadStatus::Idle, 2 * H);
+        let working_old = facts(ThreadStatus::Working, 500 * H);
+        assert_eq!(group_of(&idle_old, NOW), Group::Settled);
+        assert_eq!(group_of(&idle_new, NOW), Group::Active);
+        assert_eq!(group_of(&working_old, NOW), Group::Active);
+        // The window's edge: 48 h ago is settled.
+        assert_eq!(
+            group_of(&facts(ThreadStatus::Idle, 48 * H), NOW),
+            Group::Settled
+        );
+        // Pinned never settles.
+        let pinned_old = ThreadFacts {
+            pinned: true,
+            ..idle_old
+        };
+        assert_eq!(group_of(&pinned_old, NOW), Group::Pinned);
+        // The selection stays active.
+        let selected_old = ThreadFacts {
+            selected: true,
+            ..idle_old
+        };
+        assert_eq!(group_of(&selected_old, NOW), Group::Active);
+        // Shelved: settled when quiet even if recent, active when live;
+        // shelving beats the pin.
+        let shelved = ThreadFacts {
+            shelved: true,
+            pinned: true,
+            ..idle_new
+        };
+        assert_eq!(group_of(&shelved, NOW), Group::Settled);
+        let shelved_waiting = ThreadFacts {
+            status: ThreadStatus::NeedsInput,
+            ..shelved
+        };
+        assert_eq!(group_of(&shelved_waiting, NOW), Group::Active);
+    }
+
+    #[test]
+    fn grouping_sorts_by_status_then_recency_and_settled_by_recency() {
+        let pin = |f: ThreadFacts| ThreadFacts { pinned: true, ..f };
+        let threads = vec![
+            ("idle-2h", facts(ThreadStatus::Idle, 2 * H)),
+            ("working-5h", facts(ThreadStatus::Working, 5 * H)),
+            ("settled-100h", facts(ThreadStatus::Idle, 100 * H)),
+            ("waiting-9h", facts(ThreadStatus::NeedsInput, 9 * H)),
+            ("idle-1h", facts(ThreadStatus::Idle, H)),
+            ("working-1h", facts(ThreadStatus::Working, H)),
+            ("settled-60h", facts(ThreadStatus::Idle, 60 * H)),
+            ("pin-idle", pin(facts(ThreadStatus::Idle, 300 * H))),
+            ("pin-working", pin(facts(ThreadStatus::Working, 300 * H))),
+            ("finished-30h", facts(ThreadStatus::Finished, 30 * H)),
+        ];
+        let g = group(threads, |t| t.1, NOW);
+        fn names(v: &[(&'static str, ThreadFacts)]) -> Vec<&'static str> {
+            v.iter().map(|t| t.0).collect()
+        }
+        assert_eq!(names(&g.pinned), ["pin-working", "pin-idle"]);
+        assert_eq!(
+            names(&g.active),
+            [
+                "waiting-9h",
+                "working-1h",
+                "working-5h",
+                "finished-30h",
+                "idle-1h",
+                "idle-2h",
+            ]
+        );
+        assert_eq!(names(&g.settled), ["settled-60h", "settled-100h"]);
+        assert_eq!(g.len(), 10);
+        assert!(!g.is_empty());
+        assert!(group(Vec::<(&str, ThreadFacts)>::new(), |t| t.1, NOW).is_empty());
+    }
+
+    #[test]
+    fn ties_keep_the_input_order() {
+        let f = facts(ThreadStatus::Working, H);
+        let g = group(vec![("b", f), ("a", f), ("c", f)], |t| t.1, NOW);
+        let names: Vec<_> = g.active.iter().map(|t| t.0).collect();
+        assert_eq!(names, ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn titles_fall_back_to_the_prompt_then_the_agent() {
+        assert_eq!(
+            thread_title(Some("Fix CI".into()), Some("p".into()), "Claude"),
+            "Fix CI"
+        );
+        assert_eq!(thread_title(None, Some("p".into()), "Claude"), "p");
+        assert_eq!(thread_title(None, None, "Codex"), "Codex session");
+    }
+}

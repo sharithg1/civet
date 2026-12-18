@@ -1,0 +1,230 @@
+//! The experimental threads view: the pref swaps it in and out live, the
+//! cards' groups and order, Settled, the project filter, and a click
+//! focusing the thread's pane.
+
+use civet_client::events::{HostState, RepoKind};
+use civet_proto::{AgentStatus, PaneId, WorktreeId};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+
+use super::*;
+use crate::app_state::AppState;
+use crate::logic::worktree_view::{now_ms, tests::pane};
+use crate::models::store::tests::{app, host_event, repo, wt};
+use crate::models::store::{ws_key, wt_key};
+
+const HOUR: u64 = 60 * 60 * 1000;
+
+fn sel(s: impl Into<String>) -> &'static str {
+    Box::leak(s.into().into_boxed_str())
+}
+
+/// An agent pane `id` in worktree `wt`, started `ago` ms ago.
+fn agent(id: u64, wt: &str, status: AgentStatus, ago: u64) -> crate::logic::worktree_view::Pane {
+    let mut p = pane(id);
+    p.info.worktree = Some(WorktreeId(wt.into()));
+    p.info.agent = Some("claude".into());
+    p.info.title = format!("Task {id}");
+    p.info.status = status;
+    p.info.created_at_ms = now_ms() - ago;
+    p
+}
+
+/// Host `h` with projects `r` (main, a, b) and `s` (smain). Threads:
+/// 1 working in a, 2 waiting in b, 3 idle an hour ago in smain, 4 idle
+/// three days ago in main (settled); 5 is a plain shell in a (no thread).
+fn seeded(cx: &mut TestAppContext, threads_on: bool) -> AppState {
+    crate::tests::init(cx);
+    let state = app(cx);
+    state.store.update(cx, |s, cx| {
+        s.on_host_state(host_event(HostState::Connected), cx);
+        s.repos.insert(
+            "h".into(),
+            vec![repo("r", RepoKind::Git), repo("s", RepoKind::Git)],
+        );
+        s.worktrees.insert(
+            wt_key("h", "r"),
+            vec![
+                wt("main", "r", true),
+                wt("a", "r", false),
+                wt("b", "r", false),
+            ],
+        );
+        s.worktrees
+            .insert(wt_key("h", "s"), vec![wt("smain", "s", true)]);
+        let panes = s.panes.entry("h".into()).or_default();
+        for p in [
+            agent(1, "a", AgentStatus::Running, 5 * HOUR),
+            agent(2, "b", AgentStatus::NeedsInput, 9 * HOUR),
+            agent(3, "smain", AgentStatus::Idle, HOUR),
+            agent(4, "main", AgentStatus::Idle, 72 * HOUR),
+        ] {
+            panes.insert(p.id, p);
+        }
+        let mut shell = pane(5);
+        shell.info.worktree = Some(WorktreeId("a".into()));
+        panes.insert(PaneId(5), shell);
+        cx.notify();
+    });
+    state
+        .prefs
+        .update(cx, |p, cx| p.update(cx, |v| v.threads_sidebar = threads_on));
+    state
+}
+
+fn open(cx: &mut TestAppContext) -> (Entity<Sidebar>, &mut VisualTestContext) {
+    let (view, vcx) = cx.add_window_view(|_, cx| Sidebar::new(cx));
+    vcx.simulate_resize(size(px(280.), px(900.)));
+    draw(vcx);
+    (view, vcx)
+}
+
+fn draw(vcx: &mut VisualTestContext) {
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+}
+
+fn drawn(vcx: &mut VisualTestContext, s: &str) -> bool {
+    vcx.debug_bounds(sel(s)).is_some()
+}
+
+fn top(vcx: &mut VisualTestContext, s: &str) -> gpui::Pixels {
+    vcx.debug_bounds(sel(s))
+        .unwrap_or_else(|| panic!("{s} is not drawn"))
+        .top()
+}
+
+fn click(vcx: &mut VisualTestContext, s: &str) {
+    let b = vcx
+        .debug_bounds(sel(s))
+        .unwrap_or_else(|| panic!("{s} is not drawn"));
+    vcx.simulate_click(b.center(), Modifiers::none());
+    draw(vcx);
+}
+
+#[gpui::test]
+fn the_pref_swaps_the_tree_for_the_threads_live(cx: &mut TestAppContext) {
+    let state = seeded(cx, false);
+    let (_view, vcx) = open(cx);
+    // Off (the default): the hosts' tree, as before.
+    assert!(drawn(vcx, "host-head:h"));
+    assert!(drawn(vcx, "wt:a"));
+    assert!(!drawn(vcx, "threads-filter-row"));
+    assert!(!drawn(vcx, "thread:h:1"));
+    // On: the threads view, without a restart.
+    vcx.update(|_, cx| {
+        state
+            .prefs
+            .update(cx, |p, cx| p.update(cx, |v| v.threads_sidebar = true))
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "threads-filter-row"));
+    assert!(drawn(vcx, "threads-new"));
+    assert!(drawn(vcx, "nav-search"));
+    assert!(drawn(vcx, "thread:h:1"));
+    assert!(!drawn(vcx, "host-head:h"));
+    assert!(!drawn(vcx, "wt:a"));
+    // Off again: the tree is back.
+    vcx.update(|_, cx| {
+        state
+            .prefs
+            .update(cx, |p, cx| p.update(cx, |v| v.threads_sidebar = false))
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "host-head:h"));
+    assert!(drawn(vcx, "wt:a"));
+    assert!(!drawn(vcx, "thread:h:1"));
+}
+
+#[gpui::test]
+fn threads_sort_by_attention_with_quiet_ones_settled(cx: &mut TestAppContext) {
+    let _state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    // Waiting, then working, then the recent idle one; the shell is no
+    // thread and the old idle one is settled (collapsed).
+    let order = ["thread:h:2", "thread:h:1", "thread:h:3", "threads-settled"];
+    for w in order.windows(2) {
+        assert!(top(vcx, w[0]) < top(vcx, w[1]), "{} above {}", w[0], w[1]);
+    }
+    assert!(!drawn(vcx, "thread:h:5"), "a plain shell is no thread");
+    assert!(!drawn(vcx, "thread:h:4"), "Settled starts collapsed");
+    assert!(drawn(vcx, "thread:h:2:status:NeedsInput"));
+    assert!(drawn(vcx, "thread:h:1:status:Working"));
+    assert!(drawn(vcx, "thread:h:3:status:Idle"));
+    vcx.update(|_, cx| {
+        let g = view.read(cx).thread_groups(cx);
+        assert_eq!(g.settled.len(), 1);
+        assert_eq!(g.settled[0].title, "Task 4");
+        assert_eq!(g.active[0].project, "r");
+        assert_eq!(g.active[0].branch, "b");
+        assert!(g.active[0].linked);
+        assert!(!g.settled[0].linked, "the main checkout");
+    });
+    // Settled opens below the active threads.
+    click(vcx, "threads-settled");
+    assert!(vcx.update(|_, cx| view.read(cx).settled_open()));
+    assert!(top(vcx, "threads-settled") < top(vcx, "thread:h:4"));
+    click(vcx, "threads-settled");
+    assert!(!drawn(vcx, "thread:h:4"));
+}
+
+#[gpui::test]
+fn pinned_projects_lead_above_a_rule(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    vcx_pin(&state, cx, "s");
+    let (_view, vcx) = open(cx);
+    assert!(top(vcx, "thread:h:3") < top(vcx, "threads-pinned-rule"));
+    assert!(top(vcx, "threads-pinned-rule") < top(vcx, "thread:h:2"));
+}
+
+fn vcx_pin(state: &AppState, cx: &mut TestAppContext, repo: &str) {
+    state
+        .store
+        .update(cx, |s, cx| s.set_repo_pinned("h", repo, true, cx));
+}
+
+#[gpui::test]
+fn the_project_filter_narrows_the_list(cx: &mut TestAppContext) {
+    let _state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_thread_filter(Some(("h".into(), "s".into())), cx)
+        })
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "thread:h:3"));
+    assert!(!drawn(vcx, "thread:h:1"));
+    assert!(!drawn(vcx, "thread:h:2"));
+    assert!(!drawn(vcx, "threads-settled"), "nothing settled in s");
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.set_thread_filter(None, cx)));
+    draw(vcx);
+    assert!(drawn(vcx, "thread:h:1"));
+}
+
+#[gpui::test]
+fn clicking_a_thread_focuses_its_pane(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    click(vcx, "thread:h:2");
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        let a = s.active.as_ref().expect("a worktree is selected");
+        assert_eq!((a.host_id.as_str(), a.worktree.as_str()), ("h", "b"));
+        assert_eq!(s.focused_pane(), Some(("h".to_owned(), PaneId(2))));
+        // The card is the selected one now.
+        let g = view.read(cx).thread_groups(cx);
+        let card = g.active.iter().find(|c| c.pane == PaneId(2)).unwrap();
+        assert!(card.facts.selected);
+    });
+    // Another thread in another project.
+    click(vcx, "thread:h:3");
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        assert_eq!(s.focused_pane(), Some(("h".to_owned(), PaneId(3))));
+        assert!(!s.unread.contains_key(&ws_key("h", "smain")));
+    });
+}

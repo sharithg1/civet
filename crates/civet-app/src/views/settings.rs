@@ -100,7 +100,7 @@ fn recent_str(n: u32) -> &'static str {
     }
 }
 
-const SECTIONS: [Section; 5] = [
+const SECTIONS: [Section; 6] = [
     Section {
         title: "Appearance",
         rows: &[Row {
@@ -248,6 +248,17 @@ const SECTIONS: [Section; 5] = [
                     }
                 },
             ),
+        }],
+    },
+    Section {
+        title: "Experimental",
+        rows: &[Row {
+            id: "threadsSidebar",
+            label: "Experimental: threads view",
+            desc: Some(
+                "The sidebar lists every agent session across projects, those that need you and those working first, with quiet ones under Settled. Off shows projects and worktrees.",
+            ),
+            control: Control::Switch(|p| p.threads_sidebar, |p, v| p.threads_sidebar = v),
         }],
     },
 ];

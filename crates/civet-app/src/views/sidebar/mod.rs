@@ -18,12 +18,18 @@
 //! tracking, a workspace's roots / removal, a worktree's menu (`menus`).
 //! ⌘-click picks worktrees for "Send prompt".
 //! What other phases own (prompts, lifecycle, spend…) goes through `stubs`.
+//!
+//! With the experimental `threadsSidebar` pref on, the body between the top
+//! bar and the footer is the threads view instead (`threads`).
 
 pub mod menus;
 mod rows;
 pub mod stubs;
 #[cfg(test)]
 mod tests;
+pub mod threads;
+#[cfg(test)]
+mod threads_tests;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -105,6 +111,10 @@ pub struct Sidebar {
     scrolled_at: Rc<Cell<Option<u64>>>,
     /// The host whose "…" menu is open (its buttons stay visible).
     host_menu_open: Option<String>,
+    /// The threads view's project filter (None: all projects).
+    thread_filter: threads::ProjectFilter,
+    /// The threads view's "Settled" group is open.
+    settled_open: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -188,6 +198,8 @@ impl Sidebar {
             archived_opened_at: HashMap::new(),
             scrolled_at: Rc::new(Cell::new(None)),
             host_menu_open: None,
+            thread_filter: None,
+            settled_open: false,
             _subs: subs,
         }
     }
@@ -994,24 +1006,27 @@ impl Render for Sidebar {
             self.host_drag = None;
             self.repo_drag = None;
         }
-        let ids = self.host_ids(cx);
-        let n = ids.len();
-        let mut sections = Vec::with_capacity(n);
-        for (i, id) in ids.iter().enumerate() {
-            let host = self.state.store.read(cx).hosts.get(id).cloned();
-            if let Some(host) = host {
-                sections.push(self.host_section(&host, i, n, &ids, cx));
-            }
-        }
-        div()
+        let body = div()
             .id("sidebar-body")
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.top(window, cx))
-            .child(self.nav(cx))
-            .child(
+            .child(self.top(window, cx));
+        // Experimental: the threads view in place of the hosts' tree.
+        let body = if self.state.prefs.read(cx).get().threads_sidebar {
+            body.children(self.threads_body(cx))
+        } else {
+            let ids = self.host_ids(cx);
+            let n = ids.len();
+            let mut sections = Vec::with_capacity(n);
+            for (i, id) in ids.iter().enumerate() {
+                let host = self.state.store.read(cx).hosts.get(id).cloned();
+                if let Some(host) = host {
+                    sections.push(self.host_section(&host, i, n, &ids, cx));
+                }
+            }
+            body.child(self.nav(cx)).child(
                 div()
                     .id("sidebar-scroll")
                     .debug_selector(|| "sidebar-scroll".into())
@@ -1024,7 +1039,7 @@ impl Render for Sidebar {
                     .on_drop(cx.listener(|this, d: &HostDrag, _, cx| this.drop_host(d, cx)))
                     .children(sections),
             )
-            .children(self.selection_bar(cx))
-            .child(self.footer(cx))
+        };
+        body.children(self.selection_bar(cx)).child(self.footer(cx))
     }
 }
