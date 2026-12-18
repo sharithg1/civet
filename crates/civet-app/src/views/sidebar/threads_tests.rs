@@ -6,9 +6,11 @@ use civet_client::events::{HostState, RepoKind};
 use civet_proto::{AgentStatus, PaneId, WorktreeId};
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 
+use super::threads::NewThread;
 use super::*;
 use crate::app_state::AppState;
 use crate::logic::worktree_view::{now_ms, tests::pane};
+use crate::models::layout::NewWorktreeRequest;
 use crate::models::store::tests::{app, host_event, repo, wt};
 use crate::models::store::{ws_key, wt_key};
 
@@ -227,4 +229,101 @@ fn clicking_a_thread_focuses_its_pane(cx: &mut TestAppContext) {
         assert_eq!(s.focused_pane(), Some(("h".to_owned(), PaneId(3))));
         assert!(!s.unread.contains_key(&ws_key("h", "smain")));
     });
+}
+
+#[gpui::test]
+fn a_disconnected_host_shows_its_threads_offline(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (_view, vcx) = open(cx);
+    assert!(drawn(vcx, "thread:h:1:status:Working"));
+    // The host drops: the panes are kept, their statuses are stale.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.on_host_state(host_event(HostState::Reconnecting), cx)
+        })
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "thread:h:1:status:Offline"));
+    assert!(drawn(vcx, "thread:h:2:status:Offline"));
+    assert!(!drawn(vcx, "thread:h:1:status:Working"));
+}
+
+#[gpui::test]
+fn a_hooked_agent_without_a_prompt_is_listed(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    // Started in a shell (no agent hint), its prompt seen before this app
+    // session: only its hook status says it is an agent.
+    state.store.update(cx, |s, cx| {
+        let mut p = pane(6);
+        p.info.worktree = Some(WorktreeId("a".into()));
+        p.info.status = AgentStatus::NeedsInput;
+        p.info.created_at_ms = now_ms();
+        s.panes.entry("h".into()).or_default().insert(PaneId(6), p);
+        cx.notify();
+    });
+    let (_view, vcx) = open(cx);
+    assert!(drawn(vcx, "thread:h:6:status:NeedsInput"));
+    assert!(!drawn(vcx, "thread:h:5"), "the plain shell still isn't");
+}
+
+#[gpui::test]
+fn new_thread_targets_the_filtered_project_and_never_swaps_a_folder(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    state.store.update(cx, |s, cx| {
+        s.repos
+            .get_mut("h")
+            .unwrap()
+            .push(repo("f", RepoKind::Folder));
+        s.worktrees
+            .insert(wt_key("h", "f"), vec![wt("froot", "f", true)]);
+        s.active = Some(crate::models::layout::WorktreeRef {
+            host_id: "h".into(),
+            worktree: "a".into(),
+        });
+        cx.notify();
+    });
+    let (view, vcx) = open(cx);
+    let target =
+        |vcx: &mut VisualTestContext| vcx.update(|_, cx| view.read(cx).new_thread_target(cx));
+    // No filter: the selected worktree's project.
+    assert_eq!(
+        target(vcx),
+        Some(NewThread::Worktree(NewWorktreeRequest {
+            host_id: "h".into(),
+            repo: Some("r".into()),
+        }))
+    );
+    // The filtered project, not the selection's.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_thread_filter(Some(("h".into(), "s".into())), cx)
+        })
+    });
+    assert_eq!(
+        target(vcx),
+        Some(NewThread::Worktree(NewWorktreeRequest {
+            host_id: "h".into(),
+            repo: Some("s".into()),
+        }))
+    );
+    // A folder project has no worktrees to add: an agent tab in its root.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_thread_filter(Some(("h".into(), "f".into())), cx)
+        })
+    });
+    assert_eq!(
+        target(vcx),
+        Some(NewThread::AgentTab {
+            host_id: "h".into(),
+            worktree: "froot".into(),
+        })
+    );
+    // Offline: nothing to start.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.on_host_state(host_event(HostState::Disconnected), cx)
+        })
+    });
+    assert_eq!(target(vcx), None);
 }

@@ -2,8 +2,13 @@
 //! session across hosts and projects as one flat list, grouped and sorted
 //! by what it needs from the user.
 //!
-//! A **thread** is one agent pane: spawned as an agent, or labelled by its
-//! first prompt (an agent started in a shell that reports through hooks).
+//! A **thread** is one agent pane: spawned as an agent, labelled by its
+//! first prompt (an agent started in a shell that reports through hooks),
+//! or a live pane reporting "needs input" / "done" (only agents' hooks and
+//! notifications do; a shell's OSC 133 marks report running and idle,
+//! so those don't count). Whether the daemon saw hooks isn't on the wire:
+//! after an app restart, an agent started in a shell shows once it reports
+//! one of those or a new prompt.
 //!
 //! - **Pinned**: the threads of pinned projects (the working set's pins),
 //!   whatever their state; pins never settle.
@@ -20,9 +25,17 @@ use civet_proto::AgentStatus;
 
 pub use super::working_set::RECENT_WINDOW_MS;
 
-/// Whether a pane is a thread: an agent hint, or a first prompt.
-pub fn is_thread(agent: Option<&str>, prompt: Option<&str>) -> bool {
-    agent.is_some() || prompt.is_some()
+/// Whether a pane is a thread: an agent hint, a first prompt, or (while
+/// it runs) a status only agents report.
+pub fn is_thread(
+    agent: Option<&str>,
+    prompt: Option<&str>,
+    status: AgentStatus,
+    exited: bool,
+) -> bool {
+    agent.is_some()
+        || prompt.is_some()
+        || (!exited && matches!(status, AgentStatus::NeedsInput | AgentStatus::Done))
 }
 
 /// What a thread is doing, most attention-worthy first (the sort order).
@@ -36,18 +49,25 @@ pub enum ThreadStatus {
     Working,
     /// Finished while the user was elsewhere (its worktree is unread).
     Finished,
+    /// Its host is not connected: the last status is stale.
+    Offline,
     /// Quiet: idle, done and seen, or exited cleanly.
     Idle,
 }
 
 impl ThreadStatus {
-    /// A pane's thread status. `unread` is its worktree's unread badge.
+    /// A pane's thread status. `unread` is its worktree's unread badge;
+    /// on a host that isn't `connected` every pane is [`Self::Offline`].
     pub fn of(
         status: AgentStatus,
         exited: bool,
         exit_code: Option<i32>,
         unread: Option<AgentStatus>,
+        connected: bool,
     ) -> Self {
+        if !connected {
+            return Self::Offline;
+        }
         if exited {
             return if exit_code.is_some_and(|c| c != 0) {
                 Self::Failed
@@ -70,7 +90,7 @@ impl ThreadStatus {
 
     /// Something to show for it now: never settled.
     pub fn is_live(self) -> bool {
-        self != Self::Idle
+        !matches!(self, Self::Idle | Self::Offline)
     }
 
     pub fn label(self) -> &'static str {
@@ -79,6 +99,7 @@ impl ThreadStatus {
             Self::Failed => "Exited with an error",
             Self::Working => "Working",
             Self::Finished => "Finished",
+            Self::Offline => "Disconnected",
             Self::Idle => "Idle",
         }
     }
@@ -186,6 +207,16 @@ mod tests {
     const H: u64 = 60 * 60 * 1000;
     const NOW: u64 = 1_000 * H;
 
+    /// A status on a connected host.
+    fn st(
+        s: AgentStatus,
+        exited: bool,
+        code: Option<i32>,
+        unread: Option<AgentStatus>,
+    ) -> ThreadStatus {
+        ThreadStatus::of(s, exited, code, unread, true)
+    }
+
     fn facts(status: ThreadStatus, ago: u64) -> ThreadFacts {
         ThreadFacts {
             status,
@@ -197,58 +228,66 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_is_an_agent_pane_or_one_with_a_prompt() {
-        assert!(is_thread(Some("claude"), None));
-        assert!(is_thread(None, Some("Fix the build")));
-        assert!(!is_thread(None, None));
+    fn a_thread_is_an_agent_pane_one_with_a_prompt_or_an_agent_status() {
+        assert!(is_thread(Some("claude"), None, Unknown, false));
+        assert!(is_thread(None, Some("Fix the build"), Unknown, false));
+        assert!(!is_thread(None, None, Unknown, false));
+        // A hooked agent started in a shell, its prompt not seen by this
+        // app session: what it reports still marks it.
+        assert!(is_thread(None, None, NeedsInput, false));
+        assert!(is_thread(None, None, Done, false));
+        // A shell's OSC 133 marks report running / idle: not a thread.
+        assert!(!is_thread(None, None, Running, false));
+        assert!(!is_thread(None, None, Idle, false));
+        // Gone: only a known agent stays listed.
+        assert!(!is_thread(None, None, NeedsInput, true));
+        assert!(is_thread(Some("codex"), None, Done, true));
+    }
+
+    #[test]
+    fn a_disconnected_host_shows_offline_not_its_stale_status() {
+        assert_eq!(
+            ThreadStatus::of(Running, false, None, None, false),
+            ThreadStatus::Offline
+        );
+        assert_eq!(
+            ThreadStatus::of(NeedsInput, false, None, Some(NeedsInput), false),
+            ThreadStatus::Offline
+        );
+        assert!(!ThreadStatus::Offline.is_live());
+        assert!(!ThreadStatus::Offline.wants_attention());
+        assert_eq!(ThreadStatus::Offline.label(), "Disconnected");
+        // Not kept active by a stale status: recency decides.
+        assert_eq!(
+            group_of(&facts(ThreadStatus::Offline, 72 * H), NOW),
+            Group::Settled
+        );
+        assert_eq!(
+            group_of(&facts(ThreadStatus::Offline, H), NOW),
+            Group::Active
+        );
     }
 
     #[test]
     fn statuses_come_from_the_pane_and_its_unread_badge() {
-        assert_eq!(
-            ThreadStatus::of(NeedsInput, false, None, None),
-            ThreadStatus::NeedsInput
-        );
-        assert_eq!(
-            ThreadStatus::of(Running, false, None, None),
-            ThreadStatus::Working
-        );
+        assert_eq!(st(NeedsInput, false, None, None), ThreadStatus::NeedsInput);
+        assert_eq!(st(Running, false, None, None), ThreadStatus::Working);
         // Done is only news while its worktree is unread.
-        assert_eq!(
-            ThreadStatus::of(Done, false, None, Some(Done)),
-            ThreadStatus::Finished
-        );
-        assert_eq!(
-            ThreadStatus::of(Done, false, None, None),
-            ThreadStatus::Idle
-        );
-        assert_eq!(
-            ThreadStatus::of(Idle, false, None, None),
-            ThreadStatus::Idle
-        );
-        assert_eq!(
-            ThreadStatus::of(Unknown, false, None, None),
-            ThreadStatus::Idle
-        );
+        assert_eq!(st(Done, false, None, Some(Done)), ThreadStatus::Finished);
+        assert_eq!(st(Done, false, None, None), ThreadStatus::Idle);
+        assert_eq!(st(Idle, false, None, None), ThreadStatus::Idle);
+        assert_eq!(st(Unknown, false, None, None), ThreadStatus::Idle);
         // Exit wins over the last status.
-        assert_eq!(
-            ThreadStatus::of(Running, true, Some(1), None),
-            ThreadStatus::Failed
-        );
-        assert_eq!(
-            ThreadStatus::of(Running, true, Some(0), None),
-            ThreadStatus::Idle
-        );
-        assert_eq!(
-            ThreadStatus::of(Running, true, None, None),
-            ThreadStatus::Idle
-        );
+        assert_eq!(st(Running, true, Some(1), None), ThreadStatus::Failed);
+        assert_eq!(st(Running, true, Some(0), None), ThreadStatus::Idle);
+        assert_eq!(st(Running, true, None, None), ThreadStatus::Idle);
     }
 
     #[test]
     fn attention_comes_first_in_the_status_order() {
         let mut v = [
             ThreadStatus::Idle,
+            ThreadStatus::Offline,
             ThreadStatus::Working,
             ThreadStatus::Finished,
             ThreadStatus::NeedsInput,
@@ -262,6 +301,7 @@ mod tests {
                 ThreadStatus::Failed,
                 ThreadStatus::Working,
                 ThreadStatus::Finished,
+                ThreadStatus::Offline,
                 ThreadStatus::Idle,
             ]
         );

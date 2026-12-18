@@ -21,10 +21,41 @@ use crate::app_state::AppState;
 use crate::logic::threads::{self, Groups, ThreadFacts, ThreadStatus};
 use crate::logic::worktree_view::{agent_name, agent_title, ago, now_ms, worktree_branch};
 use crate::models::layout::{AddProjectRequest, NewWorktreeRequest};
+use crate::models::prefs::AgentKind;
 use crate::models::store::{is_folder_repo, is_workspace_repo, ws_key, wt_key};
 use crate::theme::ActivePalette as _;
 use crate::views::chrome::{DotKind, IconName, agent_logo, icon, project_tile, status_dot};
 use crate::views::sidebar::menus::menu_row;
+
+/// What "New thread" does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewThread {
+    /// The new worktree dialog, for this project (or to pick one).
+    Worktree(NewWorktreeRequest),
+    /// A Claude tab in a folder project's or workspace's root.
+    AgentTab { host_id: String, worktree: String },
+}
+
+impl NewThread {
+    pub fn start(&self, cx: &mut App) {
+        let Some(state) = AppState::try_global(cx).cloned() else {
+            return;
+        };
+        match self {
+            Self::Worktree(req) => {
+                let req = req.clone();
+                state
+                    .layout
+                    .update(cx, |l, cx| l.set_new_worktree(Some(req), cx));
+            }
+            Self::AgentTab { host_id, worktree } => state.store.update(cx, |s, cx| {
+                s.select_worktree(host_id, worktree, cx);
+                s.new_agent_tab(host_id, worktree, AgentKind::Claude, cx)
+                    .detach();
+            }),
+        }
+    }
+}
 
 /// A project the list can be filtered to: (host, repo).
 pub type ProjectFilter = Option<(String, String)>;
@@ -64,6 +95,7 @@ impl Sidebar {
         let many_hosts = hosts.len() > 1;
         let mut cards = Vec::new();
         for host_id in &hosts {
+            let connected = store.is_connected(host_id);
             for repo in store.sorted_repos(host_id, cx) {
                 let repo_id = &repo.repo.id.0;
                 if self
@@ -85,10 +117,16 @@ impl Sidebar {
                     let mut panes = store.panes_of_worktree(host_id, &wt.id.0);
                     panes.sort_by_key(|p| p.id);
                     for p in panes {
-                        if !threads::is_thread(p.agent.as_deref(), p.prompt.as_deref()) {
+                        if !threads::is_thread(
+                            p.agent.as_deref(),
+                            p.prompt.as_deref(),
+                            p.status,
+                            p.exited,
+                        ) {
                             continue;
                         }
-                        let status = ThreadStatus::of(p.status, p.exited, p.exit_code, unread);
+                        let status =
+                            ThreadStatus::of(p.status, p.exited, p.exit_code, unread, connected);
                         cards.push(ThreadCard {
                             host_id: host_id.clone(),
                             worktree: wt.id.0.clone(),
@@ -157,32 +195,52 @@ impl Sidebar {
         self.settled_open
     }
 
-    /// Where a new thread starts: the filtered project, else the selected
-    /// worktree's, else the first connected host (pick a project there).
-    fn new_thread_target(&self, cx: &App) -> Option<NewWorktreeRequest> {
+    /// Where a new thread starts (the button and ⌥N while this view is
+    /// on): the filtered project, else the selected worktree's, else the
+    /// first connected host (pick a project there). A folder project or a
+    /// workspace has no worktrees to add: the thread is an agent tab in its
+    /// root, never another project.
+    pub fn new_thread_target(&self, cx: &App) -> Option<NewThread> {
         let store = self.state.store.read(cx);
+        let in_project = |host_id: &str, repo: &str| -> Option<NewThread> {
+            if !store.is_connected(host_id) {
+                return None;
+            }
+            let r = store.repo(host_id, repo);
+            if is_folder_repo(r) || is_workspace_repo(r) {
+                let root = store.worktrees.get(&wt_key(host_id, repo))?.first()?;
+                return Some(NewThread::AgentTab {
+                    host_id: host_id.to_owned(),
+                    worktree: root.id.0.clone(),
+                });
+            }
+            Some(NewThread::Worktree(NewWorktreeRequest {
+                host_id: host_id.to_owned(),
+                repo: Some(repo.to_owned()),
+            }))
+        };
         if let Some((h, r)) = &self.thread_filter {
-            return store.is_connected(h).then(|| NewWorktreeRequest {
-                host_id: h.clone(),
-                repo: Some(r.clone()),
-            });
+            return in_project(h, r);
         }
         if let Some(a) = &store.active
             && store.is_connected(&a.host_id)
         {
-            return Some(NewWorktreeRequest {
-                host_id: a.host_id.clone(),
-                repo: store
-                    .worktree(&a.host_id, &a.worktree)
-                    .map(|w| w.repo.0.clone()),
-            });
+            return match store.worktree(&a.host_id, &a.worktree) {
+                Some(w) => in_project(&a.host_id, &w.repo.0),
+                None => Some(NewThread::Worktree(NewWorktreeRequest {
+                    host_id: a.host_id.clone(),
+                    repo: None,
+                })),
+            };
         }
         self.host_ids(cx)
             .into_iter()
             .find(|h| store.is_connected(h))
-            .map(|host_id| NewWorktreeRequest {
-                host_id,
-                repo: None,
+            .map(|host_id| {
+                NewThread::Worktree(NewWorktreeRequest {
+                    host_id,
+                    repo: None,
+                })
             })
     }
 
@@ -203,7 +261,6 @@ impl Sidebar {
         .flex_1()
         .min_w_0();
         let target = self.new_thread_target(cx);
-        let layout = self.state.layout.clone();
         let new_thread = row_action(
             "threads-new",
             IconName::SquarePen,
@@ -212,12 +269,7 @@ impl Sidebar {
         )
         .debug_selector(|| "threads-new".into())
         .when(target.is_none(), |d| d.opacity(0.5))
-        .when_some(target, |d, req| {
-            d.on_click(move |_, _, cx| {
-                let req = req.clone();
-                layout.update(cx, |l, cx| l.set_new_worktree(Some(req), cx));
-            })
-        });
+        .when_some(target, |d, t| d.on_click(move |_, _, cx| t.start(cx)));
 
         let label = self
             .thread_filter
@@ -383,6 +435,7 @@ impl Sidebar {
             ThreadStatus::NeedsInput => status_dot(DotKind::Wait, 6., cx).into_any_element(),
             ThreadStatus::Failed => status_dot(DotKind::Err, 6., cx).into_any_element(),
             ThreadStatus::Finished => status_dot(DotKind::Ok, 6., cx).into_any_element(),
+            ThreadStatus::Offline => status_dot(DotKind::Disc, 6., cx).into_any_element(),
             ThreadStatus::Idle => agent_logo(c.agent.as_deref(), 12., cx).unwrap_or_else(|| {
                 div()
                     .size(px(6.))

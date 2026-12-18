@@ -1205,3 +1205,40 @@ fn the_threads_view_switch_swaps_the_sidebar_live(cx: &mut TestAppContext) {
     assert!(drawn(vcx, "host-head:h"));
     assert!(!drawn(vcx, "threads-filter-row"));
 }
+
+#[gpui::test]
+fn option_n_in_the_threads_view_follows_its_project_filter(cx: &mut TestAppContext) {
+    let (state, root, vcx) = open(cx);
+    seed(&state, "9.9.9", Vec::new(), vcx);
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.repos.get_mut("h").unwrap().push(repo("q", RepoKind::Git));
+            s.worktrees
+                .insert(wt_key("h", "q"), vec![wt("qmain", "q", true)]);
+            cx.notify();
+        });
+        state
+            .prefs
+            .update(cx, |p, cx| p.update(cx, |v| v.threads_sidebar = true));
+        let sidebar = root.read(cx).sidebar_view().clone();
+        sidebar.update(cx, |s, cx| {
+            s.set_thread_filter(Some(("h".into(), "q".into())), cx)
+        });
+    });
+    redraw(vcx);
+    // The selection is in r; the filter says q: ⌥N opens q, like the button.
+    vcx.dispatch_action(crate::actions::NewWorktree);
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let req = state
+            .layout
+            .read(cx)
+            .new_worktree
+            .clone()
+            .expect("the dialog opens");
+        assert_eq!(
+            (req.host_id.as_str(), req.repo.as_deref()),
+            ("h", Some("q"))
+        );
+    });
+}
