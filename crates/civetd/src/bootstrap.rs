@@ -280,6 +280,8 @@ pub enum BootstrapError {
     WrongBinary {
         /// The local file.
         path: String,
+        /// The target triple it was checked for.
+        triple: String,
         /// This client's version (and platform).
         expected: String,
         /// What the file is.
@@ -303,6 +305,18 @@ pub enum BootstrapError {
     /// misinterpret (`!`, `\`, quotes, control characters).
     #[error("unsupported remote path {0:?}: it must not contain ! \\ ' \" ` or control characters")]
     InvalidRemotePath(String),
+}
+
+impl BootstrapError {
+    /// The target triple a [`BootstrapError::NoBinary`] or
+    /// [`BootstrapError::WrongBinary`] is about: no local `civetd-<triple>`
+    /// of this version to upload (dev builds can build one and retry).
+    pub fn missing_binary_triple(&self) -> Option<&str> {
+        match self {
+            Self::NoBinary { triple, .. } | Self::WrongBinary { triple, .. } => Some(triple),
+            _ => None,
+        }
+    }
 }
 
 /// Progress callback steps (the desktop shows them).
@@ -386,6 +400,7 @@ fn executable_platform(data: &[u8]) -> Option<(&'static str, Option<&'static str
 pub fn check_binary(path: &Path, data: &[u8], triple: &str) -> Result<(), BootstrapError> {
     let wrong = |got: String| BootstrapError::WrongBinary {
         path: path.display().to_string(),
+        triple: triple.to_string(),
         expected: format!("{} for {triple}", crate::VERSION),
         got,
     };
@@ -1436,14 +1451,13 @@ mod tests {
             BinarySource::Dir(empty.clone()),
             BinarySource::Dir(stale.clone()),
         ]);
-        assert!(matches!(
-            find_binary(&src, t).await,
-            Err(BootstrapError::WrongBinary { .. })
-        ));
-        assert!(matches!(
-            find_binary(&BinarySource::Dir(empty), t).await,
-            Err(BootstrapError::NoBinary { .. })
-        ));
+        let stale_err = find_binary(&src, t).await.unwrap_err();
+        assert!(matches!(&stale_err, BootstrapError::WrongBinary { .. }));
+        assert_eq!(stale_err.missing_binary_triple(), Some(t));
+        let none = find_binary(&BinarySource::Dir(empty), t).await.unwrap_err();
+        assert!(matches!(&none, BootstrapError::NoBinary { .. }));
+        assert_eq!(none.missing_binary_triple(), Some(t));
+        assert_eq!(BootstrapError::Timeout("x").missing_binary_triple(), None);
         // A bundled dir comes first in the default order.
         let chain = BinarySource::with_bundled(Some(good.clone()));
         assert!(matches!(&chain, BinarySource::Search(v) if v[0] == BinarySource::Dir(good)));

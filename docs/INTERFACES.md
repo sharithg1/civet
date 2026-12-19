@@ -1642,7 +1642,7 @@ pub enum BootstrapError {
     Timeout(&'static str),
     /// Local dist file has the wrong version / platform (tells the user to
     /// run scripts/build-remote.sh --install). Nothing uploaded.
-    WrongBinary { path: String, expected: String, got: String },
+    WrongBinary { path: String, triple: String, expected: String, got: String },
     /// Uploaded file failed `civetd version` on the remote (removed again).
     UploadRejected { expected: String, got: String },
     /// Remote state dir or bin/ is a symlink / not owned by the login user.

@@ -4,7 +4,7 @@
 
 use civet_client::events::{HostState, RepoKind};
 use civet_proto::{AgentStatus, PaneId, WorktreeId};
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 
 use super::threads::NewThread;
 use super::*;
@@ -264,6 +264,212 @@ fn a_hooked_agent_without_a_prompt_is_listed(cx: &mut TestAppContext) {
     let (_view, vcx) = open(cx);
     assert!(drawn(vcx, "thread:h:6:status:NeedsInput"));
     assert!(!drawn(vcx, "thread:h:5"), "the plain shell still isn't");
+}
+
+#[gpui::test]
+fn new_thread_is_a_labelled_row_above_search(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    state.store.update(cx, |s, cx| {
+        s.active = Some(crate::models::layout::WorktreeRef {
+            host_id: "h".into(),
+            worktree: "a".into(),
+        });
+        cx.notify();
+    });
+    let (_view, vcx) = open(cx);
+    assert!(top(vcx, "threads-new") < top(vcx, "nav-search"));
+    assert!(top(vcx, "nav-search") < top(vcx, "threads-filter-row"));
+    click(vcx, "threads-new");
+    vcx.update(|_, cx| {
+        assert_eq!(
+            state.layout.read(cx).new_thread,
+            Some(NewWorktreeRequest {
+                host_id: "h".into(),
+                repo: Some("r".into()),
+            })
+        );
+    });
+}
+
+#[gpui::test]
+fn every_project_is_listed_below_the_threads(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    // A project without a single thread.
+    state.store.update(cx, |s, cx| {
+        s.repos.get_mut("h").unwrap().push(repo("e", RepoKind::Git));
+        s.worktrees.insert(
+            wt_key("h", "e"),
+            vec![wt("ebranch", "e", false), wt("emain", "e", true)],
+        );
+        cx.notify();
+    });
+    let (_view, vcx) = open(cx);
+    for r in ["r", "s", "e"] {
+        assert!(drawn(vcx, &format!("project-row:h:{r}")), "{r} is listed");
+    }
+    assert!(top(vcx, "thread:h:3") < top(vcx, "threads-projects"));
+    assert!(top(vcx, "threads-projects") < top(vcx, "project-row:h:r"));
+    // A click filters the threads to it; a project without threads says
+    // so and links its main checkout.
+    click(vcx, "project-row:h:s");
+    assert!(drawn(vcx, "thread:h:3"));
+    assert!(!drawn(vcx, "thread:h:1"), "r's threads are filtered out");
+    assert!(drawn(vcx, "project-row:h:r"), "every project stays listed");
+    click(vcx, "project-row:h:e");
+    assert!(!drawn(vcx, "thread:h:3"));
+    assert!(drawn(vcx, "threads-empty"));
+    vcx.update(|_, cx| assert_eq!(state.store.read(cx).active, None));
+    click(vcx, "threads-empty-open");
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        let a = s.active.as_ref().expect("a worktree is selected");
+        assert_eq!((a.host_id.as_str(), a.worktree.as_str()), ("h", "emain"));
+        assert_eq!(state.layout.read(cx).new_thread, None);
+    });
+    // Clicking the filtered project again clears the filter.
+    click(vcx, "project-row:h:e");
+    assert!(drawn(vcx, "thread:h:1"));
+    assert!(drawn(vcx, "thread:h:3"));
+    // Its + starts a thread there (and neither filters nor opens a
+    // checkout).
+    click(vcx, "project-row:h:s:new");
+    vcx.update(|_, cx| {
+        assert_eq!(
+            state.layout.read(cx).new_thread,
+            Some(NewWorktreeRequest {
+                host_id: "h".into(),
+                repo: Some("s".into()),
+            })
+        );
+        let a = state.store.read(cx).active.clone().unwrap();
+        assert_eq!(a.worktree, "emain");
+    });
+    assert!(drawn(vcx, "thread:h:1"), "the + doesn't filter");
+    // An empty view still lists them.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.panes.clear();
+            cx.notify();
+        })
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "threads-empty"));
+    assert!(drawn(vcx, "project-row:h:e"));
+}
+
+fn right_click(vcx: &mut VisualTestContext, s: &str) {
+    let b = vcx
+        .debug_bounds(sel(s))
+        .unwrap_or_else(|| panic!("{s} is not drawn"));
+    vcx.simulate_mouse_down(b.center(), MouseButton::Right, Modifiers::none());
+    vcx.simulate_mouse_up(b.center(), MouseButton::Right, Modifiers::none());
+    draw(vcx);
+}
+
+fn snoozed(state: &AppState, cx: &mut VisualTestContext, pane: u64) -> bool {
+    cx.update(|_, cx| {
+        state
+            .prefs
+            .read(cx)
+            .get()
+            .snoozed_threads
+            .contains_key(&crate::logic::threads::thread_key("h", PaneId(pane)))
+    })
+}
+
+#[gpui::test]
+fn a_thread_snoozes_from_its_menu_and_comes_back(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (_view, vcx) = open(cx);
+    right_click(vcx, "thread:h:1");
+    for item in [
+        "Snooze for 1 hour",
+        "Snooze for 3 hours",
+        "Snooze until tomorrow",
+        "Snooze until next week",
+        "Copy branch name",
+        "Delete thread",
+        "Remove worktree…",
+    ] {
+        assert!(drawn(vcx, &format!("menu:{item}")), "{item} in the menu");
+    }
+    click(vcx, "menu:Snooze for 1 hour");
+    assert!(snoozed(&state, vcx, 1));
+    assert!(!drawn(vcx, "thread:h:1"), "out of Active");
+    assert!(
+        drawn(vcx, "threads-snoozed"),
+        "into a collapsed Snoozed group"
+    );
+    click(vcx, "threads-snoozed");
+    assert!(drawn(vcx, "thread:h:1"));
+    assert!(top(vcx, "threads-snoozed") < top(vcx, "thread:h:1"));
+    // Its menu wakes it.
+    right_click(vcx, "thread:h:1");
+    assert!(!drawn(vcx, "menu:Snooze for 1 hour"));
+    click(vcx, "menu:Unsnooze");
+    assert!(!snoozed(&state, vcx, 1));
+    assert!(!drawn(vcx, "threads-snoozed"));
+    assert!(drawn(vcx, "thread:h:1"));
+}
+
+#[gpui::test]
+fn a_snoozed_thread_wakes_on_time(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (_view, vcx) = open(cx);
+    let key = crate::logic::threads::thread_key("h", PaneId(2));
+    vcx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.snoozed_threads.insert(key, now_ms() + 50);
+            })
+        })
+    });
+    draw(vcx);
+    assert!(!drawn(vcx, "thread:h:2"));
+    assert!(drawn(vcx, "threads-snoozed"));
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    draw(vcx);
+    assert!(drawn(vcx, "thread:h:2"), "back without any other redraw");
+    assert!(!drawn(vcx, "threads-snoozed"));
+}
+
+#[test]
+fn the_thread_menu_fits_the_thread() {
+    use crate::views::sidebar::menus::{ThreadMenuCtx, labels, thread_menu};
+    let main = ThreadMenuCtx {
+        host_id: "h".into(),
+        worktree: "main".into(),
+        pane: PaneId(4),
+        snoozed: true,
+        pr: None,
+        branch: None,
+    };
+    // The main checkout: no branch to copy, no worktree to remove.
+    assert_eq!(
+        labels(&thread_menu(&main)),
+        ["Unsnooze", "---", "Delete thread"]
+    );
+}
+
+#[gpui::test]
+fn projects_collapse_and_add_a_project(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    assert!(drawn(vcx, "project-row:h:r"));
+    let before = top(vcx, "threads-projects");
+    click(vcx, "threads-projects");
+    assert!(!vcx.update(|_, cx| view.read(cx).projects_open()));
+    assert!(!drawn(vcx, "project-row:h:r"), "collapsed");
+    assert!(drawn(vcx, "thread:h:1"), "the threads stay");
+    assert_eq!(top(vcx, "threads-projects"), before);
+    // The + adds a project without toggling the section.
+    click(vcx, "threads-add-project");
+    assert!(!vcx.update(|_, cx| view.read(cx).projects_open()));
+    vcx.update(|_, cx| assert!(state.layout.read(cx).add_project.is_some()));
+    click(vcx, "threads-projects");
+    assert!(drawn(vcx, "project-row:h:r"));
 }
 
 #[gpui::test]

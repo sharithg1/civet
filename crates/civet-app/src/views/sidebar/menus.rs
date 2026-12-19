@@ -1,18 +1,20 @@
 //! The sidebar's menus as data: the host "…" menu, a project's (pin, show /
 //! hide all sessions, hide, stop tracking) and a workspace's
-//! right-click menu, a worktree row's right-click menu. Built
+//! right-click menu, a worktree row's and a thread card's right-click
+//! menus. Built
 //! from the store (pure, so tests check the items), turned into
 //! `PopupMenu`s by [`build`], and run by [`run`].
 
 use civet_client::events::HostState;
-use civet_proto::{PullRequestInfo, WorktreeInfo};
+use civet_proto::{PaneId, PullRequestInfo, WorktreeInfo};
 use gpui::prelude::*;
 use gpui::{App, Context, Window, div, px};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
 use super::stubs::{self, UpdateMode, WorktreeLifecycle};
 use crate::app_state::AppState;
-use crate::logic::worktree_view::ClearedLabel;
+use crate::logic::threads::{Snooze, thread_key};
+use crate::logic::worktree_view::{ClearedLabel, now_ms};
 use crate::models::floating::has_floating_workspaces;
 use crate::models::layout::{AddProjectRequest, WorktreeRef};
 use crate::models::store::{HostView, ws_key};
@@ -81,6 +83,19 @@ pub enum MenuAction {
         host_id: String,
         worktree: String,
     },
+    /// Snoozes a thread (the time is taken on the click), or (None)
+    /// wakes it.
+    SnoozeThread {
+        host_id: String,
+        pane: PaneId,
+        snooze: Option<Snooze>,
+    },
+    /// Closes a thread's pane (asking first while its agent works).
+    DeleteThread {
+        host_id: String,
+        pane: PaneId,
+    },
+    CopyText(String),
     /// A disabled line that only informs ("Up to date with main").
     Nothing,
 }
@@ -417,6 +432,85 @@ pub fn worktree_menu(host_id: &str, wt: &WorktreeInfo, c: &WorktreeMenuCtx) -> V
     m
 }
 
+/// What a thread card's menu needs.
+#[derive(Debug, Clone)]
+pub struct ThreadMenuCtx {
+    pub host_id: String,
+    pub worktree: String,
+    pub pane: PaneId,
+    pub snoozed: bool,
+    pub pr: Option<PullRequestInfo>,
+    /// Its own worktree's branch (None: the main checkout or a folder).
+    pub branch: Option<String>,
+}
+
+/// A thread card's right-click menu: snooze (or wake), its PR and branch,
+/// then delete the thread, or its whole worktree.
+pub fn thread_menu(c: &ThreadMenuCtx) -> Vec<MenuEntry> {
+    let (h, pane) = (c.host_id.clone(), c.pane);
+    let mut m = Vec::new();
+    if c.snoozed {
+        m.push(item(
+            "Unsnooze",
+            Some(IconName::AlarmClockOff),
+            MenuAction::SnoozeThread {
+                host_id: h.clone(),
+                pane,
+                snooze: None,
+            },
+        ));
+    } else {
+        for s in Snooze::ALL {
+            m.push(item(
+                s.label(),
+                Some(IconName::AlarmClock),
+                MenuAction::SnoozeThread {
+                    host_id: h.clone(),
+                    pane,
+                    snooze: Some(s),
+                },
+            ));
+        }
+    }
+    if c.pr.is_some() || c.branch.is_some() {
+        m.push(MenuEntry::Separator);
+    }
+    if let Some(pr) = &c.pr {
+        m.push(item(
+            format!("Open PR #{} on GitHub", pr.number),
+            Some(IconName::ExternalLink),
+            MenuAction::OpenPullRequest(pr.clone()),
+        ));
+    }
+    if let Some(b) = &c.branch {
+        m.push(item(
+            "Copy branch name",
+            Some(IconName::Copy),
+            MenuAction::CopyText(b.clone()),
+        ));
+    }
+    m.push(MenuEntry::Separator);
+    m.push(destructive(item(
+        "Delete thread",
+        Some(IconName::Trash),
+        MenuAction::DeleteThread {
+            host_id: h.clone(),
+            pane,
+        },
+    )));
+    if c.branch.is_some() {
+        m.push(destructive(item(
+            "Remove worktree…",
+            Some(IconName::FolderMinus),
+            MenuAction::RemoveWorktree {
+                host_id: h,
+                worktree: c.worktree.clone(),
+            },
+        )));
+    }
+    m
+}
+
 /// Runs a menu action.
 pub fn run(action: &MenuAction, cx: &mut App) {
     let Some(state) = AppState::try_global(cx).cloned() else {
@@ -480,6 +574,29 @@ pub fn run(action: &MenuAction, cx: &mut App) {
         MenuAction::RemoveWorktree { host_id, worktree } => layout.update(cx, |l, cx| {
             l.set_remove_worktree(Some(WorktreeRef { host_id, worktree }), cx)
         }),
+        MenuAction::SnoozeThread {
+            host_id,
+            pane,
+            snooze,
+        } => {
+            let now = now_ms();
+            let key = thread_key(&host_id, pane);
+            let until = snooze.map(Snooze::until_ms);
+            state.prefs.update(cx, |p, cx| {
+                p.update(cx, |v| {
+                    // Woken ones go, so the map stays small.
+                    v.snoozed_threads.retain(|_, t| *t > now);
+                    match until {
+                        Some(t) => v.snoozed_threads.insert(key, t),
+                        None => v.snoozed_threads.remove(&key),
+                    };
+                })
+            });
+        }
+        MenuAction::DeleteThread { host_id, pane } => {
+            store.update(cx, |s, cx| s.close_panes(&host_id, vec![pane], cx))
+        }
+        MenuAction::CopyText(text) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)),
         MenuAction::Nothing => {}
     }
 }

@@ -55,6 +55,47 @@ pub struct CreateWorktree {
     pub setup: bool,
     /// `branch` was made from the task: a taken name becomes `branch-2`…
     pub auto_branch: bool,
+    /// An existing worktree (id) to run the steps in instead of creating
+    /// one; `branch` is then empty and ignored.
+    pub reuse: Option<String>,
+    /// Told as each stage starts, ends or fails (the composer's progress).
+    pub progress: Option<CreateProgress>,
+}
+
+/// A stage of [`Store::create_worktree_with_steps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateStage {
+    /// Creating the worktree (or finding the one to reuse).
+    Workspace,
+    /// The worktree template's setup.
+    Setup,
+    /// On-create step `i` (of the steps left after dropping empty
+    /// terminal ones).
+    Step(usize),
+    /// The plain shell opened when no step opened a tab.
+    Shell,
+}
+
+/// Where a [`CreateStage`] is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageState {
+    Running,
+    /// Done; the workspace stage carries the branch it ended up on.
+    Done(Option<String>),
+    Failed(String),
+}
+
+/// A listener for [`CreateStage`] changes.
+#[derive(Clone)]
+pub struct CreateProgress(pub Rc<ProgressFn>);
+
+/// What a [`CreateProgress`] calls.
+pub type ProgressFn = dyn Fn(CreateStage, StageState, &mut gpui::App);
+
+impl std::fmt::Debug for CreateProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CreateProgress")
+    }
 }
 
 /// One on-create step, resolved.
@@ -478,6 +519,20 @@ impl Store {
             .into_iter()
             .find(|w| w.repo.0 == p.repo && w.is_main)
             .cloned();
+        let reuse = p
+            .reuse
+            .as_ref()
+            .map(|id| self.worktree(&p.host_id, id).cloned());
+        let progress = p.progress.clone();
+        let report = move |this: &gpui::WeakEntity<Store>,
+                           cx: &mut gpui::AsyncApp,
+                           stage: CreateStage,
+                           state: StageState| {
+            if let Some(pr) = &progress {
+                let pr = pr.clone();
+                let _ = this.update(cx, move |_, cx| (pr.0)(stage, state, cx));
+            }
+        };
 
         cx.spawn(async move |this, cx| {
             let host_id = p.host_id.clone();
@@ -492,8 +547,31 @@ impl Store {
                 }
             };
 
-            let worktree: WorktreeInfo = if branch.is_empty() {
-                main.ok_or_else(|| err("notFound", "This project's main checkout was not found"))?
+            report(&this, cx, CreateStage::Workspace, StageState::Running);
+            let found =
+                match reuse {
+                    Some(wt) => Some(wt.ok_or_else(|| err("notFound", "That worktree is gone"))),
+                    None if branch.is_empty() => Some(main.ok_or_else(|| {
+                        err("notFound", "This project's main checkout was not found")
+                    })),
+                    None => None,
+                };
+            if found.is_some() {
+                branch.clear();
+            }
+            let worktree: WorktreeInfo = if let Some(found) = found {
+                match found {
+                    Ok(wt) => wt,
+                    Err(e) => {
+                        report(
+                            &this,
+                            cx,
+                            CreateStage::Workspace,
+                            StageState::Failed(e.message.clone()),
+                        );
+                        return Err(e);
+                    }
+                }
             } else {
                 let stem = branch.clone();
                 let mut n = 1;
@@ -525,6 +603,7 @@ impl Store {
                             title: Some(title_for(&branch)),
                         };
                         let h = host_id.clone();
+                        report(&this, cx, CreateStage::Step(i), StageState::Running);
                         match client
                             .call(move |m| async move { m.launch_agent(&h, req).await })
                             .await
@@ -537,6 +616,7 @@ impl Store {
                                 .map_err(gone)?;
                                 opened[i] = Some(id);
                                 launched = true;
+                                report(&this, cx, CreateStage::Step(i), StageState::Done(None));
                                 Ok(res.worktree)
                             }
                             Err(e) => Err(e),
@@ -552,19 +632,48 @@ impl Store {
                             n += 1;
                             branch = format!("{stem}-{n}");
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            report(
+                                &this,
+                                cx,
+                                CreateStage::Workspace,
+                                StageState::Failed(e.message.clone()),
+                            );
+                            if !p.setup && first_agent.is_some() {
+                                // The agent never started either.
+                                let i = first_agent.unwrap_or_default();
+                                report(
+                                    &this,
+                                    cx,
+                                    CreateStage::Step(i),
+                                    StageState::Failed(e.message.clone()),
+                                );
+                            }
+                            return Err(e);
+                        }
                     }
                 }
             };
+            report(
+                &this,
+                cx,
+                CreateStage::Workspace,
+                StageState::Done(Some(worktree_branch(&worktree))),
+            );
 
             let mut setup: Option<WorktreeSetup> = None;
             if !branch.is_empty() && p.setup {
+                report(&this, cx, CreateStage::Setup, StageState::Running);
                 let (h, w) = (host_id.clone(), worktree.id.clone());
                 let result = client
                     .call(move |m| async move { m.setup_worktree(&h, w, DEFAULT_SPAWN_SIZE).await })
                     .await;
                 let wt_id = worktree.id.0.clone();
                 let br = branch.clone();
+                let setup_state = match &result {
+                    Ok(_) => StageState::Done(None),
+                    Err(e) => StageState::Failed(e.message.clone()),
+                };
                 setup = this
                     .update(cx, |s, cx| match result {
                         Err(e) => {
@@ -606,6 +715,7 @@ impl Store {
                         }
                     })
                     .map_err(gone)?;
+                report(&this, cx, CreateStage::Setup, setup_state);
             }
             if !branch.is_empty() {
                 let wt = worktree.clone();
@@ -639,6 +749,7 @@ impl Store {
                         .and_then(|s| agent_of(&s.command, st.agent.map(AgentKind::as_str))),
                 };
                 let h = host_id.clone();
+                report(&this, cx, CreateStage::Step(i), StageState::Running);
                 let result = client
                     .call(move |m| async move { m.spawn_pane(&h, req).await })
                     .await;
@@ -659,6 +770,15 @@ impl Store {
                     }
                     Err(e) => Err(e),
                 };
+                report(
+                    &this,
+                    cx,
+                    CreateStage::Step(i),
+                    match &result {
+                        Ok(()) => StageState::Done(None),
+                        Err(e) => StageState::Failed(e.message.clone()),
+                    },
+                );
                 if let Err(e) = result {
                     this.update(cx, |s, cx| {
                         s.toaster
@@ -679,13 +799,18 @@ impl Store {
                     agent: None,
                 };
                 let h = host_id.clone();
-                if let Ok(pane) = client
+                report(&this, cx, CreateStage::Shell, StageState::Running);
+                match client
                     .call(move |m| async move { m.spawn_pane(&h, req).await })
                     .await
                 {
-                    extra_shell = Some(pane.id);
-                    this.update(cx, |s, cx| s.add_pane_snapshot(&host_id, pane, cx))
-                        .map_err(gone)?;
+                    Ok(pane) => {
+                        extra_shell = Some(pane.id);
+                        this.update(cx, |s, cx| s.add_pane_snapshot(&host_id, pane, cx))
+                            .map_err(gone)?;
+                        report(&this, cx, CreateStage::Shell, StageState::Done(None));
+                    }
+                    Err(e) => report(&this, cx, CreateStage::Shell, StageState::Failed(e.message)),
                 }
             }
 

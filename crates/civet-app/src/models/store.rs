@@ -50,7 +50,9 @@ use gpui::{Context, Entity, EventEmitter};
 pub use self::hosts::target_host_id;
 pub use self::sync::PR_REFRESH;
 pub use self::working_set::shows_worktree_tabs;
-pub use self::worktrees::{AgentChoice, CreateWorktree, MAX_BRANCH_SUFFIX};
+pub use self::worktrees::{
+    AgentChoice, CreateProgress, CreateStage, CreateWorktree, MAX_BRANCH_SUFFIX, StageState,
+};
 use super::layout::Layout;
 pub use super::layout::WorktreeRef;
 use super::prefs::Prefs;

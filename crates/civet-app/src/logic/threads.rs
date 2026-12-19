@@ -15,13 +15,17 @@
 //! - **Active**: a thread that needs input, failed, is working, finished
 //!   unseen, holds the selection, or was touched within
 //!   [`RECENT_WINDOW_MS`].
+//! - **Snoozed**: threads the user snoozed (right-click a card), until
+//!   their time comes ([`Snooze`]); whatever their state or pin. Collapsed
+//!   by default.
 //! - **Settled**: the rest, and every quiet thread of a hidden project or
 //!   an archived worktree. Collapsed by default.
 //!
 //! Pinned and Active sort by [`ThreadStatus`] (attention first), then the
 //! newest activity; Settled by activity alone. Ties keep the input order.
 
-use civet_proto::AgentStatus;
+use chrono::{Datelike as _, NaiveDateTime, NaiveTime, TimeDelta, TimeZone as _};
+use civet_proto::{AgentStatus, PaneId};
 
 pub use super::working_set::RECENT_WINDOW_MS;
 
@@ -118,6 +122,8 @@ pub struct ThreadFacts {
     pub shelved: bool,
     /// It is the focused pane of the selected worktree.
     pub selected: bool,
+    /// Snoozed, and its time hasn't come.
+    pub snoozed: bool,
 }
 
 /// Where a thread goes.
@@ -125,11 +131,15 @@ pub struct ThreadFacts {
 pub enum Group {
     Pinned,
     Active,
+    Snoozed,
     Settled,
 }
 
 /// The group of a thread at `now`.
 pub fn group_of(f: &ThreadFacts, now: u64) -> Group {
+    if f.snoozed {
+        return Group::Snoozed;
+    }
     if f.pinned && !f.shelved {
         return Group::Pinned;
     }
@@ -148,6 +158,7 @@ pub fn group_of(f: &ThreadFacts, now: u64) -> Group {
 pub struct Groups<T> {
     pub pinned: Vec<T>,
     pub active: Vec<T>,
+    pub snoozed: Vec<T>,
     pub settled: Vec<T>,
 }
 
@@ -156,6 +167,7 @@ impl<T> Default for Groups<T> {
         Self {
             pinned: Vec::new(),
             active: Vec::new(),
+            snoozed: Vec::new(),
             settled: Vec::new(),
         }
     }
@@ -163,7 +175,7 @@ impl<T> Default for Groups<T> {
 
 impl<T> Groups<T> {
     pub fn len(&self) -> usize {
-        self.pinned.len() + self.active.len() + self.settled.len()
+        self.pinned.len() + self.active.len() + self.snoozed.len() + self.settled.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -178,6 +190,7 @@ pub fn group<T>(threads: Vec<T>, facts: impl Fn(&T) -> ThreadFacts, now: u64) ->
         match group_of(&facts(&t), now) {
             Group::Pinned => g.pinned.push(t),
             Group::Active => g.active.push(t),
+            Group::Snoozed => g.snoozed.push(t),
             Group::Settled => g.settled.push(t),
         }
     }
@@ -188,8 +201,83 @@ pub fn group<T>(threads: Vec<T>, facts: impl Fn(&T) -> ThreadFacts, now: u64) ->
     };
     g.pinned.sort_by(by_status);
     g.active.sort_by(by_status);
+    g.snoozed.sort_by(by_status);
     g.settled.sort_by_key(|t| std::cmp::Reverse(facts(t).last));
     g
+}
+
+/// A thread's key in `PrefValues::snoozed_threads`: its host and pane.
+pub fn thread_key(host_id: &str, pane: PaneId) -> String {
+    format!("{host_id}\0{}", pane.0)
+}
+
+/// How long a thread sleeps (its card's right-click menu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Snooze {
+    Hour,
+    ThreeHours,
+    /// 9:00 the next day.
+    Tomorrow,
+    /// 9:00 next Monday.
+    NextWeek,
+}
+
+/// Snoozed threads wake at this local time of day.
+const WAKE_HOUR: u32 = 9;
+
+impl Snooze {
+    pub const ALL: [Self; 4] = [Self::Hour, Self::ThreeHours, Self::Tomorrow, Self::NextWeek];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hour => "Snooze for 1 hour",
+            Self::ThreeHours => "Snooze for 3 hours",
+            Self::Tomorrow => "Snooze until tomorrow",
+            Self::NextWeek => "Snooze until next week",
+        }
+    }
+
+    /// When it wakes, from the local time `now`.
+    pub fn until(self, now: NaiveDateTime) -> NaiveDateTime {
+        let morning = |days: u64| {
+            (now.date() + chrono::Days::new(days))
+                .and_time(NaiveTime::from_hms_opt(WAKE_HOUR, 0, 0).unwrap_or_default())
+        };
+        match self {
+            Self::Hour => now + TimeDelta::hours(1),
+            Self::ThreeHours => now + TimeDelta::hours(3),
+            Self::Tomorrow => morning(1),
+            Self::NextWeek => morning(7 - u64::from(now.weekday().num_days_from_monday())),
+        }
+    }
+
+    /// [`Self::until`] from now, in ms since the epoch.
+    pub fn until_ms(self) -> u64 {
+        let now = chrono::Local::now();
+        let at = self.until(now.naive_local());
+        chrono::Local
+            .from_local_datetime(&at)
+            .earliest()
+            .map(|t| t.timestamp_millis())
+            .unwrap_or_else(|| now.timestamp_millis() + 60 * 60 * 1000)
+            .max(0) as u64
+    }
+}
+
+/// When a snoozed thread wakes, for its card: "14:05" today, else
+/// "Tue 9:00".
+pub fn wake_label(until_ms: u64, now_ms: u64) -> String {
+    let local = |ms: u64| {
+        chrono::Local
+            .timestamp_millis_opt(ms as i64)
+            .single()
+            .map(|t| t.naive_local())
+    };
+    match (local(until_ms), local(now_ms)) {
+        (Some(at), Some(now)) if at.date() == now.date() => at.format("%-H:%M").to_string(),
+        (Some(at), Some(_)) => at.format("%a %-H:%M").to_string(),
+        _ => String::new(),
+    }
 }
 
 /// A thread's title: the agent's own title, else its first prompt, else
@@ -224,7 +312,38 @@ mod tests {
             pinned: false,
             shelved: false,
             selected: false,
+            snoozed: false,
         }
+    }
+
+    #[test]
+    fn a_snoozed_thread_waits_in_its_own_group_whatever_its_state() {
+        let mut f = facts(ThreadStatus::NeedsInput, 0);
+        f.snoozed = true;
+        f.pinned = true;
+        f.selected = true;
+        assert_eq!(group_of(&f, NOW), Group::Snoozed);
+        let g = group(vec![f, facts(ThreadStatus::Idle, 0)], |f| *f, NOW);
+        assert_eq!((g.snoozed.len(), g.active.len(), g.len()), (1, 1, 2));
+    }
+
+    #[test]
+    fn snoozes_wake_later_today_tomorrow_morning_or_next_monday() {
+        let at = |d: u32, h: u32, m: u32| {
+            chrono::NaiveDate::from_ymd_opt(2026, 12, d)
+                .unwrap()
+                .and_hms_opt(h, m, 0)
+                .unwrap()
+        };
+        // Saturday 19 December 2026, 23:30.
+        let now = at(19, 23, 30);
+        assert_eq!(Snooze::Hour.until(now), at(20, 0, 30));
+        assert_eq!(Snooze::ThreeHours.until(now), at(20, 2, 30));
+        assert_eq!(Snooze::Tomorrow.until(now), at(20, 9, 0));
+        assert_eq!(Snooze::NextWeek.until(now), at(21, 9, 0), "Monday");
+        // On a Monday, next week is the Monday after.
+        assert_eq!(Snooze::NextWeek.until(at(21, 8, 0)), at(28, 9, 0));
+        assert_eq!(thread_key("h", PaneId(7)), "h\u{0}7");
     }
 
     #[test]

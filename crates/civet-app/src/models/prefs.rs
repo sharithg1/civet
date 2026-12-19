@@ -62,6 +62,14 @@ pub struct CreateStep {
     pub cmd: String,
 }
 
+/// A project on a host (`last_thread_project`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadProject {
+    pub host_id: String,
+    pub repo: String,
+}
+
 /// Local echo prediction: `Auto` = mosh-style on slow links.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -187,6 +195,18 @@ pub struct PrefValues {
     /// (`logic::threads`) instead of hosts, projects and worktrees.
     #[serde(default)]
     pub threads_sidebar: bool,
+    /// The new-thread composer's saved base branch per `wtKey(host, repo)`
+    /// ("Save as default", next to `create_steps`).
+    #[serde(default)]
+    pub create_bases: BTreeMap<String, String>,
+    /// The project the last new thread started in: the composer's default
+    /// when nothing else picks one.
+    #[serde(default)]
+    pub last_thread_project: Option<ThreadProject>,
+    /// Snoozed threads (`logic::threads::thread_key`: host, pane) and
+    /// when each wakes (ms since the epoch).
+    #[serde(default)]
+    pub snoozed_threads: BTreeMap<String, u64>,
     /// The colour theme's id (`kit::theme::THEMES`); an unknown one shows
     /// the default theme and is kept as saved.
     pub theme: String,
@@ -233,6 +253,9 @@ impl Default for PrefValues {
             host_stats_sparkline: true,
             sidebar_spend: true,
             threads_sidebar: false,
+            create_bases: BTreeMap::new(),
+            last_thread_project: None,
+            snoozed_threads: BTreeMap::new(),
             theme: kit::theme::DEFAULT_THEME.into(),
             extra: Map::new(),
         }
@@ -279,6 +302,9 @@ impl PrefValues {
     pub fn reset(&self) -> Self {
         Self {
             create_steps: self.create_steps.clone(),
+            create_bases: self.create_bases.clone(),
+            last_thread_project: self.last_thread_project.clone(),
+            snoozed_threads: self.snoozed_threads.clone(),
             archived_worktrees: self.archived_worktrees.clone(),
             cleared_labels: self.cleared_labels.clone(),
             host_order: self.host_order.clone(),

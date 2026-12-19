@@ -46,6 +46,11 @@ pub struct SshConnector {
     /// app has no resources (dev builds fall back to `$CIVET_DIST_DIR`,
     /// `~/.civet/dist` and the workspace `civetd`).
     pub bundled_dist: Option<PathBuf>,
+    /// Dev builds: the workspace checkout the app was built from. Its
+    /// `target/civet-dist` is searched last, and when no `civetd-<triple>` of
+    /// this version is found for a remote, `scripts/build-remote.sh` builds
+    /// one there and the bootstrap is retried. None = never build.
+    pub dev_workspace: Option<PathBuf>,
 }
 
 impl SshConnector {
@@ -57,8 +62,98 @@ impl SshConnector {
             local_state_dir: None,
             remote_state_dir: None,
             bundled_dist: resource_dir.map(|d| d.join(BUNDLED_DIST_DIR)),
+            dev_workspace: None,
         }
     }
+
+    /// Where to look for `civetd-<triple>` to upload: the bundled dir and the
+    /// usual dev dirs ([`BinarySource::with_bundled`]), then the dev
+    /// workspace's `target/civet-dist`.
+    fn binary_source(&self) -> BinarySource {
+        let chain = BinarySource::with_bundled(self.bundled_dist.clone());
+        match &self.dev_workspace {
+            Some(ws) => BinarySource::Search(vec![chain, BinarySource::Dir(dev_dist_dir(ws))]),
+            None => chain,
+        }
+    }
+}
+
+/// `<workspace>/target/civet-dist`, where [`build_dev_daemon`] puts its
+/// builds (`scripts/build-remote.sh`'s default output).
+pub fn dev_dist_dir(workspace: &Path) -> PathBuf {
+    workspace.join("target").join("civet-dist")
+}
+
+/// Lines of the build's output kept for the error message.
+const BUILD_TAIL_LINES: usize = 12;
+
+/// Dev builds: build `civetd-<triple>` of this version into
+/// [`dev_dist_dir`] with `<workspace>/scripts/build-remote.sh` (cargo
+/// zigbuild for Linux; needs zig and cargo-zigbuild). One build at a time;
+/// a host that waited for another's build of the same triple reuses it.
+/// The output goes to the log; the error carries its last lines.
+pub async fn build_dev_daemon(workspace: &Path, triple: &str) -> Result<PathBuf, String> {
+    use tokio::io::AsyncBufReadExt;
+
+    static BUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = BUILD.lock().await;
+    let out = dev_dist_dir(workspace);
+    let built = out.join(format!("civetd-{triple}"));
+    let current = |p: &Path| std::fs::read(p).is_ok_and(|d| check_binary(p, &d, triple).is_ok());
+    if current(&built) {
+        return Ok(built);
+    }
+    let script = workspace.join("scripts").join("build-remote.sh");
+    tracing::info!(
+        "building civetd {} for {triple} with {} (dev build)",
+        civetd::VERSION,
+        script.display()
+    );
+    let started = std::time::Instant::now();
+    // `2>&1` through bash so the log keeps cargo's progress in order.
+    let mut child = tokio::process::Command::new("bash")
+        .arg("-c")
+        .arg(r#""$0" "$@" 2>&1"#)
+        .arg(&script)
+        .arg("--out")
+        .arg(&out)
+        .arg(triple)
+        .current_dir(workspace)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run {}: {e}", script.display()))?;
+    let mut tail = std::collections::VecDeque::with_capacity(BUILD_TAIL_LINES);
+    if let Some(stdout) = child.stdout.take() {
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            tracing::info!(target: "civet::dev_build", "{line}");
+            if tail.len() == BUILD_TAIL_LINES {
+                tail.pop_front();
+            }
+            tail.push_back(line);
+        }
+    }
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("{}: {e}", script.display()))?;
+    let tail = Vec::from(tail).join("\n");
+    if !status.success() {
+        return Err(format!(
+            "building civetd for {triple} failed ({status}):\n{tail}"
+        ));
+    }
+    if !current(&built) {
+        return Err(format!(
+            "{} built, but {} is not civetd {} for {triple}",
+            script.display(),
+            built.display(),
+            civetd::VERSION
+        ));
+    }
+    tracing::info!("built {} in {:.0?}", built.display(), started.elapsed());
+    Ok(built)
 }
 
 fn step(s: BootstrapStep) -> ProgressStep {
@@ -215,13 +310,36 @@ impl SshConnector {
         progress: Progress,
     ) -> Result<Established, CmdError> {
         let mut opts = BootstrapOptions::new(target);
-        opts.binary = BinarySource::with_bundled(self.bundled_dist.clone());
+        opts.binary = self.binary_source();
         opts.replace = replace;
         opts.remote_state_dir = self.remote_state_dir.clone();
         let p = progress.clone();
-        let b: Bootstrapped = bootstrap_ssh(&opts, &move |s| p(step(s), None))
-            .await
-            .map_err(bootstrap_err)?;
+        let on_step = move |s| p(step(s), None);
+        let b: Bootstrapped = match bootstrap_ssh(&opts, &on_step).await {
+            Err(e) => {
+                // A dev build has no civetd of its version for the remote
+                // (stale `~/.civet/dist` after a version bump, or none
+                // built yet): build it from the workspace and retry.
+                let (Some(ws), Some(triple)) = (&self.dev_workspace, e.missing_binary_triple())
+                else {
+                    return Err(bootstrap_err(e));
+                };
+                tracing::warn!("{e}; building it from the workspace");
+                progress(
+                    ProgressStep::Upload,
+                    Some(format!(
+                        "Building civetd {} for {triple} (dev build; the first build takes a few minutes)",
+                        civetd::VERSION
+                    )),
+                );
+                build_dev_daemon(ws, triple)
+                    .await
+                    .map_err(|why| CmdError::bootstrap(format!("{e}\n\n{why}")))?;
+                bootstrap_ssh(&opts, &on_step).await
+            }
+            ok => ok,
+        }
+        .map_err(bootstrap_err)?;
         let remote_binary = b.remote_binary.clone();
         let tunnel = Arc::new(StreamDialer {
             factory: move || {
@@ -339,5 +457,57 @@ mod tests {
         assert_eq!(bundled_local_civetd(dir.path()), None, "wrong file");
         let c = SshConnector::new(ClientId::generate().unwrap(), Some(Path::new("/res")));
         assert_eq!(c.bundled_dist, Some(PathBuf::from("/res/civet-dist")));
+    }
+
+    /// A dev build searches the workspace's `target/civet-dist` last.
+    #[test]
+    fn dev_workspace_dist_is_searched_last() {
+        let mut c = SshConnector::new(ClientId::generate().unwrap(), None);
+        assert!(!c.binary_source().describe().contains("/ws/"));
+        c.dev_workspace = Some(PathBuf::from("/ws"));
+        let described = c.binary_source().describe();
+        assert!(
+            described.ends_with(", then dir /ws/target/civet-dist"),
+            "{described}"
+        );
+    }
+
+    fn fake_workspace(script: &str) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = tempfile::tempdir().unwrap();
+        let path = ws.path().join("scripts/build-remote.sh");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ws
+    }
+
+    /// A failed build's error ends with the script's last output lines
+    /// (stderr included), and the script gets `--out <dist> <triple>`.
+    #[tokio::test]
+    async fn dev_build_failure_reports_the_output() {
+        let ws = fake_workspace(r#"echo "args: $*"; echo "zig not found" >&2; exit 3"#);
+        let err = build_dev_daemon(ws.path(), "aarch64-unknown-linux-musl")
+            .await
+            .unwrap_err();
+        let dist = dev_dist_dir(ws.path());
+        assert!(
+            err.contains(&format!(
+                "args: --out {} aarch64-unknown-linux-musl",
+                dist.display()
+            )),
+            "{err}"
+        );
+        assert!(err.ends_with("zig not found"), "{err}");
+    }
+
+    /// A build that leaves no binary of this version is an error, too.
+    #[tokio::test]
+    async fn dev_build_must_produce_a_current_binary() {
+        let ws = fake_workspace(r#"mkdir -p "$2" && echo junk > "$2/civetd-$3""#);
+        let err = build_dev_daemon(ws.path(), "x86_64-unknown-linux-musl")
+            .await
+            .unwrap_err();
+        assert!(err.contains("is not civetd"), "{err}");
     }
 }
