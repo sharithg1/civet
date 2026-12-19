@@ -25,6 +25,7 @@ use crate::logic::diff::{
 };
 use crate::logic::highlight::{HighlightLine, highlight, language_for_path};
 use crate::theme::{ActivePalette as _, MONO_FONT, Palette, radius, text};
+use crate::views::axis_lock::AxisLock;
 use crate::views::highlighted_text::{mono_advance, styled_line};
 use kit::theme::Syntax;
 
@@ -126,6 +127,9 @@ pub struct DiffView {
     can_reload: bool,
     on_reload: Option<Handler>,
     on_copy_path: Option<Handler>,
+    /// Keeps each trackpad swipe on one axis (the rows scroll vertically
+    /// in a horizontal scroller: two elements, one gesture).
+    axis_lock: AxisLock,
     _highlight: Option<Task<()>>,
     /// Re-highlights when the theme changes.
     _theme: Subscription,
@@ -144,6 +148,7 @@ impl DiffView {
             can_reload: true,
             on_reload: None,
             on_copy_path: None,
+            axis_lock: AxisLock::default(),
             _highlight: None,
             _theme: cx.observe_global::<Palette>(|this, cx| this.start_highlight(cx)),
         };
@@ -417,20 +422,24 @@ impl DiffView {
             .flex_1()
             .min_h_0()
             .child(
-                div()
-                    .id("diff-scroll-x")
-                    .size_full()
-                    .overflow_x_scroll()
-                    .child(
-                        div()
-                            .h_full()
-                            .min_w_full()
-                            .w(width)
-                            .font_family(MONO_FONT)
-                            .text_size(text::SM)
-                            .line_height(text::SM_LINE)
-                            .child(body),
-                    ),
+                self.axis_lock.wrap(
+                    div()
+                        .id("diff-scroll-x")
+                        .size_full()
+                        .overflow_x_scroll()
+                        // Not a vertical swipe turned sideways: that's the list's.
+                        .restrict_scroll_to_axis()
+                        .child(
+                            div()
+                                .h_full()
+                                .min_w_full()
+                                .w(width)
+                                .font_family(MONO_FONT)
+                                .text_size(text::SM)
+                                .line_height(text::SM_LINE)
+                                .child(body),
+                        ),
+                ),
             )
             .child(Scrollbar::vertical(&self.list))
             .into_any_element()

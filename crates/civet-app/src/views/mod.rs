@@ -8,6 +8,7 @@
 //! `placeholders` until ported.
 
 pub mod about;
+pub mod axis_lock;
 pub mod branch_tab;
 pub mod browser;
 pub mod changes_tab;
