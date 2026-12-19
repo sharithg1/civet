@@ -340,7 +340,8 @@ impl RootView {
     }
 
     fn split(&mut self, dir: SplitDirection, cx: &mut Context<Self>) {
-        if self.blocked(cx) || self.tab_target(cx).is_none() {
+        // The composer hides the workspace: nothing to split in sight.
+        if self.blocked(cx) || self.composer_shown.is_some() || self.tab_target(cx).is_none() {
             return cx.propagate();
         }
         self.state
@@ -350,7 +351,18 @@ impl RootView {
     }
 
     fn on_close_focused(&mut self, _: &CloseFocused, _: &mut Window, cx: &mut Context<Self>) {
-        if self.blocked(cx) || self.tab_target(cx).is_none() {
+        if self.blocked(cx) {
+            return cx.propagate();
+        }
+        // ⌘W over the composer closes it (its draft stays), never a pane of
+        // the workspace hidden behind it.
+        if self.composer_shown.is_some() {
+            self.state
+                .layout
+                .update(cx, |l, cx| l.set_new_thread(None, cx));
+            return;
+        }
+        if self.tab_target(cx).is_none() {
             return cx.propagate();
         }
         let has_tab = {

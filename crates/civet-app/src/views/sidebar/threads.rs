@@ -123,6 +123,8 @@ pub struct ThreadCard {
     pub pr: Option<u64>,
     pub pull: Option<civet_proto::PullRequestInfo>,
     pub agent: Option<String>,
+    /// Its `thread_key` (snoozes).
+    pub snooze_key: String,
     /// When it wakes, while snoozed.
     pub snoozed_until: Option<u64>,
     pub facts: ThreadFacts,
@@ -178,9 +180,10 @@ impl Sidebar {
                         }
                         let status =
                             ThreadStatus::of(p.status, p.exited, p.exit_code, unread, connected);
+                        let snooze_key = thread_key(host_id, p.id, p.created_at_ms);
                         let snoozed_until = prefs
                             .snoozed_threads
-                            .get(&thread_key(host_id, p.id))
+                            .get(&snooze_key)
                             .copied()
                             .filter(|t| *t > now);
                         cards.push(ThreadCard {
@@ -201,6 +204,7 @@ impl Sidebar {
                             pr: pull.as_ref().map(|p| p.number),
                             pull: pull.clone(),
                             agent: p.agent.clone(),
+                            snooze_key,
                             snoozed_until,
                             facts: ThreadFacts {
                                 status,
@@ -597,6 +601,7 @@ impl Sidebar {
                 host_id: c.host_id.clone(),
                 worktree: c.worktree.clone(),
                 pane: c.pane,
+                snooze_key: c.snooze_key.clone(),
                 snoozed: c.snoozed_until.is_some(),
                 pr: c.pull.clone(),
                 branch: c.linked.then(|| c.branch.clone()),

@@ -242,6 +242,26 @@ fn new_thread_fills_the_work_area_and_keeps_its_draft(cx: &mut TestAppContext) {
     assert!(drawn(vcx, "new-thread"));
     assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
 
+    // ⌘W closes the composer, not a pane of the hidden workspace.
+    let panes = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| state.store.read(cx).panes.get("h").map_or(0, |p| p.len()))
+    };
+    let before = panes(vcx);
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        assert!(
+            s.active_workspace().and_then(|w| w.active()).is_some(),
+            "a tab ⌘W could close"
+        );
+    });
+    vcx.dispatch_action(crate::actions::CloseFocused);
+    draw(vcx);
+    vcx.update(|_, cx| assert_eq!(state.layout.read(cx).new_thread, None));
+    assert!(drawn(vcx, "workspace"));
+    assert_eq!(panes(vcx), before, "no pane closed");
+    click(vcx, "threads-new");
+    assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
+
     // Picking another worktree (⌘K, a notification…) closes it too.
     vcx.update(|_, cx| {
         state

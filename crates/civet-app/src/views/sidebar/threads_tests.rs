@@ -366,15 +366,22 @@ fn right_click(vcx: &mut VisualTestContext, s: &str) {
     draw(vcx);
 }
 
-fn snoozed(state: &AppState, cx: &mut VisualTestContext, pane: u64) -> bool {
+/// The snooze key of thread `pane` (its id and start time).
+fn key(state: &AppState, cx: &mut VisualTestContext, pane: u64) -> String {
     cx.update(|_, cx| {
-        state
-            .prefs
+        let started = state
+            .store
             .read(cx)
-            .get()
-            .snoozed_threads
-            .contains_key(&crate::logic::threads::thread_key("h", PaneId(pane)))
+            .pane("h", PaneId(pane))
+            .map(|p| p.created_at_ms)
+            .expect("the pane");
+        crate::logic::threads::thread_key("h", PaneId(pane), started)
     })
+}
+
+fn snoozed(state: &AppState, cx: &mut VisualTestContext, pane: u64) -> bool {
+    let k = key(state, cx, pane);
+    cx.update(|_, cx| state.prefs.read(cx).get().snoozed_threads.contains_key(&k))
 }
 
 #[gpui::test]
@@ -416,7 +423,7 @@ fn a_thread_snoozes_from_its_menu_and_comes_back(cx: &mut TestAppContext) {
 fn a_snoozed_thread_wakes_on_time(cx: &mut TestAppContext) {
     let state = seeded(cx, true);
     let (_view, vcx) = open(cx);
-    let key = crate::logic::threads::thread_key("h", PaneId(2));
+    let key = key(&state, vcx, 2);
     vcx.update(|_, cx| {
         state.prefs.update(cx, |p, cx| {
             p.update(cx, |v| {
@@ -442,6 +449,7 @@ fn the_thread_menu_fits_the_thread() {
         host_id: "h".into(),
         worktree: "main".into(),
         pane: PaneId(4),
+        snooze_key: "h\u{0}4\u{0}1".into(),
         snoozed: true,
         pr: None,
         branch: None,

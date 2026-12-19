@@ -24,7 +24,7 @@
 //! Pinned and Active sort by [`ThreadStatus`] (attention first), then the
 //! newest activity; Settled by activity alone. Ties keep the input order.
 
-use chrono::{Datelike as _, NaiveDateTime, NaiveTime, TimeDelta, TimeZone as _};
+use chrono::{DateTime, Datelike as _, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
 use civet_proto::{AgentStatus, PaneId};
 
 pub use super::working_set::RECENT_WINDOW_MS;
@@ -206,9 +206,11 @@ pub fn group<T>(threads: Vec<T>, facts: impl Fn(&T) -> ThreadFacts, now: u64) ->
     g
 }
 
-/// A thread's key in `PrefValues::snoozed_threads`: its host and pane.
-pub fn thread_key(host_id: &str, pane: PaneId) -> String {
-    format!("{host_id}\0{}", pane.0)
+/// A thread's key in `PrefValues::snoozed_threads`: its host, pane and
+/// start time (pane ids start over when a daemon restarts, so the id alone
+/// could hand a snooze to a new thread).
+pub fn thread_key(host_id: &str, pane: PaneId, started_ms: u64) -> String {
+    format!("{host_id}\0{}\0{started_ms}", pane.0)
 }
 
 /// How long a thread sleeps (its card's right-click menu).
@@ -237,11 +239,23 @@ impl Snooze {
         }
     }
 
-    /// When it wakes, from the local time `now`.
-    pub fn until(self, now: NaiveDateTime) -> NaiveDateTime {
+    /// When it wakes, from `now`: an hourly snooze is elapsed time (right
+    /// across a daylight-saving change); tomorrow and next week are the
+    /// wall clock's 9:00 in `now`'s zone.
+    pub fn until<Tz: TimeZone>(self, now: DateTime<Tz>) -> DateTime<Tz> {
         let morning = |days: u64| {
-            (now.date() + chrono::Days::new(days))
-                .and_time(NaiveTime::from_hms_opt(WAKE_HOUR, 0, 0).unwrap_or_default())
+            let at: NaiveDateTime = (now.date_naive() + chrono::Days::new(days))
+                .and_time(NaiveTime::from_hms_opt(WAKE_HOUR, 0, 0).unwrap_or_default());
+            // A 9:00 skipped by a clock change: an hour later.
+            now.timezone()
+                .from_local_datetime(&at)
+                .earliest()
+                .or_else(|| {
+                    now.timezone()
+                        .from_local_datetime(&(at + TimeDelta::hours(1)))
+                        .earliest()
+                })
+                .unwrap_or_else(|| now.clone() + TimeDelta::days(days as i64))
         };
         match self {
             Self::Hour => now + TimeDelta::hours(1),
@@ -253,14 +267,7 @@ impl Snooze {
 
     /// [`Self::until`] from now, in ms since the epoch.
     pub fn until_ms(self) -> u64 {
-        let now = chrono::Local::now();
-        let at = self.until(now.naive_local());
-        chrono::Local
-            .from_local_datetime(&at)
-            .earliest()
-            .map(|t| t.timestamp_millis())
-            .unwrap_or_else(|| now.timestamp_millis() + 60 * 60 * 1000)
-            .max(0) as u64
+        self.until(chrono::Local::now()).timestamp_millis().max(0) as u64
     }
 }
 
@@ -329,10 +336,11 @@ mod tests {
 
     #[test]
     fn snoozes_wake_later_today_tomorrow_morning_or_next_monday() {
+        use chrono::FixedOffset;
+        let zone = FixedOffset::east_opt(2 * 3600).unwrap();
         let at = |d: u32, h: u32, m: u32| {
-            chrono::NaiveDate::from_ymd_opt(2026, 12, d)
-                .unwrap()
-                .and_hms_opt(h, m, 0)
+            zone.with_ymd_and_hms(2026, 12, d, h, m, 0)
+                .single()
                 .unwrap()
         };
         // Saturday 19 December 2026, 23:30.
@@ -343,7 +351,27 @@ mod tests {
         assert_eq!(Snooze::NextWeek.until(now), at(21, 9, 0), "Monday");
         // On a Monday, next week is the Monday after.
         assert_eq!(Snooze::NextWeek.until(at(21, 8, 0)), at(28, 9, 0));
-        assert_eq!(thread_key("h", PaneId(7)), "h\u{0}7");
+    }
+
+    #[test]
+    fn an_hourly_snooze_is_elapsed_time() {
+        // Whatever the zone does to the wall clock, an hour is 3,600 s.
+        let now = chrono::Local::now();
+        assert_eq!((Snooze::Hour.until(now) - now).num_seconds(), 3600);
+        assert_eq!(
+            (Snooze::ThreeHours.until(now) - now).num_seconds(),
+            3 * 3600
+        );
+    }
+
+    #[test]
+    fn a_snooze_belongs_to_one_run_of_a_pane() {
+        // The same pane id after a daemon restart is another thread.
+        assert_ne!(
+            thread_key("h", PaneId(7), 1_000),
+            thread_key("h", PaneId(7), 2_000)
+        );
+        assert_eq!(thread_key("h", PaneId(7), 1_000), "h\u{0}7\u{0}1000");
     }
 
     #[test]

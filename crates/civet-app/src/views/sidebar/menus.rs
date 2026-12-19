@@ -13,7 +13,7 @@ use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
 use super::stubs::{self, UpdateMode, WorktreeLifecycle};
 use crate::app_state::AppState;
-use crate::logic::threads::{Snooze, thread_key};
+use crate::logic::threads::Snooze;
 use crate::logic::worktree_view::{ClearedLabel, now_ms};
 use crate::models::floating::has_floating_workspaces;
 use crate::models::layout::{AddProjectRequest, WorktreeRef};
@@ -86,8 +86,8 @@ pub enum MenuAction {
     /// Snoozes a thread (the time is taken on the click), or (None)
     /// wakes it.
     SnoozeThread {
-        host_id: String,
-        pane: PaneId,
+        /// `logic::threads::thread_key`.
+        key: String,
         snooze: Option<Snooze>,
     },
     /// Closes a thread's pane (asking first while its agent works).
@@ -438,6 +438,8 @@ pub struct ThreadMenuCtx {
     pub host_id: String,
     pub worktree: String,
     pub pane: PaneId,
+    /// Its `logic::threads::thread_key`.
+    pub snooze_key: String,
     pub snoozed: bool,
     pub pr: Option<PullRequestInfo>,
     /// Its own worktree's branch (None: the main checkout or a folder).
@@ -454,8 +456,7 @@ pub fn thread_menu(c: &ThreadMenuCtx) -> Vec<MenuEntry> {
             "Unsnooze",
             Some(IconName::AlarmClockOff),
             MenuAction::SnoozeThread {
-                host_id: h.clone(),
-                pane,
+                key: c.snooze_key.clone(),
                 snooze: None,
             },
         ));
@@ -465,8 +466,7 @@ pub fn thread_menu(c: &ThreadMenuCtx) -> Vec<MenuEntry> {
                 s.label(),
                 Some(IconName::AlarmClock),
                 MenuAction::SnoozeThread {
-                    host_id: h.clone(),
-                    pane,
+                    key: c.snooze_key.clone(),
                     snooze: Some(s),
                 },
             ));
@@ -574,13 +574,8 @@ pub fn run(action: &MenuAction, cx: &mut App) {
         MenuAction::RemoveWorktree { host_id, worktree } => layout.update(cx, |l, cx| {
             l.set_remove_worktree(Some(WorktreeRef { host_id, worktree }), cx)
         }),
-        MenuAction::SnoozeThread {
-            host_id,
-            pane,
-            snooze,
-        } => {
+        MenuAction::SnoozeThread { key, snooze } => {
             let now = now_ms();
-            let key = thread_key(&host_id, pane);
             let until = snooze.map(Snooze::until_ms);
             state.prefs.update(cx, |p, cx| {
                 p.update(cx, |v| {
