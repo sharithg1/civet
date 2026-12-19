@@ -131,6 +131,7 @@ impl Client {
         if cfg!(debug_assertions) {
             connector.local_state_dir = Some(state_dir.to_path_buf());
             connector.remote_state_dir = Some(format!("~/{DEV_STATE_DIR_NAME}"));
+            connector.dev_workspace = dev_workspace();
         }
         connector
     }
@@ -194,6 +195,18 @@ impl RecordSink for ChannelSink {
     fn send(&self, message: Vec<u8>) -> bool {
         self.0.unbounded_send(message).is_ok()
     }
+}
+
+/// Debug builds: the checkout this binary was built from, where the
+/// connector builds the remote daemons it lacks (`scripts/build-remote.sh`),
+/// unless `CIVET_DEV_BUILD_DAEMONS=0` or the checkout is gone.
+fn dev_workspace() -> Option<PathBuf> {
+    if std::env::var_os("CIVET_DEV_BUILD_DAEMONS").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ws = ws.canonicalize().unwrap_or(ws);
+    ws.join("scripts/build-remote.sh").is_file().then_some(ws)
 }
 
 /// State dir of debug builds (`~/.civet-dev`), as the Tauri app: a dev

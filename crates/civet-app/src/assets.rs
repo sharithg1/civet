@@ -19,6 +19,9 @@ use rust_embed::RustEmbed;
 pub struct CivetAssets;
 
 gpui_component_assets::icon_assets!(pub LucideIcons, [
+    // The threads view's Snooze / Unsnooze.
+    AlarmClock,
+    AlarmClockOff,
     Archive,
     ArchiveRestore,
     Activity,

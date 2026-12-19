@@ -1,0 +1,776 @@
+//! The threads view's new-thread composer: it fills the work area in place
+//! of the workspace (the right panel hidden), keeps its draft while away,
+//! never lands in the main checkout unless picked, edits the launch
+//! configuration, saves project defaults, and shows a failed start with
+//! Retry / Back; one live run creates a worktree through it against the
+//! in-process daemon and checks the store's progress stages.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use civet_client::events::{HostState, RepoKind};
+use civet_client::hosts::ManagerConfig;
+use civet_proto::{AgentStatus, ClientId, PaneId, WorktreeId};
+use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+
+use super::RootView;
+use super::new_thread::{
+    Destination, NewThreadView, RowKey, launch_steps, launch_summary, new_branch, split_steps,
+    thread_title,
+};
+use crate::app_state::AppState;
+use crate::client::Client;
+use crate::logic::worktree_view::tests::pane;
+use crate::models::layout::NewWorktreeRequest;
+use crate::models::prefs::{CreateStep, PrefValues, Prefs, StepKind, ThreadProject};
+use crate::models::saved_hosts::SavedHosts;
+use crate::models::store::tests::{app, host_event, repo, wt};
+use crate::models::store::{CreateProgress, CreateStage, CreateWorktree, StageState, wt_key};
+use crate::tests::DirConnector;
+
+fn sel(s: impl Into<String>) -> &'static str {
+    Box::leak(s.into().into_boxed_str())
+}
+
+fn step(kind: StepKind, cmd: &str) -> CreateStep {
+    CreateStep {
+        kind,
+        cmd: cmd.into(),
+    }
+}
+
+#[test]
+fn helpers_split_and_join_the_steps() {
+    // The first agent step is the composer's agent; the rest keep order.
+    let (a, cmd, rest) = split_steps(vec![
+        step(StepKind::Terminal, "pnpm i"),
+        step(StepKind::Codex, "codex"),
+        step(StepKind::Agent, "claude"),
+    ]);
+    assert_eq!((a, cmd.as_str()), (StepKind::Codex, "codex"));
+    assert_eq!(
+        rest,
+        vec![
+            step(StepKind::Terminal, "pnpm i"),
+            step(StepKind::Agent, "claude")
+        ]
+    );
+    // No agent: a plain terminal.
+    let (a, cmd, rest) = split_steps(vec![step(StepKind::Terminal, "make")]);
+    assert_eq!((a, cmd.as_str(), rest.len()), (StepKind::Terminal, "", 1));
+
+    // Joined back: the agent first, blank commands dropped.
+    let cmds = [
+        step(StepKind::Terminal, " "),
+        step(StepKind::Terminal, "pnpm dev"),
+    ];
+    assert_eq!(
+        launch_steps(StepKind::Agent, "claude", &cmds),
+        vec![
+            step(StepKind::Agent, "claude"),
+            step(StepKind::Terminal, "pnpm dev")
+        ]
+    );
+    assert_eq!(launch_steps(StepKind::Terminal, "", &cmds).len(), 1);
+    assert_eq!(launch_summary(StepKind::Agent, &cmds), "Claude + 1 command");
+    assert_eq!(launch_summary(StepKind::Terminal, &[]), "Terminal");
+}
+
+#[test]
+fn helpers_title_and_branch() {
+    assert_eq!(
+        thread_title("  Fix the sync\nmore detail", "b"),
+        "Fix the sync"
+    );
+    assert_eq!(thread_title("   ", "fallback"), "fallback");
+    assert!(thread_title(&"x".repeat(90), "b").ends_with('…'));
+
+    let taken: HashSet<String> = ["new-thread".to_owned(), "fix-it".to_owned()].into();
+    // A blank task still makes a branch: never the main checkout.
+    assert_eq!(
+        new_branch("", "", None, &HashSet::new()),
+        ("new-thread".into(), true)
+    );
+    assert_eq!(
+        new_branch("", "", Some("  "), &taken),
+        ("new-thread-2".into(), true)
+    );
+    // From the task, past taken names; typed wins.
+    assert_eq!(
+        new_branch("Fix it", "", None, &taken),
+        ("fix-it-2".into(), true)
+    );
+    assert_eq!(
+        new_branch("Fix it", "", Some("mine"), &taken),
+        ("mine".into(), false)
+    );
+}
+
+// ── The view ────────────────────────────────────────────────────────────
+
+/// Host `h` (connected; the client never connects, so daemon calls fail)
+/// with projects `r` (main, a, b; an agent in a) and `s` (smain); worktree
+/// a selected; the threads view on.
+fn seeded(cx: &mut TestAppContext) -> AppState {
+    crate::tests::init(cx);
+    let state = app(cx);
+    state.store.update(cx, |s, cx| {
+        s.on_host_state(host_event(HostState::Connected), cx);
+        s.hosts.get_mut("h").unwrap().daemon_version = Some("9.9.9".into());
+        let mut r = repo("r", RepoKind::Git);
+        r.repo.default_branch = Some("develop".into());
+        s.repos
+            .insert("h".into(), vec![r, repo("s", RepoKind::Git)]);
+        let mut b = wt("b", "r", false);
+        b.branch = Some("feat/sidebar".into());
+        s.worktrees.insert(
+            wt_key("h", "r"),
+            vec![wt("main", "r", true), wt("a", "r", false), b],
+        );
+        s.worktrees
+            .insert(wt_key("h", "s"), vec![wt("smain", "s", true)]);
+        let mut p = pane(1);
+        p.info.worktree = Some(WorktreeId("a".into()));
+        p.info.agent = Some("claude".into());
+        p.info.title = "Task 1".into();
+        p.info.status = AgentStatus::Running;
+        s.panes.entry("h".into()).or_default().insert(PaneId(1), p);
+        s.active = Some(crate::models::layout::WorktreeRef {
+            host_id: "h".into(),
+            worktree: "a".into(),
+        });
+        cx.notify();
+    });
+    state
+        .prefs
+        .update(cx, |p, cx| p.update(cx, |v| v.threads_sidebar = true));
+    state
+}
+
+fn open_root(cx: &mut TestAppContext) -> (Entity<RootView>, &mut VisualTestContext) {
+    let (root, vcx) = cx.add_window_view(RootView::new);
+    vcx.simulate_resize(size(px(1400.), px(900.)));
+    draw(vcx);
+    (root, vcx)
+}
+
+fn draw(vcx: &mut VisualTestContext) {
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+}
+
+fn drawn(vcx: &mut VisualTestContext, s: &str) -> bool {
+    vcx.debug_bounds(sel(s)).is_some()
+}
+
+fn click(vcx: &mut VisualTestContext, s: &str) {
+    let b = vcx
+        .debug_bounds(sel(s))
+        .unwrap_or_else(|| panic!("{s} is not drawn"));
+    vcx.simulate_click(b.center(), Modifiers::none());
+    draw(vcx);
+}
+
+fn composer(root: &Entity<RootView>, vcx: &mut VisualTestContext) -> Entity<NewThreadView> {
+    vcx.update(|_, cx| root.read(cx).composer().cloned().expect("the composer"))
+}
+
+fn prompt_text(c: &Entity<NewThreadView>, vcx: &mut VisualTestContext) -> String {
+    vcx.update(|_, cx| c.read(cx).prompt_input().read(cx).value().to_string())
+}
+
+#[gpui::test]
+fn new_thread_fills_the_work_area_and_keeps_its_draft(cx: &mut TestAppContext) {
+    // Selecting a worktree asks the (never connected) client for its files.
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    let (root, vcx) = open_root(cx);
+    assert!(drawn(vcx, "workspace"));
+    assert!(drawn(vcx, "right-panel"));
+
+    click(vcx, "threads-new");
+    vcx.update(|_, cx| {
+        assert_eq!(
+            state.layout.read(cx).new_thread,
+            Some(NewWorktreeRequest {
+                host_id: "h".into(),
+                repo: Some("r".into()),
+            })
+        );
+        assert_eq!(state.layout.read(cx).new_worktree, None, "no dialog");
+    });
+    assert!(drawn(vcx, "new-thread"));
+    assert!(!drawn(vcx, "workspace"), "in place of the workspace");
+    assert!(
+        !drawn(vcx, "right-panel"),
+        "no inspector before a workspace"
+    );
+    assert!(
+        drawn(vcx, "title-new-thread"),
+        "the title says so, no worktree tabs"
+    );
+    let c = composer(&root, vcx);
+    vcx.update(|_, cx| {
+        let c = c.read(cx);
+        assert_eq!((c.host_id(), c.repo()), ("h", "r"));
+        assert_eq!(c.destination(), Destination::NewWorktree);
+        assert_eq!(c.agent(), StepKind::Agent);
+        assert_eq!(c.base(cx), "develop");
+    });
+
+    // The task field has the focus; the task names the branch.
+    vcx.simulate_input("Fix the login bug");
+    draw(vcx);
+    vcx.update(|_, cx| assert_eq!(c.read(cx).branch(cx), ("fix-the-login-bug".into(), true)));
+    assert!(drawn(vcx, "nt-hint"));
+
+    // A thread card: the composer goes, the workspace is back.
+    click(vcx, "thread:h:1");
+    vcx.update(|_, cx| assert_eq!(state.layout.read(cx).new_thread, None));
+    assert!(drawn(vcx, "workspace"));
+    assert!(!drawn(vcx, "new-thread"));
+
+    // Back again: the draft is still there.
+    click(vcx, "threads-new");
+    assert!(drawn(vcx, "new-thread"));
+    assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
+
+    // ⌘W closes the composer, not a pane of the hidden workspace.
+    let panes = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| state.store.read(cx).panes.get("h").map_or(0, |p| p.len()))
+    };
+    let before = panes(vcx);
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        assert!(
+            s.active_workspace().and_then(|w| w.active()).is_some(),
+            "a tab ⌘W could close"
+        );
+    });
+    vcx.dispatch_action(crate::actions::CloseFocused);
+    draw(vcx);
+    vcx.update(|_, cx| assert_eq!(state.layout.read(cx).new_thread, None));
+    assert!(drawn(vcx, "workspace"));
+    assert_eq!(panes(vcx), before, "no pane closed");
+    click(vcx, "threads-new");
+    assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
+
+    // Picking another worktree (⌘K, a notification…) closes it too.
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.select_worktree("h", "smain", cx))
+    });
+    draw(vcx);
+    assert!(!drawn(vcx, "new-thread"));
+    vcx.update(|_, cx| assert_eq!(state.layout.read(cx).new_thread, None));
+
+    // The pref off: never the composer.
+    vcx.update(|_, cx| {
+        state.layout.update(cx, |l, cx| {
+            l.set_new_thread(
+                Some(NewWorktreeRequest {
+                    host_id: "h".into(),
+                    repo: None,
+                }),
+                cx,
+            )
+        });
+        state
+            .prefs
+            .update(cx, |p, cx| p.update(cx, |v| v.threads_sidebar = false));
+    });
+    draw(vcx);
+    assert!(!drawn(vcx, "new-thread"));
+    assert!(drawn(vcx, "workspace"));
+}
+
+#[gpui::test]
+fn the_destination_is_explicit(cx: &mut TestAppContext) {
+    let state = seeded(cx);
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    // Blank task: still a new worktree, on an auto-named branch.
+    vcx.update(|_, cx| {
+        let c = c.read(cx);
+        assert_eq!(c.destination(), Destination::NewWorktree);
+        assert_eq!(c.branch(cx), ("new-thread".into(), true));
+        assert_eq!(c.blocker(cx), None);
+    });
+    assert!(!drawn(vcx, "nt-existing"));
+
+    // Existing: the project's first worktree but main, with its picker.
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_destination(Destination::Existing, cx)));
+    draw(vcx);
+    assert!(drawn(vcx, "nt-existing"));
+    vcx.update(|_, cx| {
+        let v = c.read(cx);
+        assert_eq!(v.existing(), Some("a"));
+        let choices: Vec<String> = v
+            .existing_choices(cx)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(choices, ["a", "b"]);
+    });
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_existing("b", cx)));
+
+    // Main checkout: says so; the branch editor is not offered.
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_destination(Destination::Main, cx)));
+    draw(vcx);
+    assert!(!drawn(vcx, "nt-existing"));
+    assert!(!drawn(vcx, "nt-branch-edit"));
+
+    // Back to a new worktree: Edit shows base and branch; a bad name blocks.
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_destination(Destination::NewWorktree, cx)));
+    draw(vcx);
+    click(vcx, "nt-branch-edit");
+    assert!(drawn(vcx, "nt-branch-fields"));
+    vcx.update(|window, cx| {
+        let b = c.read(cx).branch_input().clone();
+        b.update(cx, |b, cx| b.focus(window, cx));
+    });
+    vcx.simulate_input("bad name");
+    draw(vcx);
+    vcx.update(|_, cx| assert!(c.read(cx).blocker(cx).is_some()));
+
+    // Another project resets the destination and keeps the task.
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick("h", "s", window, cx)));
+    vcx.update(|_, cx| {
+        let v = c.read(cx);
+        assert_eq!(v.repo(), "s");
+        assert_eq!(v.destination(), Destination::NewWorktree);
+        assert_eq!(v.blocker(cx), None);
+    });
+    let _ = state;
+}
+
+#[gpui::test]
+fn the_launch_configuration_edits_the_steps(cx: &mut TestAppContext) {
+    let _state = seeded(cx);
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    assert!(!drawn(vcx, "nt-config-body"), "collapsed");
+    click(vcx, "nt-config");
+    assert!(drawn(vcx, "nt-config-body"));
+
+    click(vcx, "nt-add-command");
+    vcx.simulate_input("pnpm dev");
+    draw(vcx);
+    vcx.update(|_, cx| {
+        let v = c.read(cx);
+        assert_eq!(
+            launch_summary(v.agent(), &v.commands()),
+            "Claude + 1 command"
+        );
+        assert_eq!(
+            v.steps(),
+            vec![
+                step(StepKind::Agent, "claude"),
+                step(StepKind::Terminal, "pnpm dev")
+            ]
+        );
+    });
+    // The agent's command follows it; a terminal has none.
+    click(vcx, "nt-agent-seg:Codex");
+    vcx.update(|_, cx| assert_eq!(c.read(cx).steps()[0], step(StepKind::Codex, "codex")));
+    click(vcx, "nt-agent-seg:Terminal");
+    vcx.update(|_, cx| {
+        assert_eq!(
+            c.read(cx).steps(),
+            vec![step(StepKind::Terminal, "pnpm dev")]
+        )
+    });
+    click(vcx, "nt-cmd-remove:0");
+    vcx.update(|_, cx| assert!(c.read(cx).steps().is_empty()));
+}
+
+#[gpui::test]
+fn a_failed_start_offers_retry_and_back(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    vcx.simulate_input("Do a thing");
+    // Save as default, with another base.
+    click(vcx, "nt-config");
+    click(vcx, "nt-save");
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.focus(window, cx)));
+    // ⌘↩ in the task field starts it.
+    vcx.simulate_keystrokes("cmd-enter");
+    draw(vcx);
+    assert!(drawn(vcx, "nt-progress"));
+    assert!(
+        drawn(vcx, "thread-pending"),
+        "listed in the sidebar at once"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vcx.update(|_, cx| c.read(cx).is_provisioning()) {
+        assert!(Instant::now() < deadline, "the create call never returned");
+        std::thread::sleep(Duration::from_millis(10));
+        draw(vcx);
+    }
+    vcx.update(|_, cx| {
+        let v = c.read(cx);
+        let p = v.provision().expect("still showing");
+        assert!(p.error.is_some());
+        assert_eq!(p.title, "Do a thing");
+        assert_eq!(p.rows[0].key, RowKey::Connect);
+        let ws = p
+            .rows
+            .iter()
+            .find(|r| r.key == RowKey::Stage(CreateStage::Workspace))
+            .unwrap();
+        assert!(
+            matches!(ws.state, Some(StageState::Failed(_))),
+            "{:?}",
+            ws.state
+        );
+        let pending = state.layout.read(cx).pending_thread.clone().unwrap();
+        assert!(pending.failed);
+        assert_eq!(pending.branch, "do-a-thing");
+        // Saved before it started.
+        let prefs = state.prefs.read(cx).get();
+        assert_eq!(
+            prefs.create_steps.get(&wt_key("h", "r")),
+            Some(&vec![step(StepKind::Agent, "claude")])
+        );
+        assert_eq!(
+            prefs
+                .create_bases
+                .get(&wt_key("h", "r"))
+                .map(String::as_str),
+            Some("develop")
+        );
+        assert_eq!(
+            prefs.last_thread_project,
+            Some(ThreadProject {
+                host_id: "h".into(),
+                repo: "r".into(),
+            })
+        );
+    });
+    assert!(drawn(vcx, "nt-error"));
+    assert!(drawn(vcx, "nt-retry"));
+
+    // Away and back through the pending card: the error is still shown.
+    click(vcx, "thread:h:1");
+    assert!(!drawn(vcx, "new-thread"));
+    click(vcx, "thread-pending");
+    assert!(drawn(vcx, "nt-progress"));
+
+    // Back to composer: the draft, and the sidebar drops the thread.
+    click(vcx, "nt-back");
+    assert!(drawn(vcx, "nt-composer"));
+    assert!(!drawn(vcx, "thread-pending"));
+    assert_eq!(prompt_text(&c, vcx), "Do a thing");
+    vcx.update(|_, cx| assert!(state.layout.read(cx).pending_thread.is_none()));
+}
+
+#[gpui::test]
+fn a_launch_step_that_fails_keeps_the_draft_and_retries_only_the_rest(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    vcx.simulate_input("Do a thing");
+    click(vcx, "nt-config");
+    click(vcx, "nt-add-command");
+    vcx.simulate_input("pnpm dev");
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vcx.update(|_, cx| c.read(cx).is_provisioning()) {
+        assert!(Instant::now() < deadline, "the create call never returned");
+        std::thread::sleep(Duration::from_millis(10));
+        draw(vcx);
+    }
+    // A run where the worktree ("a") and Claude came up but the command
+    // didn't, and the store still returned Ok.
+    vcx.update(|window, cx| {
+        c.update(cx, |c, cx| {
+            c.on_stage(
+                CreateStage::Workspace,
+                StageState::Done(Some("a".into())),
+                cx,
+            );
+            c.on_stage(CreateStage::Step(0), StageState::Done(None), cx);
+            c.on_stage(
+                CreateStage::Step(1),
+                StageState::Failed("spawn failed".into()),
+                cx,
+            );
+            c.settle(window, cx);
+        })
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "nt-error"), "not taken for a success");
+    assert!(drawn(vcx, "nt-retry"));
+    assert_eq!(prompt_text(&c, vcx), "Do a thing", "the draft stays");
+    vcx.update(|_, cx| {
+        assert!(
+            state
+                .layout
+                .read(cx)
+                .pending_thread
+                .as_ref()
+                .unwrap()
+                .failed
+        );
+        let v = c.read(cx);
+        let p = v.provision().unwrap();
+        assert_eq!(p.error.as_deref(), Some("Run pnpm dev: spawn failed"));
+        // Retry: only the command, in the worktree that exists, without
+        // the task (Claude already has it).
+        let r = p.params();
+        assert_eq!(r.steps, vec![step(StepKind::Terminal, "pnpm dev")]);
+        assert_eq!(r.reuse.as_deref(), Some("a"));
+        assert!(r.branch.is_empty() && !r.setup);
+        assert_eq!(r.prompt, "");
+    });
+    // The retry's step 0 is the command's row.
+    vcx.update(|_, cx| {
+        c.update(cx, |c, cx| {
+            c.on_stage(CreateStage::Step(0), StageState::Running, cx)
+        })
+    });
+    vcx.update(|_, cx| {
+        let v = c.read(cx);
+        let rows = &v.provision().unwrap().rows;
+        let state_of = |i| {
+            rows.iter()
+                .find(|r| r.key == RowKey::Stage(CreateStage::Step(i)))
+                .and_then(|r| r.state.clone())
+        };
+        assert_eq!(
+            state_of(0),
+            Some(StageState::Done(None)),
+            "Claude stays done"
+        );
+        assert_eq!(state_of(1), Some(StageState::Running));
+    });
+}
+
+// ── Live ────────────────────────────────────────────────────────────────
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+fn wait_for(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut f: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !f(cx) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+        cx.executor().advance_clock(Duration::from_millis(20));
+        draw(cx);
+    }
+}
+
+#[gpui::test]
+fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    crate::tests::init(cx);
+    let tmp = tempfile::Builder::new()
+        .prefix("cvnt")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let state_dir = tmp.path().join("s");
+    let repo_dir = tmp.path().join("demo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    git(&repo_dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo_dir.join("README.md"), "demo\n").unwrap();
+    git(&repo_dir, &["add", "-A"]);
+    git(
+        &repo_dir,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut opts = civetd::daemon::DaemonOptions::new(&state_dir);
+    opts.bind_ip = std::net::IpAddr::from([127, 0, 0, 1]);
+    opts.port_range = 0..=0;
+    opts.shell = Some("/bin/sh".into());
+    let _daemon = rt.block_on(civetd::daemon::Daemon::start(opts)).unwrap();
+    let connector = Arc::new(DirConnector {
+        state_dir: state_dir.clone(),
+        client_id: ClientId::generate().unwrap(),
+        used: Mutex::new(Vec::new()),
+    });
+    let (client, mut events) =
+        Client::new(rt.handle().clone(), connector, ManagerConfig::default());
+    let state = cx.update(|cx| {
+        let prefs = cx.new(|_| {
+            Prefs::in_memory(PrefValues {
+                threads_sidebar: true,
+                ..PrefValues::default()
+            })
+        });
+        let saved = cx.new(|_| SavedHosts::in_memory(Vec::new()));
+        AppState::with_models(client.clone(), &state_dir, prefs, saved, 1400., cx)
+    });
+    let s = state.clone();
+    cx.update(|cx| {
+        cx.spawn(async move |cx| {
+            use futures::StreamExt as _;
+            while let Some(e) = events.next().await {
+                cx.update(|cx| s.on_ui_event(e, cx));
+            }
+        })
+        .detach()
+    });
+    let (root, vcx) = open_root(cx);
+
+    // This Mac, with the repo as a project.
+    let add = vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.add_project("local", repo_dir.display().to_string(), cx)
+        })
+    });
+    let done = Rc::new(Cell::new(None));
+    let d = done.clone();
+    vcx.update(|_, cx| {
+        cx.spawn(async move |_| d.set(Some(add.await.is_ok())))
+            .detach()
+    });
+    wait_for(vcx, "the project", |_| done.get().is_some());
+    assert_eq!(done.get(), Some(true));
+    let repo_id = vcx.update(|_, cx| state.store.read(cx).repos["local"][0].repo.id.0.clone());
+
+    // The composer: a task, a terminal instead of an agent, one command.
+    vcx.update(|_, cx| {
+        state.layout.update(cx, |l, cx| {
+            l.set_new_thread(
+                Some(NewWorktreeRequest {
+                    host_id: "local".into(),
+                    repo: Some(repo_id.clone()),
+                }),
+                cx,
+            )
+        })
+    });
+    draw(vcx);
+    let c = composer(&root, vcx);
+    vcx.simulate_input("Add the widget");
+    draw(vcx);
+    click(vcx, "nt-config");
+    click(vcx, "nt-agent-seg:Terminal");
+    click(vcx, "nt-add-command");
+    vcx.simulate_input("echo ready");
+    draw(vcx);
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
+    wait_for(vcx, "the new thread", |cx| {
+        cx.update(|_, cx| {
+            let l = state.layout.read(cx);
+            l.new_thread.is_none() && l.pending_thread.is_none()
+        })
+    });
+    let new_id = vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        let w = s
+            .worktrees_of("local")
+            .into_iter()
+            .find(|w| w.branch.as_deref() == Some("add-the-widget"))
+            .expect("the worktree")
+            .id
+            .0
+            .clone();
+        assert_eq!(s.active.as_ref().unwrap().worktree, w, "it is selected");
+        assert_eq!(
+            s.active_workspace().unwrap().tabs.len(),
+            1,
+            "the command's tab"
+        );
+        w
+    });
+    // Its tabs show; the composer has a fresh draft.
+    assert!(drawn(vcx, "workspace"));
+    assert!(!drawn(vcx, "new-thread"));
+    assert_eq!(prompt_text(&c, vcx), "");
+
+    // The store's stages, reusing that worktree with one command.
+    let seen: Rc<RefCell<Vec<(CreateStage, StageState)>>> = Rc::default();
+    let log = seen.clone();
+    let task = vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.create_worktree_with_steps(
+                CreateWorktree {
+                    host_id: "local".into(),
+                    repo: repo_id.clone(),
+                    branch: String::new(),
+                    base: None,
+                    steps: vec![step(StepKind::Terminal, "echo again")],
+                    prompt: String::new(),
+                    setup: false,
+                    auto_branch: false,
+                    reuse: Some(new_id.clone()),
+                    progress: Some(CreateProgress(Rc::new(move |stage, st, _| {
+                        log.borrow_mut().push((stage, st));
+                    }))),
+                },
+                cx,
+            )
+        })
+    });
+    let ok = Rc::new(Cell::new(None));
+    let o = ok.clone();
+    vcx.update(|_, cx| {
+        cx.spawn(async move |_| o.set(Some(task.await.is_ok())))
+            .detach()
+    });
+    wait_for(vcx, "the reuse", |_| ok.get().is_some());
+    assert_eq!(ok.get(), Some(true));
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (CreateStage::Workspace, StageState::Running),
+            (
+                CreateStage::Workspace,
+                StageState::Done(Some("add-the-widget".into()))
+            ),
+            (CreateStage::Step(0), StageState::Running),
+            (CreateStage::Step(0), StageState::Done(None)),
+        ]
+    );
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        assert_eq!(s.worktrees_of("local").len(), 2, "no new worktree");
+        assert_eq!(s.active_workspace().unwrap().tabs.len(), 2);
+    });
+    drop(rt);
+}

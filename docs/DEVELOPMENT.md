@@ -74,13 +74,20 @@ zig + `cargo-zigbuild`; Node (`npx`) only to sign update bundles (see
    echo '. "$HOME/.cargo/env"' >> ~/.zshrc      # every new shell
    ```
 
-2. Build the Linux daemons the app uploads to your dev box (once per
-   version; the app refuses a stale file and says so):
+2. Install the tools that cross-build the Linux daemons the app uploads to
+   your dev box:
 
    ```sh
    brew install zig && cargo install --locked cargo-zigbuild
-   scripts/build-remote.sh --install            # x86_64 + aarch64 musl -> ~/.civet/dist
    ```
+
+   A debug build (`cargo run -p civet-app`) builds the daemon a remote needs
+   when it finds none of its own version (`scripts/build-remote.sh <triple>`
+   into `target/civet-dist`, shown as "Installing civetd" while it runs; the
+   first build takes a few minutes, later ones only after a version bump),
+   so there is nothing to rebuild by hand. To build ahead of time, or for a
+   release build: `scripts/build-remote.sh --install` (x86_64 + aarch64 musl
+   → `~/.civet/dist`).
 
 3. Run the app, hidden and on scratch state (see [Desktop app](#desktop-app)):
 
@@ -94,7 +101,7 @@ zig + `cargo-zigbuild`; Node (`npx`) only to sign update bundles (see
    then takes focus). Connect "This Mac" (uses the workspace `target/debug/civetd`) or an ssh
    destination (key or agent auth; `~/.ssh/config` aliases work). With
    `CIVET_STATE_DIR` set, daemons are uploaded from `$CIVET_STATE_DIR/dist`
-   instead of `~/.civet/dist`: point `CIVET_DIST_DIR` at step 2's.
+   instead of `~/.civet/dist` (and the workspace `target/civet-dist`).
 
 A packaged app (`scripts/bundle.sh`) needs none of steps 1–2 at runtime: it
 bundles the daemons (see [Desktop app](#desktop-app)).
@@ -175,6 +182,7 @@ CIVET_STATE_DIR=$S/state CIVET_WEBKIT_DIR=$S/webkit CIVET_DEV_BACKGROUND=1 \
 | `CIVET_DEV_STATS=1` | | Logs frame / input latency percentiles every 5 s. |
 | `CIVET_NO_UPDATE_CHECK=1` | | No periodic update checks (debug builds never run them; their manual check needs `CIVET_UPDATE_ENDPOINT`). |
 | `CIVET_LOG` | | `tracing` filter (default `info`), to stderr and `<state>/logs/civet-desktop.log`. |
+| `CIVET_DEV_BUILD_DAEMONS=0` | | Debug builds don't build a missing or stale remote daemon (`scripts/build-remote.sh` into `target/civet-dist`); the connect fails with the stale-binary error instead. |
 | `CIVET_BROWSER_URL` | | What ⇧⌘O's browser tab opens (default `http://localhost:3000`). |
 | `CIVET_BROWSER_PERSIST=1` | | Browser tabs keep cookies and storage across launches in a dev run too (by default a dev run, background or with `CIVET_STATE_DIR`, keeps them in memory). The store is keyed off the state dir, so it is never the installed app's. |
 
@@ -197,7 +205,10 @@ dialogs, notifications) can only be checked in a visible run (no
 `CIVET_DEV_BACKGROUND`), which takes focus.
 
 Outside a bundle (`cargo run`) the app uploads daemons from
-`$CIVET_DIST_DIR`, then `~/.civet/dist`, and runs the workspace
+`$CIVET_DIST_DIR`, then `~/.civet/dist`, then (debug builds) the
+workspace `target/civet-dist`, which it builds with
+`scripts/build-remote.sh` when none of them has this version's
+`civetd-<triple>` (`CIVET_DEV_BUILD_DAEMONS=0` turns that off); it runs the workspace
 `target/debug/civetd` for "This Mac". `scripts/bundle.sh` builds the
 packaged `Civet.app`: it builds `civetd` for x86_64 and aarch64 Linux
 (musl, via zig) and this Mac with `scripts/build-remote.sh` (or takes them

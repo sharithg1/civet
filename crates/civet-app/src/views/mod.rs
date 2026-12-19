@@ -25,6 +25,7 @@ pub mod files_tab;
 pub mod folder_path_input;
 pub mod highlighted_text;
 pub mod markdown_view;
+pub mod new_thread;
 pub mod new_worktree_dialog;
 pub mod ports_tab;
 pub mod remove_worktree_dialog;
@@ -60,3 +61,5 @@ mod tests;
 
 #[cfg(test)]
 mod dialog_tests;
+#[cfg(test)]
+mod new_thread_tests;

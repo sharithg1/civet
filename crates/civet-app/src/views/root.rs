@@ -21,6 +21,7 @@ use super::cleanup_worktrees_dialog::CleanupWorktreesDialog;
 use super::confirm::ConfirmView;
 use super::connect_screen::ConnectScreen;
 use super::dialogs::DialogLayer;
+use super::new_thread::NewThreadView;
 use super::prompt_dialog::PromptDialogView;
 use super::right_panel::RightPanel;
 use super::settings::SettingsView;
@@ -70,6 +71,14 @@ pub struct RootView {
     resize: Option<PanelDrag>,
     /// The colour theme picker, while open (⇧⌘T), and its events.
     theme_picker: Option<(Entity<ThemePicker>, Subscription)>,
+    /// The threads view's new-thread composer: made on first use and
+    /// kept (with its draft) while it is away.
+    composer: Option<Entity<NewThreadView>>,
+    /// The request the composer shows, while it fills the work area.
+    composer_shown: Option<NewWorktreeRequest>,
+    /// The selection the composer opened over: picking another worktree
+    /// or tab closes it.
+    composer_over: Option<(Option<crate::models::layout::WorktreeRef>, Option<String>)>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -129,6 +138,9 @@ impl RootView {
             connect: None,
             resize: None,
             theme_picker: None,
+            composer: None,
+            composer_shown: None,
+            composer_over: None,
             focus: cx.focus_handle(),
             state,
             _subs: subs,
@@ -161,6 +173,12 @@ impl RootView {
 
     pub fn connect_screen(&self) -> Option<&Entity<ConnectScreen>> {
         self.connect.as_ref()
+    }
+
+    /// The new-thread composer (once opened; shown while
+    /// `layout.new_thread` is set in the threads view).
+    pub fn composer(&self) -> Option<&Entity<NewThreadView>> {
+        self.composer.as_ref()
     }
 
     /// The colour theme picker, while open.
@@ -322,7 +340,8 @@ impl RootView {
     }
 
     fn split(&mut self, dir: SplitDirection, cx: &mut Context<Self>) {
-        if self.blocked(cx) || self.tab_target(cx).is_none() {
+        // The composer hides the workspace: nothing to split in sight.
+        if self.blocked(cx) || self.composer_shown.is_some() || self.tab_target(cx).is_none() {
             return cx.propagate();
         }
         self.state
@@ -332,7 +351,18 @@ impl RootView {
     }
 
     fn on_close_focused(&mut self, _: &CloseFocused, _: &mut Window, cx: &mut Context<Self>) {
-        if self.blocked(cx) || self.tab_target(cx).is_none() {
+        if self.blocked(cx) {
+            return cx.propagate();
+        }
+        // ⌘W over the composer closes it (its draft stays), never a pane of
+        // the workspace hidden behind it.
+        if self.composer_shown.is_some() {
+            self.state
+                .layout
+                .update(cx, |l, cx| l.set_new_thread(None, cx));
+            return;
+        }
+        if self.tab_target(cx).is_none() {
             return cx.propagate();
         }
         let has_tab = {
@@ -475,6 +505,50 @@ impl RootView {
 
     // ── Rendering ───────────────────────────────────────────────────────
 
+    /// The selection the composer closes on when it changes: the active
+    /// worktree and its active tab.
+    fn selection(&self, cx: &App) -> (Option<crate::models::layout::WorktreeRef>, Option<String>) {
+        let s = self.state.store.read(cx);
+        let tab = s
+            .active_workspace()
+            .and_then(|w| w.active_tab)
+            .map(|t| format!("{t:?}"));
+        (s.active.clone(), tab)
+    }
+
+    /// Shows the composer while `layout.new_thread` is set (threads view
+    /// only), making it on first use; picking another worktree or tab
+    /// (the sidebar, ⌘K, a notification) closes it, the draft kept.
+    fn sync_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let threads = self.state.prefs.read(cx).get().threads_sidebar;
+        let want = threads
+            .then(|| self.state.layout.read(cx).new_thread.clone())
+            .flatten();
+        let Some(req) = want else {
+            self.composer_shown = None;
+            self.composer_over = None;
+            return;
+        };
+        let now = self.selection(cx);
+        if self.composer_shown.as_ref() == Some(&req) {
+            if self.composer_over.as_ref().is_some_and(|o| *o != now) {
+                self.composer_shown = None;
+                self.composer_over = None;
+                self.state
+                    .layout
+                    .update(cx, |l, cx| l.set_new_thread(None, cx));
+                self.restore_focus(window, cx);
+            }
+            return;
+        }
+        match &self.composer {
+            Some(c) => c.update(cx, |c, cx| c.open(&req, window, cx)),
+            None => self.composer = Some(cx.new(|cx| NewThreadView::new(&req, window, cx))),
+        }
+        self.composer_shown = Some(req);
+        self.composer_over = Some(now);
+    }
+
     fn sync_connect(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
         match (show, &self.connect) {
             (true, None) => {
@@ -511,6 +585,7 @@ impl RootView {
         let width = self.panel_width(Edge::Left, cx);
         div()
             .id("right-panel")
+            .debug_selector(|| "right-panel".into())
             .relative()
             .flex_none()
             .min_h_0()
@@ -545,6 +620,9 @@ impl Render for RootView {
             )
         };
         let hosts = self.has_hosts(cx);
+        self.sync_composer(window, cx);
+        let composing = self.composer_shown.is_some();
+        let right_open = right_open && !composing;
         self.sync_connect(show_connect, window, cx);
         self.sync_focus(settings, window, cx);
         // A web page never keeps the keys under a dialog (one that doesn't
@@ -735,7 +813,10 @@ impl Render for RootView {
                     .flex()
                     .flex_col()
                     .child(self.title_bar.clone())
-                    .child(self.workspace.clone())
+                    .map(|d| match self.composer.clone().filter(|_| composing) {
+                        Some(c) => d.child(c),
+                        None => d.child(self.workspace.clone()),
+                    })
                     .child(self.status_bar.clone()),
             )
             .when(right_open, |d| d.child(self.right_panel_column(cx)))
@@ -770,8 +851,15 @@ impl RootView {
     }
 
     /// `restoreTerminalFocus`: the focused pane, else the root (whose
-    /// key context holds the global shortcuts).
+    /// key context holds the global shortcuts). The composer's task field
+    /// while it shows (the panes under it are not drawn).
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_shown.is_some()
+            && let Some(c) = &self.composer
+        {
+            c.update(cx, |c, cx| c.focus(window, cx));
+            return;
+        }
         match self.workspace.read(cx).focused_pane_handle(cx) {
             Some(h) => window.focus(&h, cx),
             None => window.focus(&self.focus, cx),

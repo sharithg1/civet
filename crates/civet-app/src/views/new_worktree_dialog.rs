@@ -571,6 +571,8 @@ impl NewWorktreeDialog {
             prompt: self.prompt.read(cx).value().to_string(),
             setup,
             auto_branch: self.branch_edit.is_none(),
+            reuse: None,
+            progress: None,
         };
         self.busy = true;
         self.error = None;
@@ -596,7 +598,7 @@ impl NewWorktreeDialog {
 }
 
 /// A 13 px checkbox (`size-[13px] rounded-[3px]`).
-fn small_check(checked: bool, cx: &App) -> gpui::Div {
+pub(crate) fn small_check(checked: bool, cx: &App) -> gpui::Div {
     let p = cx.palette();
     div()
         .flex_none()

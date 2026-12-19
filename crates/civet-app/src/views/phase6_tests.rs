@@ -1226,16 +1226,17 @@ fn option_n_in_the_threads_view_follows_its_project_filter(cx: &mut TestAppConte
         });
     });
     redraw(vcx);
-    // The selection is in r; the filter says q: ⌥N opens q, like the button.
+    // The selection is in r; the filter says q: ⌥N opens the composer on
+    // q, like the button.
     vcx.dispatch_action(crate::actions::NewWorktree);
     vcx.run_until_parked();
     vcx.update(|_, cx| {
         let req = state
             .layout
             .read(cx)
-            .new_worktree
+            .new_thread
             .clone()
-            .expect("the dialog opens");
+            .expect("the composer opens");
         assert_eq!(
             (req.host_id.as_str(), req.repo.as_deref()),
             ("h", Some("q"))

@@ -2,35 +2,43 @@
 //! session across hosts and projects as a card, grouped by
 //! `logic::threads` (Pinned, Active, then a collapsed "Settled (N)").
 //!
-//! On top: Search (⌘K) with a new-thread button (the new worktree dialog),
-//! then a project filter with an add-project button. A card shows its
+//! On top: New thread (⌥N: the new-thread composer in the work area,
+//! `views::new_thread`, or an agent tab in a folder project), Search (⌘K),
+//! then the project filter. A thread the composer is preparing is listed
+//! first, until it is ready. Below the threads, a collapsible "Projects"
+//! section (with an add-project button): every project, threads or not, as
+//! a row that filters the threads to it (a second click clears the filter),
+//! with a hover button for a new thread there. A card shows its
 //! project (pin, age on the right, in the accent colour when it wants the
 //! user), its title, and its branch with the PR number and a status glyph.
-//! A click focuses the pane, as a notification does (`Store::reveal_pane`).
+//! A click focuses the pane, as a notification does (`Store::reveal_pane`);
+//! a right-click offers snooze (into a collapsed "Snoozed (N)" group with
+//! its wake time, until then), its PR and branch, and deleting the thread
+//! (its pane) or its worktree (`menus::thread_menu`).
 
 use civet_proto::PaneId;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Div, SharedString, Stateful, div, px};
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::menu::DropdownMenu as _;
+use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _};
 use gpui_component::spinner::Spinner;
 
 use super::{Sidebar, nav_item, row_action};
 use crate::app_state::AppState;
-use crate::logic::threads::{self, Groups, ThreadFacts, ThreadStatus};
+use crate::logic::threads::{self, Groups, ThreadFacts, ThreadStatus, thread_key};
 use crate::logic::worktree_view::{agent_name, agent_title, ago, now_ms, worktree_branch};
 use crate::models::layout::{AddProjectRequest, NewWorktreeRequest};
 use crate::models::prefs::AgentKind;
-use crate::models::store::{is_folder_repo, is_workspace_repo, ws_key, wt_key};
+use crate::models::store::{Store, is_folder_repo, is_workspace_repo, ws_key, wt_key};
 use crate::theme::ActivePalette as _;
 use crate::views::chrome::{DotKind, IconName, agent_logo, icon, project_tile, status_dot};
-use crate::views::sidebar::menus::menu_row;
+use crate::views::sidebar::menus::{self, ThreadMenuCtx, menu_row};
 
 /// What "New thread" does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewThread {
-    /// The new worktree dialog, for this project (or to pick one).
+    /// The new-thread composer, for this project (or to pick one).
     Worktree(NewWorktreeRequest),
     /// A Claude tab in a folder project's or workspace's root.
     AgentTab { host_id: String, worktree: String },
@@ -46,7 +54,7 @@ impl NewThread {
                 let req = req.clone();
                 state
                     .layout
-                    .update(cx, |l, cx| l.set_new_worktree(Some(req), cx));
+                    .update(cx, |l, cx| l.set_new_thread(Some(req), cx));
             }
             Self::AgentTab { host_id, worktree } => state.store.update(cx, |s, cx| {
                 s.select_worktree(host_id, worktree, cx);
@@ -55,6 +63,45 @@ impl NewThread {
             }),
         }
     }
+}
+
+/// Hides the new-thread composer (its draft stays): the user went to a
+/// thread or a project.
+fn close_composer(cx: &mut App) {
+    if let Some(state) = AppState::try_global(cx).cloned() {
+        state.layout.update(cx, |l, cx| l.set_new_thread(None, cx));
+    }
+}
+
+/// A new thread in one project: the composer for it, or (a
+/// folder project or a workspace, which have no worktrees to add) a Claude
+/// tab in its root. None while its host is not connected.
+pub fn project_thread_target(store: &Store, host_id: &str, repo: &str) -> Option<NewThread> {
+    if !store.is_connected(host_id) {
+        return None;
+    }
+    let r = store.repo(host_id, repo);
+    if is_folder_repo(r) || is_workspace_repo(r) {
+        let root = store.worktrees.get(&wt_key(host_id, repo))?.first()?;
+        return Some(NewThread::AgentTab {
+            host_id: host_id.to_owned(),
+            worktree: root.id.0.clone(),
+        });
+    }
+    Some(NewThread::Worktree(NewWorktreeRequest {
+        host_id: host_id.to_owned(),
+        repo: Some(repo.to_owned()),
+    }))
+}
+
+/// The checkout a project row opens: its main worktree (a folder project's
+/// or workspace's root), else its first.
+pub fn project_home(store: &Store, host_id: &str, repo: &str) -> Option<String> {
+    let wts = store.worktrees.get(&wt_key(host_id, repo))?;
+    wts.iter()
+        .find(|w| w.is_main)
+        .or_else(|| wts.first())
+        .map(|w| w.id.0.clone())
 }
 
 /// A project the list can be filtered to: (host, repo).
@@ -74,7 +121,12 @@ pub struct ThreadCard {
     /// A linked worktree (not the project's main checkout).
     pub linked: bool,
     pub pr: Option<u64>,
+    pub pull: Option<civet_proto::PullRequestInfo>,
     pub agent: Option<String>,
+    /// Its `thread_key` (snoozes).
+    pub snooze_key: String,
+    /// When it wakes, while snoozed.
+    pub snoozed_until: Option<u64>,
     pub facts: ThreadFacts,
 }
 
@@ -93,6 +145,7 @@ impl Sidebar {
         let focused = store.focused_pane();
         let hosts = self.host_ids(cx);
         let many_hosts = hosts.len() > 1;
+        let now = now_ms();
         let mut cards = Vec::new();
         for host_id in &hosts {
             let connected = store.is_connected(host_id);
@@ -113,7 +166,7 @@ impl Sidebar {
                     let archived = prefs.archived_worktrees.contains_key(&key);
                     let unread = store.unread.get(&key).copied();
                     let stamp = prefs.worktree_activity.get(&key).copied().unwrap_or(0);
-                    let pr = store.worktree_pull_request(host_id, wt).map(|p| p.number);
+                    let pull = store.worktree_pull_request(host_id, wt).cloned();
                     let mut panes = store.panes_of_worktree(host_id, &wt.id.0);
                     panes.sort_by_key(|p| p.id);
                     for p in panes {
@@ -127,6 +180,12 @@ impl Sidebar {
                         }
                         let status =
                             ThreadStatus::of(p.status, p.exited, p.exit_code, unread, connected);
+                        let snooze_key = thread_key(host_id, p.id, p.created_at_ms);
+                        let snoozed_until = prefs
+                            .snoozed_threads
+                            .get(&snooze_key)
+                            .copied()
+                            .filter(|t| *t > now);
                         cards.push(ThreadCard {
                             host_id: host_id.clone(),
                             worktree: wt.id.0.clone(),
@@ -142,8 +201,11 @@ impl Sidebar {
                             linked: !wt.is_main
                                 && !is_folder_repo(Some(repo))
                                 && !is_workspace_repo(Some(repo)),
-                            pr,
+                            pr: pull.as_ref().map(|p| p.number),
+                            pull: pull.clone(),
                             agent: p.agent.clone(),
+                            snooze_key,
+                            snoozed_until,
                             facts: ThreadFacts {
                                 status,
                                 last: p.created_at_ms.max(stamp),
@@ -152,13 +214,14 @@ impl Sidebar {
                                 selected: focused
                                     .as_ref()
                                     .is_some_and(|(h, id)| h == host_id && *id == p.id),
+                                snoozed: snoozed_until.is_some(),
                             },
                         });
                     }
                 }
             }
         }
-        threads::group(cards, |c| c.facts, now_ms())
+        threads::group(cards, |c| c.facts, now)
     }
 
     /// The projects the filter offers: (host, repo, label).
@@ -195,6 +258,66 @@ impl Sidebar {
         self.settled_open
     }
 
+    pub fn toggle_snoozed(&mut self, cx: &mut Context<Self>) {
+        self.snoozed_open = !self.snoozed_open;
+        cx.notify();
+    }
+
+    /// Redraws when the next snoozed thread wakes, so it comes back on its
+    /// own (called on each render of the threads view).
+    pub(super) fn schedule_snooze_wake(&mut self, cx: &mut Context<Self>) {
+        let now = now_ms();
+        let next = self
+            .state
+            .prefs
+            .read(cx)
+            .get()
+            .snoozed_threads
+            .values()
+            .copied()
+            .filter(|t| *t > now)
+            .min();
+        if self.snooze_wake.as_ref().map(|w| w.0) == next {
+            return;
+        }
+        self.snooze_wake = next.map(|at| {
+            let wait = std::time::Duration::from_millis(at - now);
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |s, cx| {
+                    s.snooze_wake = None;
+                    cx.notify();
+                });
+            });
+            (at, task)
+        });
+    }
+
+    pub fn toggle_projects(&mut self, cx: &mut Context<Self>) {
+        self.projects_open = !self.projects_open;
+        cx.notify();
+    }
+
+    pub fn projects_open(&self) -> bool {
+        self.projects_open
+    }
+
+    /// The host "Add project" offers first: the filtered project's, else
+    /// the selected worktree's.
+    fn add_project_host(&self, cx: &App) -> Option<String> {
+        self.thread_filter
+            .as_ref()
+            .map(|(h, _)| h.clone())
+            .or_else(|| {
+                self.state
+                    .store
+                    .read(cx)
+                    .active
+                    .as_ref()
+                    .map(|a| a.host_id.clone())
+            })
+    }
+
     /// Where a new thread starts (the button and ⌥N while this view is
     /// on): the filtered project, else the selected worktree's, else the
     /// first connected host (pick a project there). A folder project or a
@@ -202,23 +325,7 @@ impl Sidebar {
     /// root, never another project.
     pub fn new_thread_target(&self, cx: &App) -> Option<NewThread> {
         let store = self.state.store.read(cx);
-        let in_project = |host_id: &str, repo: &str| -> Option<NewThread> {
-            if !store.is_connected(host_id) {
-                return None;
-            }
-            let r = store.repo(host_id, repo);
-            if is_folder_repo(r) || is_workspace_repo(r) {
-                let root = store.worktrees.get(&wt_key(host_id, repo))?.first()?;
-                return Some(NewThread::AgentTab {
-                    host_id: host_id.to_owned(),
-                    worktree: root.id.0.clone(),
-                });
-            }
-            Some(NewThread::Worktree(NewWorktreeRequest {
-                host_id: host_id.to_owned(),
-                repo: Some(repo.to_owned()),
-            }))
-        };
+        let in_project = |host_id: &str, repo: &str| project_thread_target(store, host_id, repo);
         if let Some((h, r)) = &self.thread_filter {
             return in_project(h, r);
         }
@@ -233,6 +340,14 @@ impl Sidebar {
                 })),
             };
         }
+        // The project the last thread started in, else a connected host
+        // (the composer picks its first project).
+        if let Some(last) = &self.state.prefs.read(cx).get().last_thread_project
+            && store.is_connected(&last.host_id)
+            && store.repo(&last.host_id, &last.repo).is_some()
+        {
+            return in_project(&last.host_id, &last.repo);
+        }
         self.host_ids(cx)
             .into_iter()
             .find(|h| store.is_connected(h))
@@ -244,10 +359,23 @@ impl Sidebar {
             })
     }
 
-    /// Search with the new-thread button, then the project filter with the
-    /// add-project button.
+    /// New thread, Search, then the project filter.
     fn threads_nav(&self, cx: &mut Context<Self>) -> Div {
         let p = cx.palette().clone();
+        let target = self.new_thread_target(cx);
+        let new_thread = nav_item(
+            "threads-new",
+            IconName::SquarePen,
+            "New thread",
+            Some("⌥N"),
+            target.is_none(),
+            move |cx| {
+                if let Some(t) = &target {
+                    t.start(cx);
+                }
+            },
+            cx,
+        );
         let layout = self.state.layout.clone();
         let search = nav_item(
             "nav-search",
@@ -257,19 +385,7 @@ impl Sidebar {
             false,
             move |cx| layout.update(cx, |l, cx| l.set_switcher_open(true, cx)),
             cx,
-        )
-        .flex_1()
-        .min_w_0();
-        let target = self.new_thread_target(cx);
-        let new_thread = row_action(
-            "threads-new",
-            IconName::SquarePen,
-            "New thread (⌥N)".into(),
-            cx,
-        )
-        .debug_selector(|| "threads-new".into())
-        .when(target.is_none(), |d| d.opacity(0.5))
-        .when_some(target, |d, t| d.on_click(move |_, _, cx| t.start(cx)));
+        );
 
         let label = self
             .thread_filter
@@ -338,34 +454,6 @@ impl Sidebar {
                 m
             });
 
-        let layout = self.state.layout.clone();
-        let add_host = self
-            .thread_filter
-            .as_ref()
-            .map(|(h, _)| h.clone())
-            .or_else(|| {
-                self.state
-                    .store
-                    .read(cx)
-                    .active
-                    .as_ref()
-                    .map(|a| a.host_id.clone())
-            });
-        let add = row_action(
-            "threads-add-project",
-            IconName::FolderPlus,
-            "Add project… (⌘O)".into(),
-            cx,
-        )
-        .debug_selector(|| "threads-add-project".into())
-        .on_click(move |_, _, cx| {
-            let host_id = add_host.clone();
-            layout.update(cx, |l, cx| {
-                l.set_add_project(Some(AddProjectRequest { host_id }), cx)
-            });
-        });
-
-        let row = |d: Div| d.flex().items_center().gap(px(2.));
         div()
             .flex_none()
             .flex()
@@ -373,17 +461,17 @@ impl Sidebar {
             .gap(px(1.))
             .px(px(8.))
             .pt(px(4.))
-            .child(row(div()).child(search).child(new_thread))
+            .child(new_thread)
+            .child(search)
             .child(
-                row(div())
+                div()
                     .debug_selector(|| "threads-filter-row".into())
-                    .child(div().flex_1().min_w_0().child(filter))
-                    .child(add),
+                    .child(filter),
             )
     }
 
     /// A thread's card.
-    fn thread_card(&self, c: &ThreadCard, cx: &App) -> Stateful<Div> {
+    fn thread_card(&self, c: &ThreadCard, cx: &App) -> impl IntoElement + use<> {
         let p = cx.palette().clone();
         let now = now_ms();
         let f = c.facts;
@@ -414,12 +502,20 @@ impl Sidebar {
                     .child(project),
             )
             .when(f.pinned, |d| d.child(icon(IconName::Pin, 12., p.dim)))
-            .child(
-                div()
+            .child(match c.snoozed_until {
+                Some(t) => div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_color(p.dim)
+                    .child(icon(IconName::AlarmClock, 12., p.dim))
+                    .child(threads::wake_label(t, now)),
+                None => div()
                     .flex_none()
                     .text_color(age_color)
                     .child(ago(f.last, now)),
-            );
+            });
         let title = div()
             .min_w_0()
             .truncate()
@@ -493,6 +589,7 @@ impl Sidebar {
             .when(f.selected, |d| d.bg(p.muted))
             .when(!f.selected, |d| d.hover(move |s| s.bg(hover)))
             .on_click(move |_, _, cx| {
+                close_composer(cx);
                 if let Some(s) = AppState::try_store(cx) {
                     s.update(cx, |s, cx| s.reveal_pane(&h, Some(&w), pane, cx));
                 }
@@ -500,6 +597,51 @@ impl Sidebar {
             .child(head)
             .child(title)
             .child(foot)
+            .context_menu(self.row_menu(menus::thread_menu(&ThreadMenuCtx {
+                host_id: c.host_id.clone(),
+                worktree: c.worktree.clone(),
+                pane: c.pane,
+                snooze_key: c.snooze_key.clone(),
+                snoozed: c.snoozed_until.is_some(),
+                pr: c.pull.clone(),
+                branch: c.linked.then(|| c.branch.clone()),
+            })))
+    }
+
+    /// The "Snoozed (N)" row, like Settled's; in the attention colour while
+    /// a snoozed thread needs the user.
+    fn snoozed_row(&self, g: &[ThreadCard], cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = cx.palette().clone();
+        let wants = g.iter().any(|c| c.facts.status.wants_attention());
+        let (hover, quiet) = (p.hover, p.quiet);
+        div()
+            .id("threads-snoozed")
+            .debug_selector(|| "threads-snoozed".into())
+            .mx(px(8.))
+            .mt(px(8.))
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(kit::theme::radius::MD)
+            .px(px(8.))
+            .text_size(kit::theme::text::SM)
+            .text_color(if wants { p.status_wait } else { p.dim })
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover).text_color(quiet))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_snoozed(cx)))
+            .child(icon(IconName::AlarmClock, 12., p.dim))
+            .child(div().flex_none().child(format!("Snoozed ({})", g.len())))
+            .child(div().flex_1().h(px(1.)).bg(p.border_subtle))
+            .child(icon(
+                if self.snoozed_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                14.,
+                p.dim,
+            ))
     }
 
     /// The "Settled (N)" row: a rule and a chevron; toggles the group.
@@ -536,29 +678,19 @@ impl Sidebar {
             ))
     }
 
-    /// The scrolling list: Pinned, a rule, Active, then Settled.
+    /// The scrolling list: Pinned, a rule, Active, Snoozed, then Settled.
     fn threads_list(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let g = self.thread_groups(cx);
         let p = cx.palette().clone();
         let mut out: Vec<AnyElement> = Vec::new();
+        let pending = self.pending_card(cx);
+        let has_pending = pending.is_some();
+        out.extend(pending.map(IntoElement::into_any_element));
+        if g.is_empty() && has_pending {
+            return out;
+        }
         if g.is_empty() {
-            let text = if self.thread_filter.is_some() {
-                "No agent threads in this project."
-            } else {
-                "No agent threads yet. Start one with the new thread button."
-            };
-            out.push(
-                div()
-                    .debug_selector(|| "threads-empty".into())
-                    .mx(px(8.))
-                    .px(px(8.))
-                    .py(px(8.))
-                    .text_size(kit::theme::text::SM)
-                    .line_height(kit::theme::text::SM_LINE)
-                    .text_color(p.dim)
-                    .child(text)
-                    .into_any_element(),
-            );
+            out.push(self.empty_threads(cx).into_any_element());
             return out;
         }
         for c in &g.pinned {
@@ -578,6 +710,14 @@ impl Sidebar {
         for c in &g.active {
             out.push(self.thread_card(c, cx).into_any_element());
         }
+        if !g.snoozed.is_empty() {
+            out.push(self.snoozed_row(&g.snoozed, cx).into_any_element());
+            if self.snoozed_open {
+                for c in &g.snoozed {
+                    out.push(self.thread_card(c, cx).into_any_element());
+                }
+            }
+        }
         if !g.settled.is_empty() {
             out.push(self.settled_row(g.settled.len(), cx).into_any_element());
             if self.settled_open {
@@ -589,9 +729,332 @@ impl Sidebar {
         out
     }
 
+    /// No threads (in the filtered project): a hint, and for a project a
+    /// link to its main checkout, so one without threads is still a click
+    /// or two away.
+    fn empty_threads(&self, cx: &App) -> Div {
+        let p = cx.palette().clone();
+        let store = self.state.store.read(cx);
+        let (text, open) = match &self.thread_filter {
+            Some((h, r)) => {
+                let name = store
+                    .repo(h, r)
+                    .map(|r| r.repo.name.clone())
+                    .unwrap_or_else(|| r.clone());
+                let open = project_home(store, h, r).map(|wt| (h.clone(), wt));
+                (format!("No agent threads in {name}."), open)
+            }
+            None => (
+                "No agent threads yet. A thread is a Claude Code or Codex session in \
+                 any project: start one with New thread (⌥N) above, or with a \
+                 project's + below."
+                    .to_owned(),
+                None,
+            ),
+        };
+        let (quiet, body) = (p.soft, p.body);
+        div()
+            .debug_selector(|| "threads-empty".into())
+            .mx(px(8.))
+            .px(px(8.))
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .text_size(kit::theme::text::SM)
+            .line_height(kit::theme::text::SM_LINE)
+            .text_color(p.dim)
+            .child(text)
+            .when_some(open, |d, (h, wt)| {
+                d.child(
+                    div()
+                        .id("threads-empty-open")
+                        .debug_selector(|| "threads-empty-open".into())
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .text_color(quiet)
+                        .hover(move |s| s.text_color(body))
+                        .child(icon(IconName::Folder, 12., p.dim))
+                        .child("Open its main checkout")
+                        .on_click(move |_, _, cx| {
+                            close_composer(cx);
+                            if let Some(s) = AppState::try_store(cx) {
+                                s.update(cx, |s, cx| s.select_worktree(&h, &wt, cx));
+                            }
+                        }),
+                )
+            })
+    }
+
+    /// The thread the composer is preparing (`Layout::pending_thread`), on
+    /// top: a click shows its progress (or its error).
+    fn pending_card(&self, cx: &App) -> Option<Stateful<Div>> {
+        let t = self.state.layout.read(cx).pending_thread.clone()?;
+        let p = cx.palette().clone();
+        let store = self.state.store.read(cx);
+        let project = store
+            .repo(&t.host_id, &t.repo)
+            .map_or_else(|| t.repo.clone(), |r| r.repo.name.clone());
+        let label = if self.host_ids(cx).len() > 1 {
+            format!("{project} · {}", store.host_label(&t.host_id))
+        } else {
+            project.clone()
+        };
+        let shown = self.state.layout.read(cx).new_thread.is_some();
+        let glyph: AnyElement = if t.failed {
+            status_dot(DotKind::Err, 6., cx).into_any_element()
+        } else {
+            Spinner::new().xsmall().color(p.quiet).into_any_element()
+        };
+        let hover = p.hover;
+        let req = NewWorktreeRequest {
+            host_id: t.host_id.clone(),
+            repo: Some(t.repo.clone()),
+        };
+        let layout = self.state.layout.clone();
+        Some(
+            div()
+                .id("thread-pending")
+                .debug_selector(|| "thread-pending".into())
+                .mx(px(8.))
+                .px(px(8.))
+                .py(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .rounded(kit::theme::radius::LG)
+                .cursor_pointer()
+                .when(shown, |d| d.bg(p.muted))
+                .when(!shown, |d| d.hover(move |s| s.bg(hover)))
+                .on_click(move |_, _, cx| {
+                    let req = req.clone();
+                    layout.update(cx, |l, cx| l.set_new_thread(Some(req), cx));
+                })
+                .child(
+                    div()
+                        .h(px(18.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(kit::theme::text::SM)
+                        .child(project_tile(&project, 12., cx))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_color(p.quiet)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(if t.failed { p.status_err_text } else { p.dim })
+                                .child(if t.failed { "failed" } else { "starting" }),
+                        ),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(kit::theme::text::BASE)
+                        .line_height(kit::theme::text::BASE_LINE)
+                        .text_color(p.body)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(t.title.clone()),
+                )
+                .child(
+                    div()
+                        .h(px(18.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_color(p.dim)
+                        .child(icon(IconName::GitBranch, 12., p.dim))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .font_family(kit::theme::MONO_FONT)
+                                .text_size(kit::theme::text::XS)
+                                .child(t.branch.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(16.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(glyph),
+                        ),
+                ),
+        )
+    }
+
+    /// "Projects": a collapsible header with the add-project button, then
+    /// every project on every host, threads or not. Projects are a filter
+    /// and an entry point here; the threads stay the focus.
+    fn projects_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let choices = self.filter_choices(cx);
+        let p = cx.palette().clone();
+        let open = self.projects_open;
+        let this = cx.entity().downgrade();
+        let layout = self.state.layout.clone();
+        let add_host = self.add_project_host(cx);
+        let add = row_action(
+            "threads-add-project",
+            IconName::Plus,
+            "Add project… (⌘O)".into(),
+            cx,
+        )
+        .debug_selector(|| "threads-add-project".into())
+        .flex_none()
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let host_id = add_host.clone();
+            layout.update(cx, |l, cx| {
+                l.set_add_project(Some(AddProjectRequest { host_id }), cx)
+            });
+        });
+        let (hover, soft) = (p.hover, p.soft);
+        let header = div()
+            .id("threads-projects")
+            .debug_selector(|| "threads-projects".into())
+            .mx(px(8.))
+            .mt(px(12.))
+            .pl(px(8.))
+            .pr(px(3.))
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .rounded(kit::theme::radius::MD)
+            .cursor_pointer()
+            .text_size(kit::theme::text::XXS)
+            .line_height(kit::theme::text::XXS_LINE)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(p.dim)
+            .hover(move |s| s.bg(hover).text_color(soft))
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |s, cx| s.toggle_projects(cx));
+            })
+            .child("PROJECTS")
+            .child(icon(
+                if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                12.,
+                p.dim,
+            ))
+            .child(div().flex_1())
+            .child(add);
+        let mut out = vec![header.into_any_element()];
+        if open {
+            out.extend(
+                choices
+                    .iter()
+                    .map(|(h, r, _)| self.project_row(h, r, cx).into_any_element()),
+            );
+        }
+        out
+    }
+
+    /// A project's row: its tile, name and host. A click filters the
+    /// threads to it (again: clears the filter); the hover button starts a
+    /// thread there.
+    fn project_row(&self, host_id: &str, repo: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = cx.palette().clone();
+        let this = cx.entity().downgrade();
+        let store = self.state.store.read(cx);
+        let name = store
+            .repo(host_id, repo)
+            .map(|r| r.repo.name.clone())
+            .unwrap_or_else(|| repo.to_owned());
+        let selected = self
+            .thread_filter
+            .as_ref()
+            .is_some_and(|(h, r)| h == host_id && r == repo);
+        let pick: ProjectFilter = (!selected).then(|| (host_id.to_owned(), repo.to_owned()));
+        let connected = store.is_connected(host_id);
+        let sel = format!("project-row:{host_id}:{repo}");
+        let group: SharedString = sel.clone().into();
+        let add = project_thread_target(store, host_id, repo).map(|t| {
+            let add_sel = format!("{sel}:new");
+            row_action(
+                SharedString::from(add_sel.clone()),
+                IconName::SquarePen,
+                format!("New thread in {name}").into(),
+                cx,
+            )
+            .debug_selector(move || add_sel)
+            .flex_none()
+            .opacity(0.)
+            .group_hover(group.clone(), |s| s.opacity(1.))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                t.start(cx);
+            })
+        });
+        let (hover, body) = (p.hover, p.body);
+        div()
+            .id(SharedString::from(sel.clone()))
+            .debug_selector(move || sel)
+            .group(group)
+            .mx(px(8.))
+            .h(px(40.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .rounded(kit::theme::radius::MD)
+            .pl(px(8.))
+            .pr(px(3.))
+            .cursor_pointer()
+            .text_color(if selected { p.body } else { p.soft })
+            .when(!connected, |d| d.opacity(0.6))
+            .when(selected, |d| d.bg(p.muted))
+            .when(!selected, |d| {
+                d.hover(move |s| s.bg(hover).text_color(body))
+            })
+            .on_click(move |_, _, cx| {
+                let pick = pick.clone();
+                let _ = this.update(cx, |s, cx| s.set_thread_filter(pick, cx));
+            })
+            .child(project_tile(&name, 20., cx))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(kit::theme::text::BASE)
+                            .line_height(kit::theme::text::BASE_LINE)
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(kit::theme::text::XS)
+                            .line_height(kit::theme::text::XS_LINE)
+                            .text_color(p.dim)
+                            .child(store.host_label(host_id)),
+                    ),
+            )
+            .children(add)
+    }
+
     /// The threads view's body between the top bar and the footer.
     pub(super) fn threads_body(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
-        let list = self.threads_list(cx);
+        let mut list = self.threads_list(cx);
+        list.extend(self.projects_section(cx));
         [
             self.threads_nav(cx).into_any_element(),
             div()

@@ -115,6 +115,12 @@ pub struct Sidebar {
     thread_filter: threads::ProjectFilter,
     /// The threads view's "Settled" group is open.
     settled_open: bool,
+    /// The threads view's "Projects" section is open.
+    projects_open: bool,
+    /// The threads view's "Snoozed" group is open.
+    snoozed_open: bool,
+    /// The redraw for when the next snoozed thread wakes (its time, ms).
+    snooze_wake: Option<(u64, gpui::Task<()>)>,
     _subs: Vec<Subscription>,
 }
 
@@ -200,6 +206,9 @@ impl Sidebar {
             host_menu_open: None,
             thread_filter: None,
             settled_open: false,
+            projects_open: true,
+            snoozed_open: false,
+            snooze_wake: None,
             _subs: subs,
         }
     }
@@ -1015,6 +1024,7 @@ impl Render for Sidebar {
             .child(self.top(window, cx));
         // Experimental: the threads view in place of the hosts' tree.
         let body = if self.state.prefs.read(cx).get().threads_sidebar {
+            self.schedule_snooze_wake(cx);
             body.children(self.threads_body(cx))
         } else {
             let ids = self.host_ids(cx);

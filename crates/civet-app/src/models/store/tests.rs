@@ -585,6 +585,8 @@ fn a_folder_project_has_no_worktrees(cx: &mut TestAppContext) {
                 prompt: String::new(),
                 setup: false,
                 auto_branch: false,
+                reuse: None,
+                progress: None,
             },
             cx,
         )

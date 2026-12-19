@@ -93,6 +93,7 @@ async fn local_mode_quic_then_stdio_tunnel() {
         local_state_dir: Some(dir.path().to_path_buf()),
         remote_state_dir: None,
         bundled_dist: None,
+        dev_workspace: None,
     });
     let mgr = HostManager::new(
         ManagerConfig::default(),

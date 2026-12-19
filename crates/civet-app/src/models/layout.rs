@@ -7,7 +7,8 @@
 //!   connect screen (`showConnect`).
 //! - Dialog requests, set by anyone and read by the dialogs layer:
 //!   `newWorktree`, `addProject` (+ `addProjectAfterConnect`), `confirm`,
-//!   `removeWorktree`.
+//!   `removeWorktree`; the threads view's composer (`new_thread`) and the
+//!   thread it is preparing (`pending_thread`).
 //!
 //! Setters notify; there are no events (observe the entity).
 
@@ -45,6 +46,18 @@ impl SettingsPage {
 pub struct NewWorktreeRequest {
     pub host_id: String,
     pub repo: Option<String>,
+}
+
+/// A thread the new-thread composer is preparing (experimental threads
+/// view): the sidebar lists it on top until it is ready or given up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingThread {
+    pub host_id: String,
+    pub repo: String,
+    pub title: String,
+    pub branch: String,
+    /// A step failed; the composer shows it with Retry.
+    pub failed: bool,
 }
 
 /// "Add project" dialog request: the location preselected (None: default).
@@ -102,6 +115,11 @@ pub struct Layout {
     /// The connect screen (full window without hosts, else a dialog).
     pub show_connect: bool,
     pub new_worktree: Option<NewWorktreeRequest>,
+    /// Experimental threads view: the new-thread composer fills the work
+    /// area, for this project (None: the one it had, else a default).
+    pub new_thread: Option<NewWorktreeRequest>,
+    /// The thread the composer is preparing, listed in the sidebar.
+    pub pending_thread: Option<PendingThread>,
     pub add_project: Option<AddProjectRequest>,
     /// Reopen "Add project" on the host a pending "New SSH host…" connects.
     pub add_project_after_connect: bool,
@@ -129,6 +147,8 @@ impl Layout {
             settings: None,
             show_connect: false,
             new_worktree: None,
+            new_thread: None,
+            pending_thread: None,
             add_project: None,
             add_project_after_connect: false,
             confirm: None,
@@ -241,6 +261,20 @@ impl Layout {
     pub fn set_new_worktree(&mut self, req: Option<NewWorktreeRequest>, cx: &mut Context<Self>) {
         self.new_worktree = req;
         cx.notify();
+    }
+
+    pub fn set_new_thread(&mut self, req: Option<NewWorktreeRequest>, cx: &mut Context<Self>) {
+        if self.new_thread != req {
+            self.new_thread = req;
+            cx.notify();
+        }
+    }
+
+    pub fn set_pending_thread(&mut self, t: Option<PendingThread>, cx: &mut Context<Self>) {
+        if self.pending_thread != t {
+            self.pending_thread = t;
+            cx.notify();
+        }
     }
 
     pub fn set_add_project(&mut self, req: Option<AddProjectRequest>, cx: &mut Context<Self>) {

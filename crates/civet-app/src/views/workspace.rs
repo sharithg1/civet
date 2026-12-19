@@ -743,6 +743,7 @@ impl Render for WorkspaceView {
         let dragging = self.drag.is_some();
         div()
             .id("workspace")
+            .debug_selector(|| "workspace".into())
             .flex_1()
             .min_w_0()
             .min_h_0()
