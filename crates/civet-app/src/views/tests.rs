@@ -228,3 +228,75 @@ fn a_short_diff_is_highlighted(cx: &mut TestAppContext) {
         assert!(v.list_state().bounds_for_item(20).is_some());
     });
 }
+
+fn wide_diff(lines: usize) -> String {
+    let mut s = format!(
+        "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,0 +1,{lines} @@\n"
+    );
+    for i in 0..lines {
+        s.push_str(&format!("+    let x{i} = \"{}\";\n", "a".repeat(400)));
+    }
+    s
+}
+
+/// One trackpad gesture over `at`: a touch, `moves` drags of `delta`, a lift.
+fn swipe(
+    vcx: &mut VisualTestContext,
+    at: gpui::Point<gpui::Pixels>,
+    delta: (f32, f32),
+    moves: usize,
+) {
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, TouchPhase, point};
+    let event = |d: (f32, f32), touch_phase| ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(point(px(d.0), px(d.1))),
+        modifiers: Modifiers::none(),
+        touch_phase,
+        source: Default::default(),
+    };
+    vcx.simulate_event(event((0., 0.), TouchPhase::Started));
+    for _ in 0..moves {
+        vcx.simulate_event(event(delta, TouchPhase::Moved));
+    }
+    vcx.simulate_event(event((0., 0.), TouchPhase::Ended));
+    draw(vcx);
+}
+
+#[gpui::test]
+fn a_swipe_scrolls_a_wide_diff_along_one_axis(cx: &mut TestAppContext) {
+    let (view, vcx) = open(cx, |cx| {
+        DiffView::from_text("src/a.rs", &wide_diff(300), cx)
+    });
+    let list = vcx.read(|cx| view.read(cx).list_state().clone());
+    let at = gpui::point(px(450.), px(300.));
+    // Where the rows are: the top row, and how far it's scrolled sideways.
+    let place = |vcx: &mut VisualTestContext| {
+        draw(vcx);
+        let top = list.logical_scroll_top();
+        let x = list.bounds_for_item(top.item_ix).expect("drawn").origin.x;
+        (top.item_ix, top.offset_in_item, x)
+    };
+    let (_, _, left) = place(vcx);
+
+    // Straight down: the rows don't slide sideways.
+    swipe(vcx, at, (0., -30.), 10);
+    let down = place(vcx);
+    assert!(down.0 > 5, "scrolled down: {down:?}");
+    assert_eq!(down.2, left, "no sideways scroll");
+
+    // Mostly down, drifting sideways: only down.
+    swipe(vcx, at, (-4., -30.), 10);
+    let further = place(vcx);
+    assert!(further.0 > down.0, "scrolled down: {further:?}");
+    assert_eq!(further.2, left, "no sideways drift");
+
+    // Mostly sideways, drifting down: only sideways.
+    swipe(vcx, at, (-30., -4.), 10);
+    let side = place(vcx);
+    assert!(side.2 < left - px(100.), "scrolled sideways: {side:?}");
+    assert_eq!(
+        (side.0, side.1),
+        (further.0, further.1),
+        "no vertical drift"
+    );
+}

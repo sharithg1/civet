@@ -28,6 +28,7 @@ use gpui::{
 use gpui_component::input::{Editor, EditorState, GutterStyle, InputEvent, Position};
 use kit::toasts::NewToast;
 
+use super::axis_lock::AxisLock;
 use super::chrome::{IconName, icon, icon_button, tooltip};
 use super::highlighted_text::HighlightedText;
 use super::markdown_view::MarkdownView;
@@ -107,6 +108,8 @@ pub struct FileView {
     shown_md: Option<SharedString>,
     connected: bool,
     last_load: Instant,
+    /// Keeps each trackpad swipe on one axis.
+    axis_lock: AxisLock,
     _subs: Vec<Subscription>,
 }
 
@@ -180,6 +183,7 @@ impl FileView {
             shown_md: None,
             connected,
             last_load: Instant::now(),
+            axis_lock: AxisLock::default(),
             _subs: subs,
         };
         if connected {
@@ -919,7 +923,7 @@ impl Render for FileView {
             .flex_col()
             .bg(p.background)
             .child(header)
-            .child(body)
+            .child(div().flex_1().min_h_0().child(self.axis_lock.wrap(body)))
     }
 }
 

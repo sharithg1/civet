@@ -864,6 +864,49 @@ fn edits_save_to_the_host_and_mark_the_tab(cx: &mut TestAppContext) {
     assert_eq!(fs.0.borrow().saves.len(), 1);
 }
 
+/// One trackpad gesture over `at`: a touch, `moves` drags of `delta`, a lift.
+fn swipe(vcx: &mut VisualTestContext, at: Point<gpui::Pixels>, delta: (f32, f32), moves: usize) {
+    use gpui::{ScrollDelta, ScrollEvent, TouchPhase, point};
+    let event = |d: (f32, f32), touch_phase| ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(point(px(d.0), px(d.1))),
+        modifiers: Modifiers::none(),
+        touch_phase,
+        source: Default::default(),
+    };
+    vcx.simulate_event(event((0., 0.), TouchPhase::Started));
+    for _ in 0..moves {
+        vcx.simulate_event(event(delta, TouchPhase::Moved));
+    }
+    vcx.simulate_event(event((0., 0.), TouchPhase::Ended));
+    draw(vcx);
+}
+
+#[gpui::test]
+fn a_swipe_scrolls_the_editor_along_one_axis(cx: &mut TestAppContext) {
+    let (state, fs, _) = env(cx, Vec::new());
+    let (root, vcx) = open_root(cx);
+    can_save(&state, vcx);
+    let line = format!("let x = \"{}\";\n", "a".repeat(400));
+    fs.add_file("wide.rs", &line.repeat(300));
+    let view = open_file(&state, &root, "wide.rs", vcx);
+    let e = editor(&view, vcx);
+    let at = center(vcx, "file-view-editor");
+    let offset = |vcx: &mut VisualTestContext| vcx.update(|_, cx| e.read(cx).scroll_offset());
+
+    // Mostly down, drifting sideways: only down.
+    swipe(vcx, at, (-4., -30.), 10);
+    let down = offset(vcx);
+    assert!(down.y < px(-100.), "scrolled down: {down:?}");
+    assert_eq!(down.x, px(0.), "no sideways drift");
+
+    // Mostly sideways, drifting down: only sideways.
+    swipe(vcx, at, (-30., -4.), 10);
+    let side = offset(vcx);
+    assert!(side.x < px(-100.), "scrolled sideways: {side:?}");
+    assert_eq!(side.y, down.y, "no vertical drift");
+}
+
 #[gpui::test]
 fn an_old_daemon_or_a_truncated_file_stays_read_only(cx: &mut TestAppContext) {
     let (state, fs, _) = env(cx, Vec::new());
