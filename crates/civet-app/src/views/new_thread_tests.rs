@@ -477,6 +477,90 @@ fn a_failed_start_offers_retry_and_back(cx: &mut TestAppContext) {
     vcx.update(|_, cx| assert!(state.layout.read(cx).pending_thread.is_none()));
 }
 
+#[gpui::test]
+fn a_launch_step_that_fails_keeps_the_draft_and_retries_only_the_rest(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    vcx.simulate_input("Do a thing");
+    click(vcx, "nt-config");
+    click(vcx, "nt-add-command");
+    vcx.simulate_input("pnpm dev");
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vcx.update(|_, cx| c.read(cx).is_provisioning()) {
+        assert!(Instant::now() < deadline, "the create call never returned");
+        std::thread::sleep(Duration::from_millis(10));
+        draw(vcx);
+    }
+    // A run where the worktree ("a") and Claude came up but the command
+    // didn't, and the store still returned Ok.
+    vcx.update(|window, cx| {
+        c.update(cx, |c, cx| {
+            c.on_stage(
+                CreateStage::Workspace,
+                StageState::Done(Some("a".into())),
+                cx,
+            );
+            c.on_stage(CreateStage::Step(0), StageState::Done(None), cx);
+            c.on_stage(
+                CreateStage::Step(1),
+                StageState::Failed("spawn failed".into()),
+                cx,
+            );
+            c.settle(window, cx);
+        })
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "nt-error"), "not taken for a success");
+    assert!(drawn(vcx, "nt-retry"));
+    assert_eq!(prompt_text(&c, vcx), "Do a thing", "the draft stays");
+    vcx.update(|_, cx| {
+        assert!(
+            state
+                .layout
+                .read(cx)
+                .pending_thread
+                .as_ref()
+                .unwrap()
+                .failed
+        );
+        let v = c.read(cx);
+        let p = v.provision().unwrap();
+        assert_eq!(p.error.as_deref(), Some("Run pnpm dev: spawn failed"));
+        // Retry: only the command, in the worktree that exists, without
+        // the task (Claude already has it).
+        let r = p.params();
+        assert_eq!(r.steps, vec![step(StepKind::Terminal, "pnpm dev")]);
+        assert_eq!(r.reuse.as_deref(), Some("a"));
+        assert!(r.branch.is_empty() && !r.setup);
+        assert_eq!(r.prompt, "");
+    });
+    // The retry's step 0 is the command's row.
+    vcx.update(|_, cx| {
+        c.update(cx, |c, cx| {
+            c.on_stage(CreateStage::Step(0), StageState::Running, cx)
+        })
+    });
+    vcx.update(|_, cx| {
+        let v = c.read(cx);
+        let rows = &v.provision().unwrap().rows;
+        let state_of = |i| {
+            rows.iter()
+                .find(|r| r.key == RowKey::Stage(CreateStage::Step(i)))
+                .and_then(|r| r.state.clone())
+        };
+        assert_eq!(
+            state_of(0),
+            Some(StageState::Done(None)),
+            "Claude stays done"
+        );
+        assert_eq!(state_of(1), Some(StageState::Running));
+    });
+}
+
 // ── Live ────────────────────────────────────────────────────────────────
 
 fn git(dir: &std::path::Path, args: &[&str]) {

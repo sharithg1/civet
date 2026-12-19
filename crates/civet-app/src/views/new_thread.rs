@@ -203,12 +203,26 @@ impl ProgressRow {
 #[derive(Debug, Clone)]
 pub struct Provision {
     params: CreateWorktree,
+    /// The launch steps as first asked for, and the task (a retry runs only
+    /// the ones that didn't start).
+    all_steps: Vec<CreateStep>,
+    prompt: String,
+    /// The store's step `j` of this run is row `Step(step_map[j])`.
+    step_map: Vec<usize>,
     pub title: String,
     context: String,
     project: String,
     pub rows: Vec<ProgressRow>,
     pub running: bool,
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+impl Provision {
+    /// What Retry runs.
+    pub fn params(&self) -> &CreateWorktree {
+        &self.params
+    }
 }
 
 /// A startup command's row.
@@ -835,6 +849,9 @@ impl NewThreadView {
         let rows = self.progress_rows(&host_label, &shown_branch, setup, &steps);
         self.provision = Some(Provision {
             params,
+            step_map: (0..steps.len()).collect(),
+            all_steps: steps,
+            prompt: prompt.clone(),
             title: thread_title(&prompt, &shown_branch),
             context: format!("{project} · {host_label}"),
             project,
@@ -934,8 +951,9 @@ impl NewThreadView {
         }
         p.running = true;
         p.error = None;
+        // A retry keeps what already worked.
         for r in &mut p.rows {
-            if r.key != RowKey::Connect {
+            if !matches!(r.state, Some(StageState::Done(_))) {
                 r.state = None;
             }
         }
@@ -966,7 +984,7 @@ impl NewThreadView {
         cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
             let _ = this.update_in(cx, |this, window, cx| match r {
-                Ok(()) => this.finish(window, cx),
+                Ok(()) => this.settle(window, cx),
                 Err(e) => this.failed(e.message, cx),
             });
         })
@@ -974,9 +992,13 @@ impl NewThreadView {
         cx.notify();
     }
 
-    fn on_stage(&mut self, stage: CreateStage, st: StageState, cx: &mut Context<Self>) {
+    pub(crate) fn on_stage(&mut self, stage: CreateStage, st: StageState, cx: &mut Context<Self>) {
         let Some(p) = self.provision.as_mut() else {
             return;
+        };
+        let stage = match stage {
+            CreateStage::Step(j) => CreateStage::Step(p.step_map.get(j).copied().unwrap_or(j)),
+            s => s,
         };
         if let (CreateStage::Workspace, StageState::Done(Some(b))) = (stage, &st) {
             let b = b.clone();
@@ -1005,6 +1027,76 @@ impl NewThreadView {
             }
         });
         cx.notify();
+    }
+
+    /// The store is through: ready, unless a launch step (or the fallback
+    /// shell) failed. Then the draft and the error stay, and Retry runs only
+    /// the steps that didn't start, in the workspace that now exists. (A
+    /// failed setup doesn't hold the thread back: the store toasts it and
+    /// can't re-run it in an existing worktree.)
+    pub(crate) fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.provision.as_ref() else {
+            return;
+        };
+        let failure = p.rows.iter().find_map(|r| match (&r.key, &r.state) {
+            (
+                RowKey::Stage(CreateStage::Step(_) | CreateStage::Shell),
+                Some(StageState::Failed(e)),
+            ) => Some(format!("{}: {e}", r.todo)),
+            _ => None,
+        });
+        let Some(message) = failure else {
+            return self.finish(window, cx);
+        };
+        let workspace = self.created_workspace(cx);
+        if let Some(p) = self.provision.as_mut() {
+            let done = |i: usize| {
+                p.rows.iter().any(|r| {
+                    r.key == RowKey::Stage(CreateStage::Step(i))
+                        && matches!(r.state, Some(StageState::Done(_)))
+                })
+            };
+            let left: Vec<usize> = (0..p.all_steps.len()).filter(|&i| !done(i)).collect();
+            // The task goes to the first agent: only if that one is retried.
+            let first_agent = p
+                .all_steps
+                .iter()
+                .position(|s| step_agent(s.kind).is_some());
+            p.params.prompt = if first_agent.is_some_and(|f| left.contains(&f)) {
+                p.prompt.clone()
+            } else {
+                String::new()
+            };
+            p.params.steps = left.iter().map(|&i| p.all_steps[i].clone()).collect();
+            p.step_map = left;
+            if let Some(id) = workspace {
+                p.params.reuse = Some(id);
+                p.params.branch.clear();
+                p.params.setup = false;
+            }
+        }
+        self.failed(message, cx);
+    }
+
+    /// The worktree this run created or opened (its id), from the
+    /// workspace row's branch.
+    fn created_workspace(&self, cx: &App) -> Option<String> {
+        let p = self.provision.as_ref()?;
+        if let Some(id) = &p.params.reuse {
+            return Some(id.clone());
+        }
+        let branch = p.rows.iter().find_map(|r| match (&r.key, &r.state) {
+            (RowKey::Stage(CreateStage::Workspace), Some(StageState::Done(Some(b)))) => {
+                Some(b.clone())
+            }
+            _ => None,
+        })?;
+        let store = self.state.store.read(cx);
+        store
+            .worktrees_of(&p.params.host_id)
+            .into_iter()
+            .find(|w| w.repo.0 == p.params.repo && worktree_branch(w) == branch)
+            .map(|w| w.id.0.clone())
     }
 
     /// Ready: the store opened the worktree's tabs; a fresh draft for next
