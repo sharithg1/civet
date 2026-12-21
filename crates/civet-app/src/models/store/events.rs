@@ -13,7 +13,7 @@ use civet_proto::{AgentStatus, AgentStatusSource, Event};
 use gpui::{ClipboardItem, Context, Task};
 
 use super::{Bootstrap, Store, StoreEvent, ws_key};
-use crate::logic::worktree_view::prompt_label;
+use crate::logic::worktree_view::{now_ms, prompt_label};
 use crate::models::prefs::{Prediction, PrefsChanged};
 use crate::models::toasts::{NewToast, ToastExtra, ToastTarget};
 
@@ -190,6 +190,8 @@ impl Store {
             }
             Event::PaneExited { pane, exit_code } => {
                 let exit_code = *exit_code;
+                self.status_at
+                    .insert(ws_key(&host_id, &pane.0.to_string()), now_ms());
                 self.patch_pane(
                     &host_id,
                     *pane,
@@ -236,6 +238,10 @@ impl Store {
                     .is_some_and(|p| p.status != status);
                 if changed && status != AgentStatus::Unknown {
                     self.note_pane_interaction(&host_id, e.pane, cx);
+                }
+                if changed {
+                    self.status_at
+                        .insert(ws_key(&host_id, &e.pane.0.to_string()), now_ms());
                 }
                 self.patch_pane(
                     &host_id,

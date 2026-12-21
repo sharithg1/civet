@@ -385,6 +385,7 @@ impl Store {
         for pane in stale {
             self.remove_pane_everywhere(host_id, pane, cx);
         }
+        self.prune_thread_kinds(host_id, cx);
         cx.notify();
     }
 
@@ -408,6 +409,7 @@ impl Store {
         }
         self.sync.setup_panes.retain(|k, _| !on_host(k, host_id));
         self.panes.insert(host_id.to_owned(), BTreeMap::new());
+        self.prune_thread_kinds(host_id, cx);
         cx.notify();
     }
 

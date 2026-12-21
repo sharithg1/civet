@@ -385,6 +385,9 @@ pub struct Store {
     /// by [`crate::models::files::Files`]): their tabs show a dot and ask
     /// before closing.
     pub dirty_files: HashSet<String>,
+    /// When this app session saw a pane's agent status change or the pane
+    /// exit (ms), by `wsKey(host, pane)`: when an Ask went quiet.
+    pub status_at: HashMap<String, u64>,
     sync: SyncState,
 }
 
@@ -426,6 +429,7 @@ impl Store {
             ports: HashMap::new(),
             forwards: HashMap::new(),
             dirty_files: HashSet::new(),
+            status_at: HashMap::new(),
             sync: SyncState::default(),
         }
     }
@@ -661,6 +665,35 @@ impl Store {
         cx.notify();
     }
 
+    /// When a pane's status last changed in this app session (ms), else
+    /// when it started.
+    pub fn pane_quiet_since(&self, host_id: &str, pane: &PaneInfo) -> u64 {
+        self.status_at
+            .get(&ws_key(host_id, &pane.id.0.to_string()))
+            .copied()
+            .unwrap_or(pane.created_at_ms)
+    }
+
+    /// Forgets the thread kinds of a host's panes that are gone (a kind
+    /// is keyed by pane and start time, so it never passes to a new pane).
+    pub(super) fn prune_thread_kinds(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        let prefix = format!("{host_id}\0");
+        let live: HashSet<String> = self
+            .panes
+            .get(host_id)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .map(|p| crate::logic::threads::thread_key(host_id, p.id, p.created_at_ms))
+            .collect();
+        let stale = |k: &String| k.starts_with(&prefix) && !live.contains(k);
+        if !self.prefs.read(cx).get().thread_kinds.keys().any(stale) {
+            return;
+        }
+        self.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| v.thread_kinds.retain(|k, _| !stale(k)))
+        });
+    }
+
     /// `addPaneSnapshot`: a pane from a command reply. An entry that exists
     /// came from events at least as new, so it is kept.
     pub fn add_pane_snapshot(&mut self, host_id: &str, pane: PaneInfo, cx: &mut Context<Self>) {
@@ -776,6 +809,8 @@ impl Store {
         if let Some(m) = self.panes.get_mut(host_id) {
             m.remove(&pane);
         }
+        self.status_at.remove(&ws_key(host_id, &pane.0.to_string()));
+        self.prune_thread_kinds(host_id, cx);
         let keys: Vec<String> = self
             .workspaces
             .keys()
