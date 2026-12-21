@@ -86,6 +86,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("alt-b", ToggleSidebar, ws),
         KeyBinding::new("alt-e", ToggleRightPanel, ws),
         KeyBinding::new("alt-n", NewWorktree, ws),
+        KeyBinding::new("cmd-shift-n", QuickAsk, ws),
         KeyBinding::new("alt-t", OptionTerminal, ws),
         KeyBinding::new("alt-c", NewClaudeTab, ws),
         KeyBinding::new("alt-x", NewCodexTab, ws),
@@ -213,5 +214,17 @@ mod tests {
         assert!(option_composes_text(&key("alt-n", Some("~"))));
         assert!(!option_composes_text(&key("cmd-alt-e", Some("e"))));
         assert!(!option_composes_text(&key("b", Some("b"))));
+    }
+
+    #[test]
+    fn quick_ask_has_cmd_shift_n_to_itself() {
+        let ks =
+            gpui::KeybindingKeystroke::from_keystroke(Keystroke::parse("cmd-shift-n").unwrap());
+        let bound: Vec<_> = bindings()
+            .into_iter()
+            .filter(|b| b.keystrokes() == [ks.clone()])
+            .collect();
+        assert_eq!(bound.len(), 1, "⇧⌘N is bound once");
+        assert!(bound[0].action().partial_eq(&QuickAsk));
     }
 }

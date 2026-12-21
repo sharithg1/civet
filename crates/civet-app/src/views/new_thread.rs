@@ -17,6 +17,11 @@
 //! sidebar (`Layout::pending_thread`). Ready: the composer closes on the
 //! new worktree's tabs. A failed worktree shows its error with Retry and
 //! Back to composer. The draft stays while the composer is away.
+//!
+//! A thread in an existing worktree or the main checkout where another
+//! Task is working or waiting (`sidebar::threads::busy_task`; Asks are
+//! read-only and don't count) waits behind an inline warning until the
+//! user starts it anyway: two agents editing one checkout trip each other.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -36,6 +41,7 @@ use super::new_worktree_dialog::{
 };
 use super::sidebar::menus::menu_row;
 use super::sidebar::stubs::{self, TemplateDefaults};
+use super::sidebar::threads::busy_task;
 use crate::app_state::AppState;
 use crate::logic::branch_name::{branch_name_error, free_branch};
 use crate::logic::worktree_view::worktree_branch;
@@ -256,6 +262,9 @@ pub struct NewThreadView {
     template: Option<TemplateDefaults>,
     touched_steps: bool,
     touched_prompt: bool,
+    /// The checkout (worktree id) the user chose to share with a busy
+    /// Task: "Start anyway" for that one only.
+    share_anyway: Option<String>,
     provision: Option<Provision>,
     _subs: Vec<Subscription>,
 }
@@ -362,6 +371,7 @@ impl NewThreadView {
             template: None,
             touched_steps: false,
             touched_prompt: false,
+            share_anyway: None,
             provision: None,
             _subs: subs,
         };
@@ -497,6 +507,50 @@ impl NewThreadView {
             .map(worktree_branch)
     }
 
+    /// The existing checkout the thread would run in (None: a new
+    /// worktree).
+    fn target_worktree(&self, cx: &App) -> Option<String> {
+        match self.dest {
+            Destination::NewWorktree => None,
+            Destination::Existing => self.existing.clone(),
+            Destination::Main => self
+                .state
+                .store
+                .read(cx)
+                .worktrees
+                .get(&wt_key(&self.host_id, &self.repo))
+                .and_then(|l| l.iter().find(|w| w.is_main))
+                .map(|w| w.id.0.clone()),
+        }
+    }
+
+    /// Another Task working in the target checkout: (where, its title).
+    pub fn shared_checkout(&self, cx: &App) -> Option<(String, String)> {
+        let wt = self.target_worktree(cx)?;
+        let store = self.state.store.read(cx);
+        let title = busy_task(store, self.state.prefs.read(cx).get(), &self.host_id, &wt)?;
+        let place = match self.dest {
+            Destination::Main => "the main checkout".to_owned(),
+            _ => store
+                .worktree(&self.host_id, &wt)
+                .map_or(wt.clone(), worktree_branch),
+        };
+        Some((place, title))
+    }
+
+    /// The shared checkout still waits for "Start anyway".
+    fn share_unconfirmed(&self, cx: &App) -> Option<(String, String)> {
+        let shared = self.shared_checkout(cx)?;
+        (self.share_anyway.is_none() || self.share_anyway != self.target_worktree(cx))
+            .then_some(shared)
+    }
+
+    /// "Start anyway": shares the checkout and starts.
+    pub fn start_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.share_anyway = self.target_worktree(cx);
+        self.submit(window, cx);
+    }
+
     /// Why the thread can't start yet (None: it can).
     pub fn blocker(&self, cx: &App) -> Option<String> {
         if self.is_provisioning() {
@@ -529,7 +583,11 @@ impl NewThreadView {
             }
             _ => {}
         }
-        step_error(&self.steps())
+        if let Some(e) = step_error(&self.steps()) {
+            return Some(e);
+        }
+        self.share_unconfirmed(cx)
+            .map(|(place, _)| format!("A thread is already working in {place}"))
     }
 
     // ── Choosing ────────────────────────────────────────────────────────
@@ -777,6 +835,8 @@ impl NewThreadView {
         if self.blocker(cx).is_some() {
             return;
         }
+        // Asked again for the next thread.
+        self.share_anyway = None;
         let steps = self.steps();
         let prompt = self.prompt_text(cx);
         let key = wt_key(&self.host_id, &self.repo);
@@ -1508,6 +1568,37 @@ impl NewThreadView {
         }
     }
 
+    /// "A thread is already working in …" with Start anyway.
+    fn share_warning(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (place, title) = self.share_unconfirmed(cx)?;
+        let p = cx.palette().clone();
+        let (wait, body) = (p.status_wait, p.body);
+        Some(
+            div()
+                .debug_selector(|| "nt-shared".into())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .text_size(kit::theme::text::XS)
+                .text_color(p.quiet)
+                .child(icon(IconName::TriangleAlert, 13., wait))
+                .child(format!("A thread is already working in {place}:"))
+                .child(div().text_color(p.soft).child(title))
+                .child(
+                    div()
+                        .id("nt-share-anyway")
+                        .debug_selector(|| "nt-share-anyway".into())
+                        .text_color(wait)
+                        .underline()
+                        .cursor_pointer()
+                        .hover(move |s| s.text_color(body))
+                        .on_click(cx.listener(|this, _, w, cx| this.start_anyway(w, cx)))
+                        .child("Start anyway"),
+                ),
+        )
+    }
+
     fn field(&self, label: &'static str, input: &Entity<InputState>, cx: &App) -> Div {
         let p = cx.palette();
         div()
@@ -1853,6 +1944,7 @@ impl NewThreadView {
                 self.branch_open && self.dest == Destination::NewWorktree,
                 |d| d.child(div().mt(px(8.)).child(self.branch_fields(cx))),
             )
+            .children(self.share_warning(cx).map(|w| div().mt(px(8.)).child(w)))
             .children([name_error, step_err].into_iter().flatten().map(|e| {
                 div()
                     .mt(px(6.))

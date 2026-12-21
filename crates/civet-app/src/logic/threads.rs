@@ -23,11 +23,36 @@
 //!
 //! Pinned and Active sort by [`ThreadStatus`] (attention first), then the
 //! newest activity; Settled by activity alone. Ties keep the input order.
+//!
+//! A thread is a **Task** (work: its own worktree, branch and PR) unless
+//! the user made it an **Ask** ([`ThreadKind`]): a question about a
+//! project, run read-only in its main checkout ([`ask_args`]). The kind is
+//! the app's own (prefs, by [`thread_key`]), never inferred from where a
+//! thread runs. An Ask is never [`ThreadStatus::Finished`] and settles
+//! [`ASK_SETTLE_MS`] after it goes quiet, even in a pinned project.
+//! (Promoting an Ask to a Task with a worktree of its own, as `civet
+//! handoff` does, is to come: next to "Mark as Task" in its menu.)
 
 use chrono::{DateTime, Datelike as _, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
 use civet_proto::{AgentStatus, PaneId};
+use serde::{Deserialize, Serialize};
 
 pub use super::working_set::RECENT_WINDOW_MS;
+
+/// How long a quiet Ask stays in Active: long enough to read the answer,
+/// short enough that questions don't crowd out the work.
+pub const ASK_SETTLE_MS: u64 = 5 * 60 * 1000;
+
+/// What a thread is for (`PrefValues::thread_kinds`; none stored: a Task).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThreadKind {
+    /// Work: a worktree, a branch, maybe a PR.
+    #[default]
+    Task,
+    /// A question about a project: read-only, in its main checkout.
+    Ask,
+}
 
 /// Whether a pane is a thread: an agent hint, a first prompt, or (while
 /// it runs) a status only agents report.
@@ -87,6 +112,15 @@ impl ThreadStatus {
         }
     }
 
+    /// The status a thread of `kind` shows: an Ask is never news once it
+    /// is done (it settles instead), so Finished reads as Idle.
+    pub fn of_kind(self, kind: ThreadKind) -> Self {
+        match (self, kind) {
+            (Self::Finished, ThreadKind::Ask) => Self::Idle,
+            (s, _) => s,
+        }
+    }
+
     /// Wants the user: the card's age shows in the accent colour.
     pub fn wants_attention(self) -> bool {
         matches!(self, Self::NeedsInput | Self::Failed | Self::Finished)
@@ -120,10 +154,13 @@ pub struct ThreadFacts {
     pub pinned: bool,
     /// Its project is hidden or its worktree archived.
     pub shelved: bool,
-    /// It is the focused pane of the selected worktree.
+    /// It is the thread the user is in: the focused pane of the selected
+    /// worktree, or (another tab focused there) its last focused thread.
     pub selected: bool,
     /// Snoozed, and its time hasn't come.
     pub snoozed: bool,
+    /// An Ask: it settles [`ASK_SETTLE_MS`] after it goes quiet.
+    pub ask: bool,
 }
 
 /// Where a thread goes.
@@ -139,6 +176,10 @@ pub enum Group {
 pub fn group_of(f: &ThreadFacts, now: u64) -> Group {
     if f.snoozed {
         return Group::Snoozed;
+    }
+    // A quiet Ask is done with: settled, pin or not.
+    if f.ask && !f.status.is_live() && !f.selected && now.saturating_sub(f.last) >= ASK_SETTLE_MS {
+        return Group::Settled;
     }
     if f.pinned && !f.shelved {
         return Group::Pinned;
@@ -211,6 +252,54 @@ pub fn group<T>(threads: Vec<T>, facts: impl Fn(&T) -> ThreadFacts, now: u64) ->
 /// could hand a snooze to a new thread).
 pub fn thread_key(host_id: &str, pane: PaneId, started_ms: u64) -> String {
     format!("{host_id}\0{}\0{started_ms}", pane.0)
+}
+
+/// An agent command's arguments for an Ask: read-only, whatever the
+/// configured command allows. Claude plans (`--permission-mode plan`);
+/// Codex runs in its read-only sandbox (`--sandbox read-only`). Flags that
+/// would loosen that (skip permissions, another mode or sandbox, Codex's
+/// `--full-auto` / bypass) are dropped. Another program's (a wrapper's)
+/// flags are its own: unchanged.
+pub fn ask_args(program: &str, args: &[String]) -> Vec<String> {
+    let base = program.rsplit('/').next().unwrap_or(program);
+    // (flags dropped alone, flags dropped with their value, what's added)
+    let (lone, valued, add): (&[&str], &[&str], [&str; 2]) = match base {
+        "claude" => (
+            &["--dangerously-skip-permissions"],
+            &["--permission-mode"],
+            ["--permission-mode", "plan"],
+        ),
+        "codex" => (
+            &[
+                "--full-auto",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--yolo",
+            ],
+            &["--sandbox", "-s"],
+            ["--sandbox", "read-only"],
+        ),
+        _ => return args.to_vec(),
+    };
+    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if lone.contains(&a.as_str()) {
+            continue;
+        }
+        if valued.contains(&a.as_str()) {
+            it.next();
+            continue;
+        }
+        if valued
+            .iter()
+            .any(|v| a.strip_prefix(v).is_some_and(|r| r.starts_with('=')))
+        {
+            continue;
+        }
+        out.push(a.clone());
+    }
+    out.extend(add.map(str::to_owned));
+    out
 }
 
 /// How long a thread sleeps (its card's right-click menu).
@@ -320,7 +409,123 @@ mod tests {
             shelved: false,
             selected: false,
             snoozed: false,
+            ask: false,
         }
+    }
+
+    #[test]
+    fn an_ask_settles_soon_after_it_goes_quiet_and_is_never_finished() {
+        let ask = |status, ago| ThreadFacts {
+            ask: true,
+            ..facts(status, ago)
+        };
+        let m = 60 * 1000;
+        // Quiet for a minute: still Active; past the window: Settled,
+        // where a Task stays Active for 48 h.
+        assert_eq!(group_of(&ask(ThreadStatus::Idle, m), NOW), Group::Active);
+        assert_eq!(
+            group_of(&ask(ThreadStatus::Idle, ASK_SETTLE_MS), NOW),
+            Group::Settled
+        );
+        assert_eq!(
+            group_of(&facts(ThreadStatus::Idle, ASK_SETTLE_MS), NOW),
+            Group::Active
+        );
+        // Working, waiting or selected: Active however old.
+        assert_eq!(
+            group_of(&ask(ThreadStatus::Working, 10 * H), NOW),
+            Group::Active
+        );
+        assert_eq!(
+            group_of(&ask(ThreadStatus::NeedsInput, 10 * H), NOW),
+            Group::Active
+        );
+        let selected = ThreadFacts {
+            selected: true,
+            ..ask(ThreadStatus::Idle, 10 * H)
+        };
+        assert_eq!(group_of(&selected, NOW), Group::Active);
+        // A pin doesn't keep a quiet Ask; a snooze still wins.
+        let pinned = ThreadFacts {
+            pinned: true,
+            ..ask(ThreadStatus::Idle, 10 * H)
+        };
+        assert_eq!(group_of(&pinned, NOW), Group::Settled);
+        let pinned_new = ThreadFacts {
+            pinned: true,
+            ..ask(ThreadStatus::Idle, m)
+        };
+        assert_eq!(group_of(&pinned_new, NOW), Group::Pinned);
+        let snoozed = ThreadFacts {
+            snoozed: true,
+            ..ask(ThreadStatus::Idle, 10 * H)
+        };
+        assert_eq!(group_of(&snoozed, NOW), Group::Snoozed);
+        // Done and unread: Finished for a Task, Idle for an Ask.
+        let done = st(Done, false, None, Some(Done));
+        assert_eq!(done.of_kind(ThreadKind::Task), ThreadStatus::Finished);
+        assert_eq!(done.of_kind(ThreadKind::Ask), ThreadStatus::Idle);
+        assert_eq!(
+            ThreadStatus::NeedsInput.of_kind(ThreadKind::Ask),
+            ThreadStatus::NeedsInput
+        );
+    }
+
+    #[test]
+    fn ask_args_make_the_agent_read_only() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(ask_args("claude", &[]), v(&["--permission-mode", "plan"]));
+        // Loosening flags go; the rest stay in order.
+        assert_eq!(
+            ask_args(
+                "/usr/local/bin/claude",
+                &v(&[
+                    "--model",
+                    "opus",
+                    "--dangerously-skip-permissions",
+                    "--permission-mode",
+                    "acceptEdits",
+                    "--permission-mode=auto",
+                ])
+            ),
+            v(&["--model", "opus", "--permission-mode", "plan"])
+        );
+        assert_eq!(
+            ask_args(
+                "codex",
+                &v(&[
+                    "--full-auto",
+                    "-s",
+                    "workspace-write",
+                    "--sandbox=danger-full-access",
+                    "-m",
+                    "o3"
+                ])
+            ),
+            v(&["-m", "o3", "--sandbox", "read-only"])
+        );
+        assert_eq!(
+            ask_args("codex", &v(&["--yolo"])),
+            v(&["--sandbox", "read-only"])
+        );
+        // A wrapper's flags are its own.
+        assert_eq!(
+            ask_args(
+                "npx",
+                &v(&["claude-code", "--dangerously-skip-permissions"])
+            ),
+            v(&["claude-code", "--dangerously-skip-permissions"])
+        );
+    }
+
+    #[test]
+    fn a_thread_kind_reads_and_writes_camel_case() {
+        assert_eq!(ThreadKind::default(), ThreadKind::Task);
+        assert_eq!(serde_json::to_string(&ThreadKind::Ask).unwrap(), "\"ask\"");
+        assert_eq!(
+            serde_json::from_str::<ThreadKind>("\"task\"").unwrap(),
+            ThreadKind::Task
+        );
     }
 
     #[test]
