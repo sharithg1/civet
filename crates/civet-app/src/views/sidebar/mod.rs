@@ -116,8 +116,13 @@ pub struct Sidebar {
     picker: Option<(gpui::Entity<project_picker::ProjectPicker>, Subscription)>,
     /// The threads view's "Settled" group is open.
     settled_open: bool,
-    /// The threads view's "Snoozed" group is open.
-    snoozed_open: bool,
+    /// What the threads view lists: its threads, or the footer's snoozed
+    /// or archived ones.
+    thread_view: threads::ThreadView,
+    /// The thread being renamed (its title is a field).
+    renaming: Option<threads::Renaming>,
+    /// A pinned thread being dragged among the pins.
+    pin_drag: Option<DragAt>,
     /// The redraw for when the next snoozed thread wakes (its time, ms).
     snooze_wake: Option<(u64, gpui::Task<()>)>,
     /// The threads view's Quick Ask prompt, while open (⇧⌘N).
@@ -210,7 +215,9 @@ impl Sidebar {
             host_menu_open: None,
             picker: None,
             settled_open: false,
-            snoozed_open: false,
+            thread_view: threads::ThreadView::List,
+            renaming: None,
+            pin_drag: None,
             snooze_wake: None,
             quick_ask: None,
             last_thread: Default::default(),
@@ -1019,6 +1026,14 @@ impl Render for Sidebar {
         if !cx.has_active_drag() {
             self.host_drag = None;
             self.repo_drag = None;
+            self.pin_drag = None;
+        }
+        // A card's "Rename…" (from its menu, which can't reach the view).
+        if let Some(key) = self.state.layout.read(cx).rename_thread.clone() {
+            self.state.layout.update(cx, |l, _| l.rename_thread = None);
+            if self.state.prefs.read(cx).get().threads_sidebar {
+                self.start_rename(key, window, cx);
+            }
         }
         let body = div()
             .id("sidebar-body")

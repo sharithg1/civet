@@ -100,6 +100,10 @@ pub enum TerminalEvent {
     /// The user typed into the pane (at most every 30 s): the worktree's
     /// last interaction, for the sidebar's Recent section.
     Input,
+    /// The user sent the pane keys (every time), with whether they submit
+    /// a line: the thread's last meaningful interaction
+    /// (`Store::note_pane_keys`).
+    Sent { submit: bool },
     /// The pane closed on the daemon (killed, or removed): its channel
     /// ended with a close record. The screen stays readable.
     Closed,

@@ -402,6 +402,7 @@ impl TerminalPane {
             ViewEvent::TitleChanged(t) => cx.emit(TerminalEvent::TitleChanged(t.clone())),
             ViewEvent::Focused => cx.emit(TerminalEvent::Focused),
             ViewEvent::Input => cx.emit(TerminalEvent::Input),
+            ViewEvent::Sent { submit } => cx.emit(TerminalEvent::Sent { submit: *submit }),
         }
     }
 

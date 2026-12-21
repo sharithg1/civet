@@ -469,6 +469,11 @@ impl WorkspaceView {
                 self.store
                     .update(cx, |s, cx| s.note_pane_interaction(host, pane, cx));
             }
+            TerminalEvent::Sent { submit } => {
+                let submit = *submit;
+                self.store
+                    .update(cx, |s, cx| s.note_pane_keys(host, pane, submit, cx));
+            }
             // The tab title comes from the daemon's PaneInfo; a closed pane
             // leaves through the daemon's events.
             TerminalEvent::TitleChanged(_) | TerminalEvent::Closed => {}

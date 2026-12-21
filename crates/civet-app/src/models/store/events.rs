@@ -239,6 +239,17 @@ impl Store {
                 if changed && status != AgentStatus::Unknown {
                     self.note_pane_interaction(&host_id, e.pane, cx);
                 }
+                // A prompt submitted (the hook's running with its text):
+                // the user's, so the thread moves up. Every one, not only
+                // the first that labels it; a change only, as a resync
+                // repeats the last status.
+                if changed
+                    && e.source == AgentStatusSource::Hook
+                    && e.status == AgentStatus::Running
+                    && e.message.as_deref().is_some_and(|m| !m.trim().is_empty())
+                {
+                    self.note_thread_interaction(&host_id, e.pane, cx);
+                }
                 if changed {
                     self.status_at
                         .insert(ws_key(&host_id, &e.pane.0.to_string()), now_ms());

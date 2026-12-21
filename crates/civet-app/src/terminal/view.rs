@@ -117,6 +117,9 @@ pub enum ViewEvent {
     /// The user typed or pasted into the pane (at most once per
     /// [`INPUT_EVENT_INTERVAL`]).
     Input,
+    /// Bytes went to the pane from the user: every time, with whether
+    /// they submit a line (↩).
+    Sent { submit: bool },
 }
 
 /// Timings for the Phase 0 measurements (docs/GPUI-PORT.md): how long the
@@ -544,6 +547,7 @@ impl TerminalView {
         }
         let Some(io) = &self.io else { return };
         self.stats.input_sent();
+        let submit = crate::logic::threads::submits(&data);
         if let Err(e) = io.write(data) {
             let now = Instant::now();
             let quiet = self
@@ -562,6 +566,7 @@ impl TerminalView {
             self.last_input_event = Some(now);
             cx.emit(ViewEvent::Input);
         }
+        cx.emit(ViewEvent::Sent { submit });
         self.restart_blink(cx);
         if self.screen.scroll_to_bottom() {
             cx.notify();
