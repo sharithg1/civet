@@ -23,6 +23,7 @@
 //! bar and the footer is the threads view instead (`threads`).
 
 pub mod menus;
+pub mod project_picker;
 mod rows;
 pub mod stubs;
 #[cfg(test)]
@@ -111,12 +112,10 @@ pub struct Sidebar {
     scrolled_at: Rc<Cell<Option<u64>>>,
     /// The host whose "…" menu is open (its buttons stay visible).
     host_menu_open: Option<String>,
-    /// The threads view's project filter (None: all projects).
-    thread_filter: threads::ProjectFilter,
+    /// The threads view's project picker, while open (and what it emits).
+    picker: Option<(gpui::Entity<project_picker::ProjectPicker>, Subscription)>,
     /// The threads view's "Settled" group is open.
     settled_open: bool,
-    /// The threads view's "Projects" section is open.
-    projects_open: bool,
     /// The threads view's "Snoozed" group is open.
     snoozed_open: bool,
     /// The redraw for when the next snoozed thread wakes (its time, ms).
@@ -204,9 +203,8 @@ impl Sidebar {
             archived_opened_at: HashMap::new(),
             scrolled_at: Rc::new(Cell::new(None)),
             host_menu_open: None,
-            thread_filter: None,
+            picker: None,
             settled_open: false,
-            projects_open: true,
             snoozed_open: false,
             snooze_wake: None,
             _subs: subs,

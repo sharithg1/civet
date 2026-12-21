@@ -9,6 +9,7 @@ use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px
 use super::threads::NewThread;
 use super::*;
 use crate::app_state::AppState;
+use crate::logic::project_picker::ChoiceKind;
 use crate::logic::worktree_view::{now_ms, tests::pane};
 use crate::models::layout::NewWorktreeRequest;
 use crate::models::store::tests::{app, host_event, repo, wt};
@@ -291,70 +292,156 @@ fn new_thread_is_a_labelled_row_above_search(cx: &mut TestAppContext) {
     });
 }
 
+/// Opens the project picker from the selector.
+fn open_picker(vcx: &mut VisualTestContext) {
+    click(vcx, "threads-filter-row");
+    assert!(drawn(vcx, "project-picker"), "the picker opens");
+}
+
 #[gpui::test]
-fn every_project_is_listed_below_the_threads(cx: &mut TestAppContext) {
+fn the_project_picker_replaces_a_standing_project_list(cx: &mut TestAppContext) {
     let state = seeded(cx, true);
-    // A project without a single thread.
+    // A project without a single thread, and a floating workspace.
     state.store.update(cx, |s, cx| {
-        s.repos.get_mut("h").unwrap().push(repo("e", RepoKind::Git));
+        let repos = s.repos.get_mut("h").unwrap();
+        repos.push(repo("e", RepoKind::Git));
+        repos.push(repo("w", RepoKind::Workspace));
         s.worktrees.insert(
             wt_key("h", "e"),
             vec![wt("ebranch", "e", false), wt("emain", "e", true)],
         );
+        s.worktrees
+            .insert(wt_key("h", "w"), vec![wt("wroot", "w", true)]);
         cx.notify();
     });
-    let (_view, vcx) = open(cx);
-    for r in ["r", "s", "e"] {
-        assert!(drawn(vcx, &format!("project-row:h:{r}")), "{r} is listed");
+    let (view, vcx) = open(cx);
+    // No list of projects under the threads.
+    assert!(!drawn(vcx, "threads-projects"));
+    assert!(!drawn(vcx, "project-row:h:r"));
+    // The picker lists every project, threads or not.
+    open_picker(vcx);
+    assert!(drawn(vcx, "picker-all"));
+    assert!(drawn(vcx, "picker-add"));
+    for r in ["r", "s", "e", "w"] {
+        assert!(drawn(vcx, &format!("picker-row:h:{r}")), "{r} is listed");
     }
-    assert!(top(vcx, "thread:h:3") < top(vcx, "threads-projects"));
-    assert!(top(vcx, "threads-projects") < top(vcx, "project-row:h:r"));
-    // A click filters the threads to it; a project without threads says
-    // so and links its main checkout.
-    click(vcx, "project-row:h:s");
+    vcx.update(|_, cx| {
+        let kinds: Vec<_> = view
+            .read(cx)
+            .project_choices(cx)
+            .into_iter()
+            .map(|c| (c.repo, c.kind))
+            .collect();
+        assert!(kinds.contains(&("w".into(), ChoiceKind::Workspace)));
+        assert!(kinds.contains(&("e".into(), ChoiceKind::Git)));
+    });
+    // A pick filters the threads, closes the picker and is saved.
+    click(vcx, "picker-row:h:s");
+    assert!(!drawn(vcx, "project-picker"));
     assert!(drawn(vcx, "thread:h:3"));
     assert!(!drawn(vcx, "thread:h:1"), "r's threads are filtered out");
-    assert!(drawn(vcx, "project-row:h:r"), "every project stays listed");
-    click(vcx, "project-row:h:e");
+    vcx.update(|_, cx| {
+        let saved = state.prefs.read(cx).get().thread_filter.clone().unwrap();
+        assert_eq!((saved.host_id.as_str(), saved.repo.as_str()), ("h", "s"));
+    });
+    // A project without threads says so and links its main checkout.
+    open_picker(vcx);
+    click(vcx, "picker-row:h:e");
     assert!(!drawn(vcx, "thread:h:3"));
     assert!(drawn(vcx, "threads-empty"));
-    vcx.update(|_, cx| assert_eq!(state.store.read(cx).active, None));
     click(vcx, "threads-empty-open");
     vcx.update(|_, cx| {
-        let s = state.store.read(cx);
-        let a = s.active.as_ref().expect("a worktree is selected");
+        let a = state
+            .store
+            .read(cx)
+            .active
+            .clone()
+            .expect("a worktree is selected");
         assert_eq!((a.host_id.as_str(), a.worktree.as_str()), ("h", "emain"));
-        assert_eq!(state.layout.read(cx).new_thread, None);
     });
-    // Clicking the filtered project again clears the filter.
-    click(vcx, "project-row:h:e");
+    // All projects clears it.
+    open_picker(vcx);
+    click(vcx, "picker-all");
     assert!(drawn(vcx, "thread:h:1"));
     assert!(drawn(vcx, "thread:h:3"));
-    // Its + starts a thread there (and neither filters nor opens a
-    // checkout).
-    click(vcx, "project-row:h:s:new");
+    vcx.update(|_, cx| assert_eq!(state.prefs.read(cx).get().thread_filter, None));
+}
+
+#[gpui::test]
+fn the_project_picker_searches_and_takes_the_keyboard(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    open_picker(vcx);
+    // Typing narrows the list (All projects goes; Add project stays).
+    vcx.simulate_input("s");
+    draw(vcx);
+    assert!(drawn(vcx, "picker-row:h:s"));
+    assert!(!drawn(vcx, "picker-row:h:r"));
+    assert!(!drawn(vcx, "picker-all"));
+    assert!(drawn(vcx, "picker-add"));
+    // ⏎ picks the first match.
+    vcx.simulate_keystrokes("enter");
+    draw(vcx);
+    assert!(!drawn(vcx, "project-picker"));
     vcx.update(|_, cx| {
         assert_eq!(
-            state.layout.read(cx).new_thread,
-            Some(NewWorktreeRequest {
-                host_id: "h".into(),
-                repo: Some("s".into()),
-            })
-        );
-        let a = state.store.read(cx).active.clone().unwrap();
-        assert_eq!(a.worktree, "emain");
+            view.read(cx).thread_filter(cx),
+            Some(("h".into(), "s".into()))
+        )
     });
-    assert!(drawn(vcx, "thread:h:1"), "the + doesn't filter");
-    // An empty view still lists them.
+    // Reopened: the search is empty again; Esc closes without a change.
+    open_picker(vcx);
+    assert!(drawn(vcx, "picker-row:h:r"));
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(!drawn(vcx, "project-picker"));
+    vcx.update(|_, cx| assert!(view.read(cx).thread_filter(cx).is_some()));
+    // Add project… asks for one on the filtered project's host.
+    open_picker(vcx);
+    click(vcx, "picker-add");
+    assert!(!drawn(vcx, "project-picker"));
+    vcx.update(|_, cx| {
+        let req = state
+            .layout
+            .read(cx)
+            .add_project
+            .clone()
+            .expect("add project opens");
+        assert_eq!(req.host_id.as_deref(), Some("h"));
+    });
+}
+
+#[gpui::test]
+fn a_saved_filter_waits_for_its_project(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    state.prefs.update(cx, |p, cx| {
+        p.update(cx, |v| {
+            v.thread_filter = Some(crate::models::prefs::ThreadProject {
+                host_id: "h".into(),
+                repo: "later".into(),
+            })
+        })
+    });
+    let (view, vcx) = open(cx);
+    // Not listed (yet): all projects, without dropping the saved one.
+    assert!(drawn(vcx, "thread:h:1"));
+    vcx.update(|_, cx| {
+        assert_eq!(view.read(cx).thread_filter(cx), None);
+        assert!(state.prefs.read(cx).get().thread_filter.is_some());
+    });
+    // Its host lists it: the filter applies.
     vcx.update(|_, cx| {
         state.store.update(cx, |s, cx| {
-            s.panes.clear();
+            s.repos
+                .get_mut("h")
+                .unwrap()
+                .push(repo("later", RepoKind::Git));
             cx.notify();
         })
     });
     draw(vcx);
+    assert!(!drawn(vcx, "thread:h:1"));
     assert!(drawn(vcx, "threads-empty"));
-    assert!(drawn(vcx, "project-row:h:e"));
 }
 
 fn right_click(vcx: &mut VisualTestContext, s: &str) {
@@ -459,25 +546,6 @@ fn the_thread_menu_fits_the_thread() {
         labels(&thread_menu(&main)),
         ["Unsnooze", "---", "Delete thread"]
     );
-}
-
-#[gpui::test]
-fn projects_collapse_and_add_a_project(cx: &mut TestAppContext) {
-    let state = seeded(cx, true);
-    let (view, vcx) = open(cx);
-    assert!(drawn(vcx, "project-row:h:r"));
-    let before = top(vcx, "threads-projects");
-    click(vcx, "threads-projects");
-    assert!(!vcx.update(|_, cx| view.read(cx).projects_open()));
-    assert!(!drawn(vcx, "project-row:h:r"), "collapsed");
-    assert!(drawn(vcx, "thread:h:1"), "the threads stay");
-    assert_eq!(top(vcx, "threads-projects"), before);
-    // The + adds a project without toggling the section.
-    click(vcx, "threads-add-project");
-    assert!(!vcx.update(|_, cx| view.read(cx).projects_open()));
-    vcx.update(|_, cx| assert!(state.layout.read(cx).add_project.is_some()));
-    click(vcx, "threads-projects");
-    assert!(drawn(vcx, "project-row:h:r"));
 }
 
 #[gpui::test]

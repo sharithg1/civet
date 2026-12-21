@@ -62,7 +62,7 @@ pub struct CreateStep {
     pub cmd: String,
 }
 
-/// A project on a host (`last_thread_project`).
+/// A project on a host (`last_thread_project`, `thread_filter`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadProject {
@@ -203,6 +203,10 @@ pub struct PrefValues {
     /// when nothing else picks one.
     #[serde(default)]
     pub last_thread_project: Option<ThreadProject>,
+    /// The project the threads view is filtered to (None: all projects),
+    /// kept across launches.
+    #[serde(default)]
+    pub thread_filter: Option<ThreadProject>,
     /// Snoozed threads (`logic::threads::thread_key`: host, pane) and
     /// when each wakes (ms since the epoch).
     #[serde(default)]
@@ -255,6 +259,7 @@ impl Default for PrefValues {
             threads_sidebar: false,
             create_bases: BTreeMap::new(),
             last_thread_project: None,
+            thread_filter: None,
             snoozed_threads: BTreeMap::new(),
             theme: kit::theme::DEFAULT_THEME.into(),
             extra: Map::new(),
@@ -304,6 +309,7 @@ impl PrefValues {
             create_steps: self.create_steps.clone(),
             create_bases: self.create_bases.clone(),
             last_thread_project: self.last_thread_project.clone(),
+            thread_filter: self.thread_filter.clone(),
             snoozed_threads: self.snoozed_threads.clone(),
             archived_worktrees: self.archived_worktrees.clone(),
             cleared_labels: self.cleared_labels.clone(),
