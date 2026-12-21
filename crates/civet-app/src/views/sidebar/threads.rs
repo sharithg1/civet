@@ -6,7 +6,8 @@
 //! its menu), Active (newest meaningful interaction first, never reordered
 //! by what an agent does), then Settled, Snoozed and Archived, collapsed
 //! until opened. A settled card says why it settled (PR merged, …) unless
-//! it is just old; a collapsed section still shows the thread in focus.
+//! it is just old; a collapsed section still shows the thread in focus
+//! (one just archived, say) until the user collapses it again.
 //!
 //! On top: New thread (⌥N: the new-thread composer in the work area,
 //! `views::new_thread`, or an agent tab in a folder project), Search (⌘K),
@@ -537,16 +538,24 @@ impl Sidebar {
         }
     }
 
-    /// Collapses an open section or opens a collapsed one.
-    pub fn toggle_section(&mut self, group: Group, cx: &mut Context<Self>) {
-        if !self.open_sections.remove(&group) {
+    /// Collapses an open section or opens a collapsed one. `focus`: the
+    /// thread in focus if it is in that section; collapsing folds it away
+    /// with the rest (the user asked for it).
+    pub fn toggle_section(&mut self, group: Group, focus: Option<String>, cx: &mut Context<Self>) {
+        if self.open_sections.remove(&group) {
+            match focus {
+                Some(k) => self.folded_focus.insert(group, k),
+                None => self.folded_focus.remove(&group),
+            };
+        } else {
             self.open_sections.insert(group);
+            self.folded_focus.remove(&group);
         }
         cx.notify();
     }
 
     /// Whether a section shows its threads (else only its heading, and
-    /// the thread in focus if it is there).
+    /// the thread in focus if it came there while it was collapsed).
     pub fn section_open(&self, group: Group) -> bool {
         self.open_sections.contains(&group)
     }
@@ -1306,6 +1315,7 @@ impl Sidebar {
         n: usize,
         attention: bool,
         first: bool,
+        focus: Option<String>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let p = cx.palette().clone();
@@ -1328,7 +1338,9 @@ impl Sidebar {
             .cursor_pointer()
             .hover(move |s| s.bg(hover).text_color(quiet))
             .tooltip(crate::views::chrome::tooltip(group.about()))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(group, cx)))
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.toggle_section(group, focus.clone(), cx)),
+            )
             .child(div().flex_none().child(format!("{} ({n})", group.label())))
             .child(div().flex_1().h(px(1.)).bg(p.border_subtle))
             .child(icon(
@@ -1345,7 +1357,8 @@ impl Sidebar {
     /// The scrolling list: each group that has threads under its heading
     /// (Pinned, Active, Settled, Snoozed, Archived). A collapsed section
     /// still shows the thread the user is in, so the pane in front always
-    /// has its card (one just archived, say).
+    /// has its card (one just archived, say), unless the user collapsed
+    /// the section with that thread in it.
     fn threads_list(&self, g: &Groups<ThreadCard>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = cx.palette().clone();
         let mut out: Vec<AnyElement> = Vec::new();
@@ -1382,14 +1395,19 @@ impl Sidebar {
             }
             let attention =
                 group == Group::Snoozed && cards.iter().any(|c| c.facts.status.wants_attention());
+            let focus = cards
+                .iter()
+                .find(|c| c.facts.selected)
+                .map(|c| c.snooze_key.clone());
             out.push(
-                self.section_row(group, cards.len(), attention, first, cx)
+                self.section_row(group, cards.len(), attention, first, focus, cx)
                     .into_any_element(),
             );
             first = false;
             let open = self.section_open(group);
+            let folded = self.folded_focus.get(&group);
             for (i, c) in cards.iter().enumerate() {
-                if !open && !c.facts.selected {
+                if !open && !(c.facts.selected && folded != Some(&c.snooze_key)) {
                     continue;
                 }
                 // A pin's menu moves it among the pins; it drags among

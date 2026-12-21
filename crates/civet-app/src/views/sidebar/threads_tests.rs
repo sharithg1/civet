@@ -1386,15 +1386,39 @@ fn archiving_the_thread_in_focus_keeps_its_card_under_archived(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn collapsing_a_section_folds_away_the_thread_in_focus_too(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    click(vcx, "thread:h:2");
+    right_click(vcx, "thread:h:2");
+    click(vcx, "menu:Archive thread");
+    assert!(drawn(vcx, "thread:h:2"), "just archived: still shown");
+    // Opened, then collapsed by the user: the card in focus goes too.
+    click(vcx, "threads-section:archived");
+    click(vcx, "threads-section:archived");
+    vcx.update(|_, cx| assert!(!view.read(cx).section_open(Group::Archived)));
+    assert!(drawn(vcx, "threads-section:archived"));
+    assert!(!drawn(vcx, "thread:h:2"));
+    // Another thread archived while in focus is shown again.
+    click(vcx, "thread:h:3");
+    right_click(vcx, "thread:h:3");
+    click(vcx, "menu:Archive thread");
+    assert!(drawn(vcx, "thread:h:3"));
+    assert!(!drawn(vcx, "thread:h:2"));
+    let _ = state;
+}
+
+#[gpui::test]
 fn a_pin_shown_under_its_collapsed_heading_keeps_its_pin_menu(cx: &mut TestAppContext) {
     let state = seeded(cx, true);
     let (_view, vcx) = open(cx);
-    for pane in [2, 3] {
-        right_click(vcx, &format!("thread:h:{pane}"));
-        click(vcx, "menu:Pin thread");
-    }
+    right_click(vcx, "thread:h:2");
+    click(vcx, "menu:Pin thread");
     click(vcx, "thread:h:3");
     click(vcx, "threads-section:pinned");
+    // Pinned while its section is collapsed: the thread in focus stays.
+    right_click(vcx, "thread:h:3");
+    click(vcx, "menu:Pin thread");
     assert!(drawn(vcx, "thread:h:3"), "the thread in focus stays");
     assert!(!drawn(vcx, "thread:h:2"));
     right_click(vcx, "thread:h:3");
