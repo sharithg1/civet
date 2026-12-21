@@ -4,11 +4,13 @@
 //!
 //! On top: New thread (⌥N: the new-thread composer in the work area,
 //! `views::new_thread`, or an agent tab in a folder project), Search (⌘K),
-//! then the project filter. A thread the composer is preparing is listed
-//! first, until it is ready. Below the threads, a collapsible "Projects"
-//! section (with an add-project button): every project, threads or not, as
-//! a row that filters the threads to it (a second click clears the filter),
-//! with a hover button for a new thread there. A card shows its
+//! then the project selector: a searchable picker (`project_picker`) of
+//! every project, threads or not, recent ones first, that filters the
+//! threads to one (or All projects) and remembers it across launches
+//! (`thread_filter` pref), with Add project… at its foot. The sidebar
+//! answers "what am I working on", not "what repositories do I have": no
+//! standing list of projects. A thread the composer is preparing is listed
+//! first, until it is ready. A card shows its
 //! project (pin, age on the right, in the accent colour when it wants the
 //! user), its title, and its branch with the PR number and a status glyph.
 //! A click focuses the pane, as a notification does (`Store::reveal_pane`);
@@ -18,22 +20,25 @@
 
 use civet_proto::PaneId;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Div, SharedString, Stateful, div, px};
+use gpui::{AnyElement, App, Context, Div, SharedString, Stateful, Window, div, px};
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _};
+use gpui_component::menu::ContextMenuExt as _;
+use gpui_component::popover::Popover;
 use gpui_component::spinner::Spinner;
 
-use super::{Sidebar, nav_item, row_action};
+use super::project_picker::{PickerEvent, ProjectPicker};
+use super::{Sidebar, nav_item};
 use crate::app_state::AppState;
+use crate::logic::project_picker::{ChoiceKind, ProjectChoice};
 use crate::logic::threads::{self, Groups, ThreadFacts, ThreadStatus, thread_key};
 use crate::logic::worktree_view::{agent_name, agent_title, ago, now_ms, worktree_branch};
 use crate::models::layout::{AddProjectRequest, NewWorktreeRequest};
-use crate::models::prefs::AgentKind;
+use crate::models::prefs::{AgentKind, ThreadProject};
 use crate::models::store::{Store, is_folder_repo, is_workspace_repo, ws_key, wt_key};
 use crate::theme::ActivePalette as _;
 use crate::views::chrome::{DotKind, IconName, agent_logo, icon, project_tile, status_dot};
-use crate::views::sidebar::menus::{self, ThreadMenuCtx, menu_row};
+use crate::views::sidebar::menus::{self, ThreadMenuCtx};
 
 /// What "New thread" does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,13 +151,13 @@ impl Sidebar {
         let hosts = self.host_ids(cx);
         let many_hosts = hosts.len() > 1;
         let now = now_ms();
+        let filter = self.thread_filter(cx);
         let mut cards = Vec::new();
         for host_id in &hosts {
             let connected = store.is_connected(host_id);
             for repo in store.sorted_repos(host_id, cx) {
                 let repo_id = &repo.repo.id.0;
-                if self
-                    .thread_filter
+                if filter
                     .as_ref()
                     .is_some_and(|(h, r)| h != host_id || r != repo_id)
                 {
@@ -224,29 +229,131 @@ impl Sidebar {
         threads::group(cards, |c| c.facts, now)
     }
 
-    /// The projects the filter offers: (host, repo, label).
-    fn filter_choices(&self, cx: &App) -> Vec<(String, String, String)> {
+    /// Every project the picker offers, in sidebar order, with its newest
+    /// thread's activity (for "Recent").
+    pub fn project_choices(&self, cx: &App) -> Vec<ProjectChoice> {
         let store = self.state.store.read(cx);
-        let hosts = self.host_ids(cx);
-        let many = hosts.len() > 1;
-        hosts
-            .iter()
-            .flat_map(|h| {
-                store.sorted_repos(h, cx).into_iter().map(move |r| {
-                    let label = if many {
-                        format!("{} · {}", r.repo.name, store.host_label(h))
+        let prefs = self.state.prefs.read(cx).get();
+        let mut out = Vec::new();
+        for host_id in self.host_ids(cx) {
+            let host = store.host_label(&host_id);
+            for repo in store.sorted_repos(&host_id, cx) {
+                let repo_id = &repo.repo.id.0;
+                let mut last = 0;
+                for wt in store
+                    .worktrees
+                    .get(&wt_key(&host_id, repo_id))
+                    .into_iter()
+                    .flatten()
+                {
+                    let stamp = prefs
+                        .worktree_activity
+                        .get(&ws_key(&host_id, &wt.id.0))
+                        .copied()
+                        .unwrap_or(0);
+                    for p in store.panes_of_worktree(&host_id, &wt.id.0) {
+                        if threads::is_thread(
+                            p.agent.as_deref(),
+                            p.prompt.as_deref(),
+                            p.status,
+                            p.exited,
+                        ) {
+                            last = last.max(p.created_at_ms.max(stamp));
+                        }
+                    }
+                }
+                out.push(ProjectChoice {
+                    host_id: host_id.clone(),
+                    repo: repo_id.clone(),
+                    name: repo.repo.name.clone(),
+                    host: host.clone(),
+                    kind: if is_workspace_repo(Some(repo)) {
+                        ChoiceKind::Workspace
+                    } else if is_folder_repo(Some(repo)) {
+                        ChoiceKind::Folder
                     } else {
-                        r.repo.name.clone()
-                    };
-                    (h.clone(), r.repo.id.0.clone(), label)
-                })
-            })
-            .collect()
+                        ChoiceKind::Git
+                    },
+                    last,
+                });
+            }
+        }
+        out
+    }
+
+    /// The project the threads are filtered to: the saved one while its
+    /// host lists it (until then, and once it's gone, all projects; the
+    /// pref stays, so it comes back when the host does).
+    pub fn thread_filter(&self, cx: &App) -> ProjectFilter {
+        let f = self.state.prefs.read(cx).get().thread_filter.clone()?;
+        self.state
+            .store
+            .read(cx)
+            .repo(&f.host_id, &f.repo)
+            .is_some()
+            .then_some((f.host_id, f.repo))
     }
 
     pub fn set_thread_filter(&mut self, filter: ProjectFilter, cx: &mut Context<Self>) {
-        self.thread_filter = filter;
+        let saved = filter.map(|(host_id, repo)| ThreadProject { host_id, repo });
+        self.state
+            .prefs
+            .update(cx, |p, cx| p.update(cx, |v| v.thread_filter = saved));
         cx.notify();
+    }
+
+    /// The selector's label: the filtered project (with its host when more
+    /// than one host is listed), else "All projects".
+    fn filter_label(&self, cx: &App) -> String {
+        let Some((h, r)) = self.thread_filter(cx) else {
+            return "All projects".into();
+        };
+        let store = self.state.store.read(cx);
+        let name = store
+            .repo(&h, &r)
+            .map_or_else(|| r.clone(), |r| r.repo.name.clone());
+        if self.host_ids(cx).len() > 1 {
+            format!("{name} · {}", store.host_label(&h))
+        } else {
+            name
+        }
+    }
+
+    /// The open project picker.
+    pub fn picker(&self) -> Option<&gpui::Entity<ProjectPicker>> {
+        self.picker.as_ref().map(|(p, _)| p)
+    }
+
+    /// Opens the project picker (the selector's popover).
+    pub fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() {
+            return;
+        }
+        let choices = self.project_choices(cx);
+        let current = self.thread_filter(cx);
+        let recent = self.state.prefs.read(cx).get().recent_count as usize;
+        let picker = cx.new(|cx| ProjectPicker::new(choices, current, recent, window, cx));
+        let sub = cx.subscribe(&picker, |this, _, e: &PickerEvent, cx| {
+            match e {
+                PickerEvent::Pick(f) => this.set_thread_filter(f.clone(), cx),
+                PickerEvent::AddProject => {
+                    let host_id = this.add_project_host(cx);
+                    this.state.layout.update(cx, |l, cx| {
+                        l.set_add_project(Some(AddProjectRequest { host_id }), cx)
+                    });
+                }
+                PickerEvent::Dismiss => {}
+            }
+            this.close_picker(cx);
+        });
+        self.picker = Some((picker, sub));
+        cx.notify();
+    }
+
+    pub fn close_picker(&mut self, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn toggle_settled(&mut self, cx: &mut Context<Self>) {
@@ -293,29 +400,17 @@ impl Sidebar {
         });
     }
 
-    pub fn toggle_projects(&mut self, cx: &mut Context<Self>) {
-        self.projects_open = !self.projects_open;
-        cx.notify();
-    }
-
-    pub fn projects_open(&self) -> bool {
-        self.projects_open
-    }
-
     /// The host "Add project" offers first: the filtered project's, else
     /// the selected worktree's.
     fn add_project_host(&self, cx: &App) -> Option<String> {
-        self.thread_filter
-            .as_ref()
-            .map(|(h, _)| h.clone())
-            .or_else(|| {
-                self.state
-                    .store
-                    .read(cx)
-                    .active
-                    .as_ref()
-                    .map(|a| a.host_id.clone())
-            })
+        self.thread_filter(cx).map(|(h, _)| h).or_else(|| {
+            self.state
+                .store
+                .read(cx)
+                .active
+                .as_ref()
+                .map(|a| a.host_id.clone())
+        })
     }
 
     /// Where a new thread starts (the button and ⌥N while this view is
@@ -326,7 +421,7 @@ impl Sidebar {
     pub fn new_thread_target(&self, cx: &App) -> Option<NewThread> {
         let store = self.state.store.read(cx);
         let in_project = |host_id: &str, repo: &str| project_thread_target(store, host_id, repo);
-        if let Some((h, r)) = &self.thread_filter {
+        if let Some((h, r)) = &self.thread_filter(cx) {
             return in_project(h, r);
         }
         if let Some(a) = &store.active
@@ -387,20 +482,11 @@ impl Sidebar {
             cx,
         );
 
-        let label = self
-            .thread_filter
-            .as_ref()
-            .and_then(|(h, r)| {
-                self.filter_choices(cx)
-                    .into_iter()
-                    .find(|(ch, cr, _)| ch == h && cr == r)
-                    .map(|c| c.2)
-            })
-            .unwrap_or_else(|| "All projects".into());
-        let choices = self.filter_choices(cx);
-        let current = self.thread_filter.clone();
+        let label = self.filter_label(cx);
+        let open = self.picker.is_some();
+        let picker = self.picker().cloned();
         let this = cx.entity().downgrade();
-        let filter = Button::new("threads-filter")
+        let trigger = Button::new("threads-filter")
             .ghost()
             .w_full()
             .h(px(30.))
@@ -416,43 +502,25 @@ impl Sidebar {
                     .child(icon(IconName::Folder, 16., p.quiet))
                     .child(div().min_w_0().flex_1().truncate().child(label))
                     .child(icon(IconName::ChevronDown, 14., p.dim)),
-            )
-            .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |mut m, _, _| {
-                m = m.min_w(px(220.));
-                let all = this.clone();
-                m = m.item(
-                    menu_row(
-                        "All projects",
-                        current.is_none().then_some(IconName::Check),
-                        false,
-                        false,
-                    )
-                    .on_click(move |_, _, cx| {
-                        let _ = all.update(cx, |s, cx| s.set_thread_filter(None, cx));
-                    }),
-                );
-                if !choices.is_empty() {
-                    m = m.separator();
-                }
-                for (h, r, label) in &choices {
-                    let pick = Some((h.clone(), r.clone()));
-                    let checked = current == pick;
-                    let this = this.clone();
-                    m = m.item(
-                        menu_row(
-                            label.clone(),
-                            checked.then_some(IconName::Check),
-                            false,
-                            false,
-                        )
-                        .on_click(move |_, _, cx| {
-                            let pick = pick.clone();
-                            let _ = this.update(cx, |s, cx| s.set_thread_filter(pick, cx));
-                        }),
-                    );
-                }
-                m
-            });
+            );
+        let filter = Popover::new("threads-filter-popover")
+            .anchor(gpui::Anchor::TopLeft)
+            .offset(px(4.))
+            .w(px(280.))
+            .p_0()
+            .open(open)
+            .on_open_change(move |open, window, cx| {
+                let _ = this.update(cx, |s, cx| {
+                    if *open {
+                        s.open_picker(window, cx);
+                    } else {
+                        s.close_picker(cx);
+                    }
+                });
+            })
+            .trigger(trigger)
+            .trigger_style(gpui::StyleRefinement::default().w_full())
+            .content(move |_, _, _| div().w_full().children(picker.clone()));
 
         div()
             .flex_none()
@@ -735,7 +803,7 @@ impl Sidebar {
     fn empty_threads(&self, cx: &App) -> Div {
         let p = cx.palette().clone();
         let store = self.state.store.read(cx);
-        let (text, open) = match &self.thread_filter {
+        let (text, open) = match &self.thread_filter(cx) {
             Some((h, r)) => {
                 let name = store
                     .repo(h, r)
@@ -746,8 +814,7 @@ impl Sidebar {
             }
             None => (
                 "No agent threads yet. A thread is a Claude Code or Codex session in \
-                 any project: start one with New thread (⌥N) above, or with a \
-                 project's + below."
+                 any project: start one with New thread (⌥N) above."
                     .to_owned(),
                 None,
             ),
@@ -895,166 +962,9 @@ impl Sidebar {
         )
     }
 
-    /// "Projects": a collapsible header with the add-project button, then
-    /// every project on every host, threads or not. Projects are a filter
-    /// and an entry point here; the threads stay the focus.
-    fn projects_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let choices = self.filter_choices(cx);
-        let p = cx.palette().clone();
-        let open = self.projects_open;
-        let this = cx.entity().downgrade();
-        let layout = self.state.layout.clone();
-        let add_host = self.add_project_host(cx);
-        let add = row_action(
-            "threads-add-project",
-            IconName::Plus,
-            "Add project… (⌘O)".into(),
-            cx,
-        )
-        .debug_selector(|| "threads-add-project".into())
-        .flex_none()
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            let host_id = add_host.clone();
-            layout.update(cx, |l, cx| {
-                l.set_add_project(Some(AddProjectRequest { host_id }), cx)
-            });
-        });
-        let (hover, soft) = (p.hover, p.soft);
-        let header = div()
-            .id("threads-projects")
-            .debug_selector(|| "threads-projects".into())
-            .mx(px(8.))
-            .mt(px(12.))
-            .pl(px(8.))
-            .pr(px(3.))
-            .h(px(26.))
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .rounded(kit::theme::radius::MD)
-            .cursor_pointer()
-            .text_size(kit::theme::text::XXS)
-            .line_height(kit::theme::text::XXS_LINE)
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(p.dim)
-            .hover(move |s| s.bg(hover).text_color(soft))
-            .on_click(move |_, _, cx| {
-                let _ = this.update(cx, |s, cx| s.toggle_projects(cx));
-            })
-            .child("PROJECTS")
-            .child(icon(
-                if open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                },
-                12.,
-                p.dim,
-            ))
-            .child(div().flex_1())
-            .child(add);
-        let mut out = vec![header.into_any_element()];
-        if open {
-            out.extend(
-                choices
-                    .iter()
-                    .map(|(h, r, _)| self.project_row(h, r, cx).into_any_element()),
-            );
-        }
-        out
-    }
-
-    /// A project's row: its tile, name and host. A click filters the
-    /// threads to it (again: clears the filter); the hover button starts a
-    /// thread there.
-    fn project_row(&self, host_id: &str, repo: &str, cx: &mut Context<Self>) -> Stateful<Div> {
-        let p = cx.palette().clone();
-        let this = cx.entity().downgrade();
-        let store = self.state.store.read(cx);
-        let name = store
-            .repo(host_id, repo)
-            .map(|r| r.repo.name.clone())
-            .unwrap_or_else(|| repo.to_owned());
-        let selected = self
-            .thread_filter
-            .as_ref()
-            .is_some_and(|(h, r)| h == host_id && r == repo);
-        let pick: ProjectFilter = (!selected).then(|| (host_id.to_owned(), repo.to_owned()));
-        let connected = store.is_connected(host_id);
-        let sel = format!("project-row:{host_id}:{repo}");
-        let group: SharedString = sel.clone().into();
-        let add = project_thread_target(store, host_id, repo).map(|t| {
-            let add_sel = format!("{sel}:new");
-            row_action(
-                SharedString::from(add_sel.clone()),
-                IconName::SquarePen,
-                format!("New thread in {name}").into(),
-                cx,
-            )
-            .debug_selector(move || add_sel)
-            .flex_none()
-            .opacity(0.)
-            .group_hover(group.clone(), |s| s.opacity(1.))
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                t.start(cx);
-            })
-        });
-        let (hover, body) = (p.hover, p.body);
-        div()
-            .id(SharedString::from(sel.clone()))
-            .debug_selector(move || sel)
-            .group(group)
-            .mx(px(8.))
-            .h(px(40.))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .rounded(kit::theme::radius::MD)
-            .pl(px(8.))
-            .pr(px(3.))
-            .cursor_pointer()
-            .text_color(if selected { p.body } else { p.soft })
-            .when(!connected, |d| d.opacity(0.6))
-            .when(selected, |d| d.bg(p.muted))
-            .when(!selected, |d| {
-                d.hover(move |s| s.bg(hover).text_color(body))
-            })
-            .on_click(move |_, _, cx| {
-                let pick = pick.clone();
-                let _ = this.update(cx, |s, cx| s.set_thread_filter(pick, cx));
-            })
-            .child(project_tile(&name, 20., cx))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(kit::theme::text::BASE)
-                            .line_height(kit::theme::text::BASE_LINE)
-                            .child(name.clone()),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(kit::theme::text::XS)
-                            .line_height(kit::theme::text::XS_LINE)
-                            .text_color(p.dim)
-                            .child(store.host_label(host_id)),
-                    ),
-            )
-            .children(add)
-    }
-
     /// The threads view's body between the top bar and the footer.
     pub(super) fn threads_body(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
-        let mut list = self.threads_list(cx);
-        list.extend(self.projects_section(cx));
+        let list = self.threads_list(cx);
         [
             self.threads_nav(cx).into_any_element(),
             div()

@@ -12,6 +12,7 @@ pub mod fuzzy;
 pub mod highlight;
 pub mod markdown;
 pub mod pane_tree;
+pub mod project_picker;
 pub mod prompts;
 pub mod reorder;
 pub mod shell_words;
