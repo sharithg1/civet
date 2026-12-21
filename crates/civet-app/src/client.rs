@@ -300,15 +300,6 @@ pub fn shared_daemons_from(
     Ok(Some(SharedDaemons { local_state_dir }))
 }
 
-/// The client core's config: with [`SharedDaemons`], panes this app did
-/// not spawn are never resized (they are the installed app's too).
-pub fn manager_config(shared: Option<&SharedDaemons>) -> ManagerConfig {
-    ManagerConfig {
-        resize_shared_panes: shared.is_none(),
-        ..ManagerConfig::default()
-    }
-}
-
 /// Debug builds: the checkout this binary was built from, where the
 /// connector builds the remote daemons it lacks (`scripts/build-remote.sh`),
 /// unless `CIVET_DEV_BUILD_DAEMONS=0` or the checkout is gone.
@@ -433,9 +424,6 @@ mod tests {
         assert_eq!(c.remote_state_dir, None, "the remote default, ~/.civet");
         assert_eq!(c.dev_workspace, None, "never builds or uploads a daemon");
         assert!(c.attach_only);
-
-        assert!(manager_config(None).resize_shared_panes);
-        assert!(!manager_config(Some(&shared)).resize_shared_panes);
     }
 
     /// The client id comes from the desktop state dir, so a shared dev

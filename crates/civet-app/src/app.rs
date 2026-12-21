@@ -127,7 +127,7 @@ pub fn run() {
         tracing::warn!(
             local = %s.local_state_dir.display(),
             "{}: attached to the installed Civet's daemons (attach-only: never started, \
-             upgraded or restarted here; shared panes are not resized; \
+             upgraded or restarted here; \
              CIVET_DEV_SHARED_DAEMONS=0 for the dev build's own)",
             client::SHARED_DAEMONS_ENV
         );
@@ -156,11 +156,7 @@ pub fn run() {
                 crate::bundle::resource_dir().as_deref(),
                 shared.as_ref(),
             ));
-            let (client, events) = Client::new(
-                handle.clone(),
-                connector,
-                client::manager_config(shared.as_ref()),
-            );
+            let (client, events) = Client::new(handle.clone(), connector, Default::default());
             watch_platform(&client, cx);
             let state = AppState::init(client.clone(), &state_dir, window_size().0, cx);
             if let Some(s) = &shared {

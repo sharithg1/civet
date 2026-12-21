@@ -1,8 +1,8 @@
 //! The attach-only `SshConnector` (a dev build sharing the installed app's
 //! daemons, `CIVET_DEV_SHARED_DAEMONS`) against a real in-process daemon in a
 //! temp state dir, standing in for the installed app's `~/.civet` daemon:
-//! it attaches next to the "installed app" and never starts, restarts or
-//! resizes what is not its own.
+//! it attaches next to the "installed app" and never starts or restarts
+//! its daemon.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -86,13 +86,6 @@ async fn eventually<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
     }
 }
 
-fn dev_config() -> ManagerConfig {
-    ManagerConfig {
-        resize_shared_panes: false,
-        ..ManagerConfig::default()
-    }
-}
-
 fn cat_pane() -> SpawnPaneRequest {
     SpawnPaneRequest {
         worktree: None,
@@ -153,7 +146,7 @@ async fn attaches_beside_the_installed_app_and_leaves_its_daemon_alone() {
 
     // The dev build attaches to the same daemon.
     let ui = Arc::new(StepsUi::default());
-    let dev = manager(&state, dev_config(), ui.clone());
+    let dev = manager(&state, ManagerConfig::default(), ui.clone());
     let files_before = entries(&state);
     let s = dev
         .connect_host(HostTarget::Local, TransportChoice::Auto)
@@ -182,14 +175,11 @@ async fn attaches_beside_the_installed_app_and_leaves_its_daemon_alone() {
     let listed = dev.list_panes("local").await.unwrap();
     assert!(listed.iter().any(|p| p.id == theirs.id), "{listed:?}");
 
-    // Showing their pane at another size does not resize it.
+    // Panes follow the window showing them: theirs and its own.
     dev.resize_pane("local", theirs.id, TermSize::new(120, 40))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(size_of(&dev, theirs.id).await, TermSize::new(80, 24));
-
-    // Its own panes follow its window.
+    eventually_size(&installed, theirs.id, TermSize::new(120, 40)).await;
     let mine = dev.spawn_pane("local", cat_pane()).await.unwrap();
     dev.resize_pane("local", mine.id, TermSize::new(100, 30))
         .await
@@ -197,7 +187,7 @@ async fn attaches_beside_the_installed_app_and_leaves_its_daemon_alone() {
     eventually_size(&dev, mine.id, TermSize::new(100, 30)).await;
 
     // The installed app was not displaced by the second client (its own
-    // client id) and still resizes its pane.
+    // client id) and still resizes its pane (the last resize wins).
     installed
         .resize_pane("local", theirs.id, TermSize::new(90, 25))
         .await
@@ -239,7 +229,7 @@ async fn without_a_running_daemon_it_fails_and_starts_none() {
     let missing = dir.path().join("state");
     let mut c = attach_connector(&missing);
     c.attach_wait = Duration::from_millis(300);
-    let dev = manager_over(c, dev_config(), Arc::default());
+    let dev = manager_over(c, ManagerConfig::default(), Arc::default());
     let started = std::time::Instant::now();
     let err = dev
         .connect_host(HostTarget::Local, TransportChoice::Auto)
@@ -259,7 +249,7 @@ async fn without_a_running_daemon_it_fails_and_starts_none() {
     let before = entries(&stale);
     let mut c = attach_connector(&stale);
     c.attach_wait = Duration::from_millis(300);
-    let dev = manager_over(c, dev_config(), Arc::default());
+    let dev = manager_over(c, ManagerConfig::default(), Arc::default());
     let err = dev
         .connect_host(HostTarget::Local, TransportChoice::Ssh)
         .await
@@ -276,24 +266,21 @@ async fn without_a_running_daemon_it_fails_and_starts_none() {
 }
 
 /// The installed app restarts its daemon: the dev build waits for the new
-/// one and re-attaches (a failed re-bootstrap would be final), and what it
-/// spawned on the old daemon is no longer its own: pane ids restart with
-/// each daemon, so the installed app's new pane with a reused id is never
-/// resized by the dev build.
+/// one and re-attaches (a failed re-bootstrap would be final), and works
+/// with the new daemon's panes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restarted_daemon_is_reattached_and_old_pane_ownership_dropped() {
+async fn a_restarted_daemon_is_reattached() {
     let dir = tempfile::Builder::new()
         .prefix("cvr")
         .tempdir_in("/tmp")
         .unwrap();
     let state = dir.path().to_path_buf();
     let daemon = Daemon::start(daemon_opts(&state)).await.unwrap();
-    let dev = manager(&state, dev_config(), Arc::default());
+    let dev = manager(&state, ManagerConfig::default(), Arc::default());
     let s0 = dev
         .connect_host(HostTarget::Local, TransportChoice::Auto)
         .await
         .unwrap();
-    let mine = dev.spawn_pane("local", cat_pane()).await.unwrap();
 
     // The installed app restarts its daemon (stop, then start).
     daemon.shutdown("restart").await;
@@ -309,26 +296,21 @@ async fn a_restarted_daemon_is_reattached_and_old_pane_ownership_dropped() {
     .await;
     assert_ne!(s1.instance_id, s0.instance_id);
 
-    // The installed app's first pane on the new daemon reuses the id.
+    // The installed app's pane on the new daemon follows the dev build's
+    // window while the dev build shows it.
     let installed = manager(&state, ManagerConfig::default(), Arc::default());
     installed
         .connect_host(HostTarget::Local, TransportChoice::Auto)
         .await
         .unwrap();
     let theirs = installed.spawn_pane("local", cat_pane()).await.unwrap();
-    assert_eq!(theirs.id, mine.id, "the id this test is about");
-
-    let resized = eventually("the dev build lists the new pane", async || {
-        let ok = dev
-            .resize_pane("local", theirs.id, TermSize::new(120, 40))
+    eventually("the dev build resizes the new pane", async || {
+        dev.resize_pane("local", theirs.id, TermSize::new(120, 40))
             .await
-            .is_ok();
-        ok.then_some(())
+            .ok()
     })
     .await;
-    let () = resized;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(size_of(&installed, theirs.id).await, TermSize::new(80, 24));
+    eventually_size(&installed, theirs.id, TermSize::new(120, 40)).await;
 
     dev.shutdown().await;
     installed.shutdown().await;

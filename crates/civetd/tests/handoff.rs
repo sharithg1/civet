@@ -45,17 +45,22 @@ fn make_repo(root: &Path) -> PathBuf {
 }
 
 async fn handoff(state: &Path, in_pane: bool, args: &[&str]) -> Output {
+    // Pane 1 is not one of the daemon's here: the default size.
+    handoff_from(state, in_pane.then_some(1), args).await
+}
+
+/// `civetd handoff` run as if in pane `pane` (`CIVET_PANE_ID`).
+async fn handoff_from(state: &Path, pane: Option<u64>, args: &[&str]) -> Output {
     let mut cmd = tokio::process::Command::new(CIVETD);
     cmd.arg("handoff")
         .arg("--state-dir")
         .arg(state)
         .args(args)
         .env_remove("CIVET_STATE_DIR");
-    if in_pane {
-        cmd.env("CIVET_PANE_ID", "1");
-    } else {
-        cmd.env_remove("CIVET_PANE_ID");
-    }
+    match pane {
+        Some(p) => cmd.env("CIVET_PANE_ID", p.to_string()),
+        None => cmd.env_remove("CIVET_PANE_ID"),
+    };
     cmd.output().await.unwrap()
 }
 
@@ -142,6 +147,8 @@ async fn handoff_creates_worktree_and_pane() {
     let pane = civet_proto::PaneId(v["pane"].as_u64().unwrap());
     let info = daemon.sessions().pane_info(pane).unwrap();
     assert_eq!(info.title, "Fix the flaky test");
+    // CIVET_PANE_ID names no pane of this daemon: the default size.
+    assert_eq!((info.size.cols, info.size.rows), (120, 36));
     assert_eq!(info.worktree.unwrap().0, wt.display().to_string());
     assert_eq!(daemon.sessions().list_repos().await.unwrap().len(), 1);
 
@@ -260,6 +267,53 @@ async fn handoff_applies_the_worktree_template() {
     assert_eq!(v["copied"], serde_json::json!([]));
     assert!(!wt.join(".env").exists());
     assert_eq!(wait_for_file(&wt.join("p.txt")).await, "Other");
+
+    daemon.shutdown("test").await;
+}
+
+/// The new pane starts at the size of the pane the handoff runs in, so the
+/// agent fits the window showing it before any client resizes the pane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_pane_starts_at_the_source_pane_size() {
+    let state = tempfile::tempdir().unwrap();
+    let mut opts = DaemonOptions::new(state.path());
+    opts.bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    opts.port_range = 0..=0;
+    opts.shell = Some("/bin/sh".into());
+    let daemon = Daemon::start(opts).await.unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let repo = make_repo(root.path());
+    let repo_s = repo.display().to_string();
+    let source = daemon
+        .sessions()
+        .spawn_pane(civet_proto::SpawnPaneRequest {
+            worktree: None,
+            cwd: Some(repo_s.clone()),
+            command: Some(civet_proto::CommandSpec::new("/bin/sh", ["-c", "sleep 30"])),
+            env: Vec::new(),
+            size: civet_proto::TermSize::new(173, 52),
+            title: None,
+            agent: None,
+        })
+        .await
+        .unwrap();
+
+    let args = [
+        "--prompt",
+        "Sized like its source",
+        "--from",
+        &repo_s,
+        "--",
+        "/bin/sh",
+        "-c",
+        "sleep 30",
+        "fake-agent",
+    ];
+    let v = json(&handoff_from(state.path(), Some(source.id.0), &args).await);
+    let pane = civet_proto::PaneId(v["pane"].as_u64().unwrap());
+    let info = daemon.sessions().pane_info(pane).unwrap();
+    assert_eq!((info.size.cols, info.size.rows), (173, 52));
 
     daemon.shutdown("test").await;
 }
