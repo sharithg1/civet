@@ -154,7 +154,8 @@ pub struct ThreadFacts {
     pub pinned: bool,
     /// Its project is hidden or its worktree archived.
     pub shelved: bool,
-    /// It is the focused pane of the selected worktree.
+    /// It is the thread the user is in: the focused pane of the selected
+    /// worktree, or (another tab focused there) its last focused thread.
     pub selected: bool,
     /// Snoozed, and its time hasn't come.
     pub snoozed: bool,

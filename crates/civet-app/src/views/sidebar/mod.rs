@@ -122,6 +122,9 @@ pub struct Sidebar {
     snooze_wake: Option<(u64, gpui::Task<()>)>,
     /// The threads view's Quick Ask prompt, while open (⇧⌘N).
     quick_ask: Option<threads::QuickAsk>,
+    /// The thread last focused in each worktree (wsKey): its card stays
+    /// selected while another tab there has the focus.
+    last_thread: std::cell::RefCell<HashMap<String, civet_proto::PaneId>>,
     _subs: Vec<Subscription>,
 }
 
@@ -210,6 +213,7 @@ impl Sidebar {
             snoozed_open: false,
             snooze_wake: None,
             quick_ask: None,
+            last_thread: Default::default(),
             _subs: subs,
         }
     }

@@ -311,7 +311,48 @@ impl Sidebar {
                 }
             }
         }
+        self.select_current_thread(&mut cards, store.active.as_ref());
         threads::group(cards, |c| c.facts, now)
+    }
+
+    /// The selected card stays on the thread the user is in while another
+    /// tab of its worktree (a terminal, a file) has the focus: the last
+    /// thread focused there (remembered as panes take the focus), else its
+    /// newest thread.
+    fn select_current_thread(
+        &self,
+        cards: &mut [ThreadCard],
+        active: Option<&crate::models::layout::WorktreeRef>,
+    ) {
+        if let Some(c) = cards.iter().find(|c| c.facts.selected) {
+            self.last_thread
+                .borrow_mut()
+                .insert(ws_key(&c.host_id, &c.worktree), c.pane);
+            return;
+        }
+        let Some(a) = active else {
+            return;
+        };
+        let in_active = |c: &ThreadCard| c.host_id == a.host_id && c.worktree == a.worktree;
+        let remembered = self
+            .last_thread
+            .borrow()
+            .get(&ws_key(&a.host_id, &a.worktree))
+            .copied();
+        let pick = cards
+            .iter()
+            .position(|c| in_active(c) && Some(c.pane) == remembered)
+            .or_else(|| {
+                cards
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| in_active(c))
+                    .max_by_key(|(_, c)| c.facts.last)
+                    .map(|(i, _)| i)
+            });
+        if let Some(i) = pick {
+            cards[i].facts.selected = true;
+        }
     }
 
     /// Every project the picker offers, in sidebar order, with its newest
