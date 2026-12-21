@@ -50,10 +50,15 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 
 /// The app state over in-memory prefs and a client that never connects.
 pub(crate) fn app(cx: &mut TestAppContext) -> AppState {
+    app_with(Arc::new(NoConnector), cx)
+}
+
+/// [`app`] over `connector`.
+fn app_with(connector: Arc<dyn Connector>, cx: &mut TestAppContext) -> AppState {
     cx.update(|cx| {
         let (client, _events) = Client::new(
             runtime().handle().clone(),
-            Arc::new(NoConnector),
+            connector,
             ManagerConfig::default(),
         );
         let prefs = cx.new(|_| Prefs::in_memory(PrefValues::default()));
@@ -197,6 +202,53 @@ fn a_reply_snapshot_never_overwrites_a_newer_status_from_events(cx: &mut TestApp
         // The first prompt labels the session.
         assert_eq!(p.prompt.as_deref(), Some("fix the flaky test"));
     });
+}
+
+/// An attach-only connector (a dev build sharing the installed app's
+/// daemons): it refuses `replace`.
+struct AttachOnlyConnector;
+
+impl Connector for AttachOnlyConnector {
+    fn connect<'a>(
+        &'a self,
+        _target: &'a HostTarget,
+        _choice: TransportChoice,
+        _replace: bool,
+        _progress: Progress,
+    ) -> BoxFuture<'a, Result<Established, CmdError>> {
+        Box::pin(async { Err(CmdError::bootstrap("not in this test")) })
+    }
+
+    fn refuses_replace(&self) -> Option<&'static str> {
+        Some("never restarts shared daemons")
+    }
+}
+
+/// A dev build sharing the installed app's daemons says it won't restart
+/// one, with no confirm, and the host stays connected (its session is
+/// untouched, so nothing may mark it connecting or failed).
+#[gpui::test]
+fn an_attach_only_client_refuses_a_restart_and_stays_connected(cx: &mut TestAppContext) {
+    let state = app_with(Arc::new(AttachOnlyConnector), cx);
+    let store = state.store.clone();
+    store.update(cx, |s, cx| {
+        s.on_host_state(host_event(HostState::Connected), cx);
+        s.request_restart_daemon("h", cx);
+        s.restart_daemon("h", cx).detach();
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| state.layout.read(cx).confirm.is_none()));
+    assert_eq!(
+        store.read_with(cx, |s, _| s.hosts.get("h").map(|h| h.state)),
+        Some(HostState::Connected)
+    );
+    assert_eq!(
+        toast_titles(&state, cx),
+        [
+            "Not restarting the daemon on h",
+            "Not restarting the daemon on h"
+        ]
+    );
 }
 
 #[gpui::test]

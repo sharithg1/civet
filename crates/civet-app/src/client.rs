@@ -241,9 +241,13 @@ pub struct SharedDaemons {
     pub local_state_dir: PathBuf,
 }
 
-/// [`shared_daemons_from`] for this process.
-pub fn shared_daemons(desktop_state_dir: &Path) -> Option<SharedDaemons> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+/// [`shared_daemons_from`] for this process. An error is a configuration
+/// the app must not start with (see [`shared_daemons_from`]); without
+/// `$HOME` there are no installed daemons to share.
+pub fn shared_daemons(desktop_state_dir: &Path) -> Result<Option<SharedDaemons>, String> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Ok(None);
+    };
     let scratch = std::env::var_os(civet_proto::ENV_STATE_DIR).is_some_and(|d| !d.is_empty());
     shared_daemons_from(
         cfg!(debug_assertions),
@@ -252,10 +256,6 @@ pub fn shared_daemons(desktop_state_dir: &Path) -> Option<SharedDaemons> {
         &home,
         desktop_state_dir,
     )
-    .unwrap_or_else(|why| {
-        tracing::error!("{SHARED_DAEMONS_ENV} ignored: {why}");
-        None
-    })
 }
 
 /// Decides [`SHARED_DAEMONS_ENV`]. Release builds: always off (they are the
@@ -263,9 +263,10 @@ pub fn shared_daemons(desktop_state_dir: &Path) -> Option<SharedDaemons> {
 /// an absolute path = that local state dir; any other value = `~/.civet`;
 /// unset or empty = `~/.civet`, unless `scratch` (`CIVET_STATE_DIR` set:
 /// scratch and fixture runs keep their own daemons unless asked).
-/// Refused when the desktop state dir is the daemons' dir: the dev build
+/// An error when the desktop state dir is the daemons' dir: the dev build
 /// would then use the installed app's client id (and take over its
-/// connections) and write its prefs.
+/// connections) and write its prefs. The app then does not start at all
+/// (falling back to its own daemons on that dir would be the same takeover).
 pub fn shared_daemons_from(
     debug: bool,
     value: Option<&std::ffi::OsStr>,

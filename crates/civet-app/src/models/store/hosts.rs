@@ -202,6 +202,12 @@ impl Store {
     /// `requestRestartDaemon`: asks, then restarts the host's daemon on
     /// this app's version (its panes close).
     pub fn request_restart_daemon(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        if !self.hosts.contains_key(host_id) {
+            return;
+        }
+        if self.refuse_restart(&self.host_label(host_id), cx) {
+            return;
+        }
         let Some(h) = self.hosts.get(host_id) else {
             return;
         };
@@ -235,9 +241,24 @@ impl Store {
         self.layout.update(cx, |l, cx| l.set_confirm(Some(req), cx));
     }
 
+    /// A dev build sharing the installed app's daemons never restarts them:
+    /// says so (no confirm, and the host's state is left as it is, since its
+    /// session is untouched). Returns whether it refused.
+    fn refuse_restart(&mut self, label: &str, cx: &mut Context<Self>) -> bool {
+        let Some(why) = self.client.hosts.refuses_replace() else {
+            return false;
+        };
+        self.toaster
+            .error(cx, format!("Not restarting the daemon on {label}"), &why);
+        true
+    }
+
     /// `restartDaemon`.
     pub fn restart_daemon(&mut self, host_id: &str, cx: &mut Context<Self>) -> Task<()> {
         let label = self.host_label(host_id);
+        if self.refuse_restart(&label, cx) {
+            return Task::ready(());
+        }
         let h = host_id.to_owned();
         let connect = self
             .client

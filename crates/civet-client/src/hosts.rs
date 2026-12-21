@@ -346,8 +346,14 @@ impl HostManager {
     /// its daemon on this client's version even though it has live panes
     /// (they are closed). Used for [`HostSummary::upgrade`] and for an
     /// incompatible busy daemon (`daemonBusy`).
+    /// Why `restart_daemon` would be refused (an attach-only connector), so
+    /// a UI can say so before it touches the host's state.
+    pub fn refuses_replace(&self) -> Option<&'static str> {
+        self.inner.connector.refuses_replace()
+    }
+
     pub async fn restart_daemon(&self, host_id: &str) -> Result<HostSummary, CmdError> {
-        if let Some(why) = self.inner.connector.refuses_replace() {
+        if let Some(why) = self.refuses_replace() {
             return Err(CmdError::bootstrap(why));
         }
         let (target, choice) = match self.host(host_id) {
@@ -469,8 +475,9 @@ impl HostManager {
     fn install(&self, host: &Arc<Host>, est: Established) {
         let hello = est.session.server_hello();
         *lock(&host.choice) = est.choice;
-        {
+        let instance_changed = {
             let mut st = lock(&host.status);
+            let changed = st.instance_id.is_some_and(|old| old != hello.instance_id);
             st.daemon_version = Some(est.daemon_version.clone());
             st.instance_id = Some(hello.instance_id);
             st.transport = Some(est.transport);
@@ -484,6 +491,12 @@ impl HostManager {
                     "older daemon kept (live panes); restart_daemon upgrades it"
                 );
             }
+            changed
+        };
+        if instance_changed {
+            // Pane ids restart with each daemon instance: none of the old
+            // ones are this manager's on the new daemon.
+            lock(&host.spawned).clear();
         }
         *lock(&host.session) = Some(est.session.clone());
         *lock(&host.pending_events) = Some(est.events);
@@ -672,6 +685,7 @@ impl HostManager {
                 tracing::info!(host = %host.id, resumed, instance_changed, "connection (re)established");
                 lock(&host.status).instance_id = Some(server_hello.instance_id);
                 if instance_changed {
+                    lock(&host.spawned).clear();
                     host.close_all_views();
                 } else if !resumed {
                     // Fresh session: input numbering restarted at 1 and old

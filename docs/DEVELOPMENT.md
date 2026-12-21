@@ -207,12 +207,15 @@ path. Release builds (the installed app) never do any of this.
   installs, starts, upgrades or replaces a daemon, and it never resizes a
   pane it did not spawn. "Restart daemon" is refused (the host stays
   connected), and no upgrade is offered.
-- **No running daemon.** When the installed app has no daemon running on a
-  host (it was never connected there, or the daemon stopped), the dev
-  build's connect fails with "no running civetd to attach to": open the
-  installed Civet and connect the host there, then reconnect, or run with
-  `CIVET_DEV_SHARED_DAEMONS=0`. A stale `daemon.json` whose daemon is gone
-  fails the same way; nothing is started in its place.
+- **No running daemon.** The attach waits up to 10 s for a running daemon
+  (one the installed app is restarting is briefly gone, or still advertises
+  the old one), so the dev build re-attaches across such a restart. After
+  that, with no daemon running on a host (the installed app was never
+  connected there, or the daemon stopped), the connect fails with "no
+  running civetd to attach to": open the installed Civet and connect the
+  host there, then reconnect, or run with `CIVET_DEV_SHARED_DAEMONS=0`. A
+  stale `daemon.json` whose daemon is gone fails the same way; nothing is
+  started in its place.
 - **Version skew** within the protocol is allowed: requests newer than the
   daemon are gated by their `*_MIN_DAEMON_VERSION` as for any older
   daemon, and the connect notes the difference. A daemon of another
@@ -230,7 +233,8 @@ path. Release builds (the installed app) never do any of this.
   id in both apps.
 - **Its own desktop state.** Other prefs, saved hosts, client id and logs
   stay in `~/.civet-dev`, so the daemons see a second client next to the
-  installed app. A desktop state dir equal to the daemons' dir is refused.
+  installed app. A desktop state dir equal to the daemons' dir is refused:
+  the app exits at start rather than run as the installed app's client.
 - **Everything you do in it is real.** Attach-only covers daemon lifecycle
   and pane sizes only: typing into a pane, sending prompts, closing a tab
   (which kills its pane), starting or stopping agents, and creating or

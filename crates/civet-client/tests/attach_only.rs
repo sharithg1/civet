@@ -52,12 +52,38 @@ fn attach_connector(state_dir: &Path) -> SshConnector {
 }
 
 fn manager(state_dir: &Path, cfg: ManagerConfig, ui: Arc<StepsUi>) -> HostManager {
-    HostManager::new(
-        cfg,
-        ui,
-        Arc::new(attach_connector(state_dir)),
-        tokio::runtime::Handle::current(),
-    )
+    manager_over(attach_connector(state_dir), cfg, ui)
+}
+
+fn manager_over(c: SshConnector, cfg: ManagerConfig, ui: Arc<StepsUi>) -> HostManager {
+    HostManager::new(cfg, ui, Arc::new(c), tokio::runtime::Handle::current())
+}
+
+/// Starts a daemon in `dir` again after a shutdown (its lock can look held
+/// for a moment, as in `tests/hosts.rs`).
+async fn start_again(dir: &Path) -> Daemon {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match Daemon::start(daemon_opts(dir)).await {
+            Ok(d) => return d,
+            Err(e) if std::time::Instant::now() < deadline => {
+                let _ = e;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(e) => panic!("restarting civetd: {e:?}"),
+        }
+    }
+}
+
+async fn eventually<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn dev_config() -> ManagerConfig {
@@ -208,14 +234,19 @@ async fn without_a_running_daemon_it_fails_and_starts_none() {
         .tempdir_in("/tmp")
         .unwrap();
 
-    // No state dir at all: an error, and nothing is created.
+    // No state dir at all: an error once the wait is over, and nothing is
+    // created.
     let missing = dir.path().join("state");
-    let dev = manager(&missing, dev_config(), Arc::default());
+    let mut c = attach_connector(&missing);
+    c.attach_wait = Duration::from_millis(300);
+    let dev = manager_over(c, dev_config(), Arc::default());
+    let started = std::time::Instant::now();
     let err = dev
         .connect_host(HostTarget::Local, TransportChoice::Auto)
         .await
         .unwrap_err();
     assert!(err.message.contains("no running civetd"), "{err:?}");
+    assert!(started.elapsed() >= Duration::from_millis(300), "it waited");
     assert!(!missing.exists(), "no state dir was created");
 
     // A daemon.json left by a daemon that is gone: the attach fails, and
@@ -226,7 +257,9 @@ async fn without_a_running_daemon_it_fails_and_starts_none() {
     daemon.shutdown("test").await;
     std::fs::write(stale.join("daemon.json"), &line).unwrap();
     let before = entries(&stale);
-    let dev = manager(&stale, dev_config(), Arc::default());
+    let mut c = attach_connector(&stale);
+    c.attach_wait = Duration::from_millis(300);
+    let dev = manager_over(c, dev_config(), Arc::default());
     let err = dev
         .connect_host(HostTarget::Local, TransportChoice::Ssh)
         .await
@@ -240,4 +273,64 @@ async fn without_a_running_daemon_it_fails_and_starts_none() {
         std::fs::read_to_string(stale.join("daemon.json")).unwrap(),
         line
     );
+}
+
+/// The installed app restarts its daemon: the dev build waits for the new
+/// one and re-attaches (a failed re-bootstrap would be final), and what it
+/// spawned on the old daemon is no longer its own: pane ids restart with
+/// each daemon, so the installed app's new pane with a reused id is never
+/// resized by the dev build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_daemon_is_reattached_and_old_pane_ownership_dropped() {
+    let dir = tempfile::Builder::new()
+        .prefix("cvr")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let state = dir.path().to_path_buf();
+    let daemon = Daemon::start(daemon_opts(&state)).await.unwrap();
+    let dev = manager(&state, dev_config(), Arc::default());
+    let s0 = dev
+        .connect_host(HostTarget::Local, TransportChoice::Auto)
+        .await
+        .unwrap();
+    let mine = dev.spawn_pane("local", cat_pane()).await.unwrap();
+
+    // The installed app restarts its daemon (stop, then start).
+    daemon.shutdown("restart").await;
+    let daemon = start_again(&state).await;
+    let s1 = eventually("the dev build re-attaches", async || {
+        dev.list_hosts().into_iter().find(|h| {
+            h.host_id == "local"
+                && h.state == civet_client::events::HostState::Connected
+                && h.instance_id.is_some()
+                && h.instance_id != s0.instance_id
+        })
+    })
+    .await;
+    assert_ne!(s1.instance_id, s0.instance_id);
+
+    // The installed app's first pane on the new daemon reuses the id.
+    let installed = manager(&state, ManagerConfig::default(), Arc::default());
+    installed
+        .connect_host(HostTarget::Local, TransportChoice::Auto)
+        .await
+        .unwrap();
+    let theirs = installed.spawn_pane("local", cat_pane()).await.unwrap();
+    assert_eq!(theirs.id, mine.id, "the id this test is about");
+
+    let resized = eventually("the dev build lists the new pane", async || {
+        let ok = dev
+            .resize_pane("local", theirs.id, TermSize::new(120, 40))
+            .await
+            .is_ok();
+        ok.then_some(())
+    })
+    .await;
+    let () = resized;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(size_of(&installed, theirs.id).await, TermSize::new(80, 24));
+
+    dev.shutdown().await;
+    installed.shutdown().await;
+    daemon.shutdown("test done").await;
 }

@@ -113,7 +113,16 @@ pub fn run() {
     let state_dir = client::state_dir();
     init_logging(&state_dir);
     tracing::info!(version = VERSION, state_dir = %state_dir.display(), "civet-app starting");
-    let shared = client::shared_daemons(&state_dir);
+    let shared = match client::shared_daemons(&state_dir) {
+        Ok(shared) => shared,
+        Err(why) => {
+            // Never fall back to the normal connector on that dir: it would
+            // run as the installed app's client, with its prefs.
+            tracing::error!("{}: {why}; not starting", client::SHARED_DAEMONS_ENV);
+            eprintln!("civet-app: {}: {why}", client::SHARED_DAEMONS_ENV);
+            std::process::exit(2);
+        }
+    };
     if let Some(s) = &shared {
         tracing::warn!(
             local = %s.local_state_dir.display(),
