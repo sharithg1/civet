@@ -32,6 +32,7 @@ pub mod local_storage;
 pub mod ports;
 pub mod prefs;
 pub mod saved_hosts;
+pub mod shared_prefs;
 pub mod store;
 pub mod toasts;
 pub mod updates;

@@ -15,9 +15,10 @@ use civet_transport::{
 };
 use civetd::bootstrap::{
     BUNDLED_DIST_DIR, BinarySource, BootstrapError, BootstrapOptions, BootstrapStep, Bootstrapped,
-    SshTarget, bootstrap_local_with, bootstrap_ssh, check_binary, open_local_tunnel,
+    SshTarget, attach_ssh, bootstrap_local_with, bootstrap_ssh, check_binary, open_local_tunnel,
     open_ssh_tunnel, sibling_civetd,
 };
+use civetd::paths::StatePaths;
 use futures::future::BoxFuture;
 
 use crate::error::CmdError;
@@ -51,6 +52,12 @@ pub struct SshConnector {
     /// this version is found for a remote, `scripts/build-remote.sh` builds
     /// one there and the bootstrap is retried. None = never build.
     pub dev_workspace: Option<PathBuf>,
+    /// Attach only to a daemon that is already running (dev builds sharing
+    /// the installed app's daemons, `CIVET_DEV_SHARED_DAEMONS`): read its
+    /// `daemon.json` (locally, or with one read-only ssh call) and dial it.
+    /// Never bootstraps, uploads, starts, upgrades or replaces a daemon, so
+    /// `restart_daemon` (`replace`) is refused and no upgrade is offered.
+    pub attach_only: bool,
 }
 
 impl SshConnector {
@@ -63,6 +70,7 @@ impl SshConnector {
             remote_state_dir: None,
             bundled_dist: resource_dir.map(|d| d.join(BUNDLED_DIST_DIR)),
             dev_workspace: None,
+            attach_only: false,
         }
     }
 
@@ -174,8 +182,45 @@ fn bootstrap_err(e: BootstrapError) -> CmdError {
             "the running civetd is incompatible with this app and has live panes; \
              restart the daemon to upgrade it (closes its panes)",
         ),
+        BootstrapError::NoRunningDaemon(_) => {
+            CmdError::bootstrap(format!("{e}; {ATTACH_ONLY_HINT}"))
+        }
         other => CmdError::bootstrap(other.to_string()),
     }
+}
+
+/// Why an attach-only connector refuses `replace` (`restart_daemon`).
+pub const ATTACH_ONLY_NO_RESTART: &str = "this dev build shares the installed Civet's daemons and \
+     never restarts them (that would close their panes); restart the daemon from the installed \
+     Civet, or run the dev build with CIVET_DEV_SHARED_DAEMONS=0 for its own daemons";
+
+/// What to do when an attach finds no running daemon.
+pub const ATTACH_ONLY_HINT: &str = "attach-only never starts a daemon: open the installed Civet \
+     and connect this host there, or run the dev build with CIVET_DEV_SHARED_DAEMONS=0 for its \
+     own daemons";
+
+/// Checks a daemon found by an attach: its protocol must be one this build
+/// speaks (an incompatible one is left alone, never replaced). A different
+/// daemon version is fine: requests newer than the daemon are gated by
+/// their `*_MIN_DAEMON_VERSION` as for any older daemon. Returns a note
+/// for the progress line when the versions differ.
+pub fn check_attached(info: &civet_proto::BootstrapInfo) -> Result<Option<String>, CmdError> {
+    if !civet_proto::is_compatible(info.proto_version) {
+        return Err(CmdError::bootstrap(format!(
+            "the running civetd {} speaks protocol {}, which this build ({}) does not; \
+             attach-only never replaces it",
+            info.daemon_version,
+            info.proto_version,
+            civetd::VERSION
+        )));
+    }
+    Ok((info.daemon_version != civetd::VERSION).then(|| {
+        format!(
+            "attached to civetd {} (this build is {}); left as it is",
+            info.daemon_version,
+            civetd::VERSION
+        )
+    }))
 }
 
 fn io_err(e: BootstrapError) -> std::io::Error {
@@ -302,6 +347,102 @@ pub async fn dial(
 }
 
 impl SshConnector {
+    /// Attach-only, SSH: [`attach_ssh`] (one read-only ssh call), then dial
+    /// with the running daemon's own binary for the stdio tunnel.
+    async fn attach_remote(
+        &self,
+        target: SshTarget,
+        choice: TransportChoice,
+        progress: Progress,
+    ) -> Result<Established, CmdError> {
+        let mut opts = BootstrapOptions::new(target);
+        opts.remote_state_dir = self.remote_state_dir.clone();
+        let p = progress.clone();
+        let on_step = move |s| p(step(s), None);
+        let b = attach_ssh(&opts, &on_step).await.map_err(bootstrap_err)?;
+        self.dial_attached(b, choice, progress, move |remote_binary| {
+            Arc::new(StreamDialer {
+                factory: move || {
+                    let opts = opts.clone();
+                    let remote_binary = remote_binary.clone();
+                    async move { open_ssh_tunnel(&opts, &remote_binary).await.map_err(io_err) }
+                },
+            })
+        })
+        .await
+    }
+
+    /// Attach-only, this Mac: the `daemon.json` of `local_state_dir` (default
+    /// `~/.civet`); the stream link is its unix socket (what `civetd
+    /// stdio-tunnel` relays to), so no `civetd` binary runs at all.
+    async fn attach_local(
+        &self,
+        choice: TransportChoice,
+        progress: Progress,
+    ) -> Result<Established, CmdError> {
+        let dir = self
+            .local_state_dir
+            .clone()
+            .unwrap_or_else(civetd::paths::default_state_dir);
+        let paths = StatePaths::new(&dir);
+        progress(ProgressStep::Probe, Some(dir.display().to_string()));
+        let info = std::fs::read_to_string(paths.daemon_json())
+            .ok()
+            .and_then(|s| civet_proto::BootstrapInfo::from_json_line(&s).ok())
+            .ok_or_else(|| {
+                bootstrap_err(BootstrapError::NoRunningDaemon(format!(
+                    "{}: no daemon.json (is the installed Civet running?)",
+                    dir.display()
+                )))
+            })?;
+        let b = Bootstrapped {
+            dial_addr: std::net::SocketAddr::from(([127, 0, 0, 1], info.udp_port)),
+            info,
+            remote_binary: String::new(),
+            installed: false,
+        };
+        let sock = paths.socket();
+        self.dial_attached(b, choice, progress, move |_| {
+            Arc::new(StreamDialer {
+                factory: move || tokio::net::UnixStream::connect(sock.clone()),
+            })
+        })
+        .await
+    }
+
+    /// Dial a daemon found by an attach: never with an upgrade offer.
+    async fn dial_attached(
+        &self,
+        b: Bootstrapped,
+        choice: TransportChoice,
+        progress: Progress,
+        tunnel: impl FnOnce(String) -> Arc<dyn Dialer>,
+    ) -> Result<Established, CmdError> {
+        if let Some(note) = check_attached(&b.info)? {
+            tracing::warn!("{note}");
+            progress(ProgressStep::Probe, Some(note));
+        }
+        dial(
+            session_config(b.info.session_key.clone(), self.client_id),
+            choice,
+            Some((b.dial_addr, b.info.cert_fingerprint)),
+            tunnel(b.remote_binary),
+            b.info.daemon_version.clone(),
+            None,
+            &progress,
+        )
+        .await
+        .map_err(|e| {
+            CmdError::new(
+                e.code,
+                format!(
+                    "{} (attaching to the running civetd {}; if it has stopped, {ATTACH_ONLY_HINT})",
+                    e.message, b.info.pid
+                ),
+            )
+        })
+    }
+
     async fn connect_ssh(
         &self,
         target: SshTarget,
@@ -413,6 +554,26 @@ impl Connector for SshConnector {
         progress: Progress,
     ) -> BoxFuture<'a, Result<Established, CmdError>> {
         Box::pin(async move {
+            if self.attach_only {
+                if replace {
+                    return Err(CmdError::bootstrap(ATTACH_ONLY_NO_RESTART));
+                }
+                return match target {
+                    HostTarget::Ssh {
+                        destination,
+                        port,
+                        extra_args,
+                    } => {
+                        let t = SshTarget {
+                            destination: destination.trim().to_string(),
+                            port: *port,
+                            extra_args: extra_args.clone(),
+                        };
+                        self.attach_remote(t, choice, progress).await
+                    }
+                    HostTarget::Local => self.attach_local(choice, progress).await,
+                };
+            }
             match target {
                 HostTarget::Ssh {
                     destination,
@@ -430,11 +591,58 @@ impl Connector for SshConnector {
             }
         })
     }
+
+    fn refuses_replace(&self) -> Option<&'static str> {
+        self.attach_only.then_some(ATTACH_ONLY_NO_RESTART)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn info(version: &str, proto: u32) -> civet_proto::BootstrapInfo {
+        civet_proto::BootstrapInfo::from_json_line(&format!(
+            "{{\"civet_bootstrap\":1,\"daemon_version\":\"{version}\",\"proto_version\":{proto},\
+             \"udp_port\":60001,\"session_key\":\"{k}\",\"cert_fingerprint\":\"{k}\",\"pid\":1}}",
+            k = "ab".repeat(32)
+        ))
+        .unwrap()
+    }
+
+    /// An attach takes any daemon of a protocol this build speaks (noting a
+    /// different version) and refuses, never replaces, any other.
+    #[test]
+    fn attached_daemon_checks() {
+        let proto = civet_proto::PROTOCOL_VERSION;
+        assert_eq!(check_attached(&info(civetd::VERSION, proto)).unwrap(), None);
+        let note = check_attached(&info("0.0.1", proto)).unwrap().unwrap();
+        assert!(
+            note.contains("civetd 0.0.1") && note.contains(civetd::VERSION),
+            "{note}"
+        );
+        let err = check_attached(&info(civetd::VERSION, proto + 1)).unwrap_err();
+        assert!(err.message.contains("never replaces"), "{}", err.message);
+    }
+
+    /// Attach-only refuses `replace` up front, and a normal connector never.
+    #[test]
+    fn attach_only_refuses_replace() {
+        use crate::hosts::Connector as _;
+        let mut c = SshConnector::new(ClientId::generate().unwrap(), None);
+        assert_eq!(c.refuses_replace(), None);
+        c.attach_only = true;
+        assert_eq!(c.refuses_replace(), Some(ATTACH_ONLY_NO_RESTART));
+        let err = futures::executor::block_on(c.connect(
+            &HostTarget::Local,
+            TransportChoice::Auto,
+            true,
+            Arc::new(|_, _| {}),
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(err.message, ATTACH_ONLY_NO_RESTART);
+    }
 
     #[test]
     fn busy_daemon_maps_to_daemon_busy() {

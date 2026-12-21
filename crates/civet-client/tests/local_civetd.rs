@@ -94,6 +94,7 @@ async fn local_mode_quic_then_stdio_tunnel() {
         remote_state_dir: None,
         bundled_dist: None,
         dev_workspace: None,
+        attach_only: false,
     });
     let mgr = HostManager::new(
         ManagerConfig::default(),

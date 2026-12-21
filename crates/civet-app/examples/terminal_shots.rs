@@ -398,7 +398,7 @@ mod shots {
                 civet_app::app::init(cx);
                 cx.set_activation_policy(ActivationPolicy::Accessory);
                 let state_dir = client::state_dir();
-                let connector = Arc::new(Client::ssh_connector(&state_dir, None));
+                let connector = Arc::new(Client::ssh_connector(&state_dir, None, None));
                 let (client, _events) = Client::new(handle.clone(), connector, Default::default());
                 cx.spawn(async move |cx| {
                     for shot in SHOTS {

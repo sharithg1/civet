@@ -301,6 +301,10 @@ pub enum BootstrapError {
     /// login user.
     #[error("unsafe remote state directory: {0}")]
     UnsafeRemoteDir(String),
+    /// [`attach_ssh`] found no running daemon to attach to (it never starts
+    /// one).
+    #[error("no running civetd to attach to in {0}")]
+    NoRunningDaemon(String),
     /// A remote path contains characters the remote login shell could
     /// misinterpret (`!`, `\`, quotes, control characters).
     #[error("unsupported remote path {0:?}: it must not contain ! \\ ' \" ` or control characters")]
@@ -854,15 +858,100 @@ pub async fn bootstrap_ssh(
 }
 
 fn absolute_remote_binary(opts: &BootstrapOptions, home: &str) -> String {
-    let state = match opts.remote_state_dir.as_deref() {
+    format!(
+        "{}/bin/civetd-{}",
+        absolute_remote_state(opts, home),
+        crate::VERSION
+    )
+}
+
+/// The remote state dir with `~` expanded against the remote `$HOME`.
+fn absolute_remote_state(opts: &BootstrapOptions, home: &str) -> String {
+    match opts.remote_state_dir.as_deref() {
         None => format!("{home}/.civet"),
         Some("~") => home.to_string(),
         Some(d) => match d.strip_prefix("~/") {
             Some(rest) => format!("{home}/{rest}"),
             None => d.to_string(),
         },
+    }
+}
+
+/// The attach script: read-only. Prints `$HOME`, then, if the state dir is
+/// owned by the login user and not a symlink, its `daemon.json` (also owned,
+/// not a symlink) and `CIVET_ALIVE=1` when the pid it names is running.
+/// It never uploads, starts, stops or replaces anything.
+fn attach_script(opts: &BootstrapOptions) -> Result<String, BootstrapError> {
+    Ok(format!(
+        "echo \"CIVET_HOME=$HOME\"; {ok}S={state}; J=\"$S/daemon.json\"; \
+         if ok \"$S\" && [ -f \"$J\" ] && [ ! -L \"$J\" ] && [ -O \"$J\" ]; then \
+         cat \"$J\"; echo; \
+         P=$(sed -n 's/.*\"pid\":\\([0-9][0-9]*\\).*/\\1/p' \"$J\"); \
+         if [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null; then echo CIVET_ALIVE=1; fi; fi",
+        ok = SH_DIR_OK,
+        state = opts.state_expr()?,
+    ))
+}
+
+/// The running daemon in an attach script's output: its `daemon.json`
+/// line, provided its pid is alive and its version is a plain version
+/// string (it names the remote binary the stdio tunnel runs).
+pub fn attach_info(stdout: &str) -> Result<BootstrapInfo, String> {
+    let info = BootstrapInfo::find_in_output(stdout)
+        .map_err(|_| "no daemon.json (is the installed Civet connected to it?)".to_owned())?;
+    if !stdout.lines().any(|l| l.trim_end() == "CIVET_ALIVE=1") {
+        return Err(format!(
+            "daemon.json names pid {}, which is not running",
+            info.pid
+        ));
+    }
+    let plain = |v: &str| {
+        !v.is_empty()
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
     };
-    format!("{state}/bin/civetd-{}", crate::VERSION)
+    if !plain(&info.daemon_version) {
+        return Err(format!(
+            "unexpected daemon version {:?}",
+            info.daemon_version
+        ));
+    }
+    Ok(info)
+}
+
+/// Attach to the daemon already running on the remote (its
+/// `daemon.json`), the way a dev build shares the installed app's daemons:
+/// one read-only ssh call ([`attach_script`]) instead of [`bootstrap_ssh`]'s
+/// probe / upload / start. Nothing is installed, started, upgraded or
+/// replaced; with no live daemon it fails with
+/// [`BootstrapError::NoRunningDaemon`]. The stdio tunnel runs the running
+/// daemon's own `bin/civetd-<its version>`.
+pub async fn attach_ssh(
+    opts: &BootstrapOptions,
+    progress: &(dyn Fn(BootstrapStep) + Send + Sync),
+) -> Result<Bootstrapped, BootstrapError> {
+    progress(BootstrapStep::Probe);
+    let out = run_ssh(opts, &attach_script(opts)?, None, "ssh attach").await?;
+    let Some(home) = parse_probe(&out.stdout).home.filter(|h| !h.is_empty()) else {
+        return Err(BootstrapError::Ssh {
+            code: out.code,
+            stderr: hint(&out.stderr),
+        });
+    };
+    let state = absolute_remote_state(opts, &home);
+    let info = attach_info(&out.stdout)
+        .map_err(|why| BootstrapError::NoRunningDaemon(format!("{state}: {why}")))?;
+    let remote_binary = format!("{state}/bin/civetd-{}", info.daemon_version);
+    check_remote_path(&remote_binary)?;
+    progress(BootstrapStep::Resolve);
+    let host = ssh_hostname(opts).await?;
+    let dial_addr = resolve(&host, info.udp_port).await?;
+    Ok(Bootstrapped {
+        info,
+        dial_addr,
+        remote_binary,
+        installed: false,
+    })
 }
 
 /// Locate the binary to upload for `triple` and check it
@@ -1158,6 +1247,115 @@ pub async fn open_local_tunnel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `daemon.json` line for `pid` (the daemon's own format).
+    fn daemon_json(pid: u32, version: &str) -> String {
+        format!(
+            "{{\"civet_bootstrap\":1,\"daemon_version\":\"{version}\",\"proto_version\":1,\
+             \"udp_port\":60001,\"session_key\":\"{key}\",\"cert_fingerprint\":\"{key}\",\
+             \"pid\":{pid},\"reattached\":false,\"available_version\":null,\
+             \"live_panes\":null,\"upgrade_available\":false}}",
+            key = "ab".repeat(32)
+        )
+    }
+
+    /// Runs the attach script for `state` through `sh -c`, as ssh would.
+    fn run_attach(state: &Path) -> String {
+        let mut opts = BootstrapOptions::new(SshTarget::new("h"));
+        opts.remote_state_dir = Some(state.display().to_string());
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "sh -c {}",
+                sh_quote(&attach_script(&opts).unwrap())
+            ))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The attach script only reads: no upload, start, replace, move, link
+    /// or removal, whatever the state dir holds.
+    #[test]
+    fn attach_script_is_read_only() {
+        let mut opts = BootstrapOptions::new(SshTarget::new("h"));
+        opts.replace = true;
+        let s = attach_script(&opts).unwrap();
+        for word in [
+            "bootstrap",
+            "--replace",
+            "serve",
+            "mv ",
+            "ln ",
+            "rm ",
+            "mkdir",
+            "chmod",
+            "cat >",
+            "> \"",
+            "kill -9",
+            "kill -T",
+            "exec",
+        ] {
+            assert!(!s.contains(word), "{word:?} in {s}");
+        }
+        assert!(s.contains("kill -0"), "{s}");
+        assert!(
+            s.contains("\"$HOME\"/.civet"),
+            "the installed app's dir: {s}"
+        );
+    }
+
+    /// Through a real sh: a live daemon is found; a missing `daemon.json`, a
+    /// dead pid, a symlinked state dir or a symlinked `daemon.json` are not.
+    #[test]
+    fn attach_script_finds_only_a_live_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let err = attach_info(&run_attach(&state)).unwrap_err();
+        assert!(err.contains("no daemon.json"), "{err}");
+
+        let live = std::process::id();
+        std::fs::write(state.join("daemon.json"), daemon_json(live, "0.19.0")).unwrap();
+        let out = run_attach(&state);
+        assert!(
+            out.contains(&format!("CIVET_HOME={}", std::env::var("HOME").unwrap())),
+            "{out}"
+        );
+        let info = attach_info(&out).unwrap();
+        assert_eq!((info.pid, info.daemon_version.as_str()), (live, "0.19.0"));
+
+        // A pid that is not running (pids are below 2^22 on Linux and
+        // 99999 on macOS).
+        std::fs::write(state.join("daemon.json"), daemon_json(4_000_000, "0.19.0")).unwrap();
+        let err = attach_info(&run_attach(&state)).unwrap_err();
+        assert!(err.contains("not running"), "{err}");
+
+        std::fs::write(state.join("daemon.json"), daemon_json(live, "0.19.0")).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        assert!(
+            attach_info(&run_attach(&link)).is_err(),
+            "symlinked state dir"
+        );
+
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(state.join("daemon.json"), other.join("daemon.json")).unwrap();
+        assert!(
+            attach_info(&run_attach(&other)).is_err(),
+            "symlinked daemon.json"
+        );
+    }
+
+    /// The version names the tunnel's remote binary, so it must be plain.
+    #[test]
+    fn attach_info_requires_a_plain_version() {
+        let ok = format!("{}\nCIVET_ALIVE=1\n", daemon_json(7, "0.19.0-dev+1"));
+        assert_eq!(attach_info(&ok).unwrap().daemon_version, "0.19.0-dev+1");
+        let bad = format!("{}\nCIVET_ALIVE=1\n", daemon_json(7, "0.19/../x"));
+        assert!(attach_info(&bad).is_err());
+    }
 
     #[test]
     fn triples() {
