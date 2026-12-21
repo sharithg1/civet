@@ -1012,12 +1012,14 @@ impl Sidebar {
             )
     }
 
-    /// A thread's card; `pins`: its place among the pins shown (it drags
-    /// among them).
+    /// A thread's card; `pins`: its place among the pins shown (its menu
+    /// moves it among them), and `drag`: it drags among them too (its
+    /// section is open).
     fn thread_card(
         &self,
         c: &ThreadCard,
         pins: Option<(usize, &[String])>,
+        drag: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = cx.palette().clone();
@@ -1252,7 +1254,7 @@ impl Sidebar {
             .child(head)
             .child(title)
             .child(foot);
-        let card = match pins {
+        let card = match pins.filter(|_| drag) {
             Some(_) => card.on_drag(PinDrag(c.snooze_key.clone()), |_, _, _, cx| {
                 cx.new(|_| Ghost)
             }),
@@ -1270,7 +1272,7 @@ impl Sidebar {
             pr: c.pull.clone(),
             branch: c.linked.then(|| c.branch.clone()),
         })));
-        let Some((i, shown)) = pins else {
+        let Some((i, shown)) = pins.filter(|_| drag) else {
             return card.into_any_element();
         };
         // A pin drags among the pins: a line where it would go.
@@ -1390,9 +1392,10 @@ impl Sidebar {
                 if !open && !c.facts.selected {
                     continue;
                 }
-                // Pins drag among the pins while their section is open.
-                let drag = (group == Group::Pinned && open).then_some((i, pins.as_slice()));
-                out.push(self.thread_card(c, drag, cx));
+                // A pin's menu moves it among the pins; it drags among
+                // them while their section is open.
+                let place = (group == Group::Pinned).then_some((i, pins.as_slice()));
+                out.push(self.thread_card(c, place, open, cx));
             }
         }
         out

@@ -1386,6 +1386,26 @@ fn archiving_the_thread_in_focus_keeps_its_card_under_archived(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn a_pin_shown_under_its_collapsed_heading_keeps_its_pin_menu(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (_view, vcx) = open(cx);
+    for pane in [2, 3] {
+        right_click(vcx, &format!("thread:h:{pane}"));
+        click(vcx, "menu:Pin thread");
+    }
+    click(vcx, "thread:h:3");
+    click(vcx, "threads-section:pinned");
+    assert!(drawn(vcx, "thread:h:3"), "the thread in focus stays");
+    assert!(!drawn(vcx, "thread:h:2"));
+    right_click(vcx, "thread:h:3");
+    assert!(drawn(vcx, "menu:Unpin thread"));
+    assert!(!drawn(vcx, "menu:Pin thread"));
+    click(vcx, "menu:Move up");
+    let (k2, k3) = (key(&state, vcx, 2), key(&state, vcx, 3));
+    vcx.update(|_, cx| assert_eq!(state.prefs.read(cx).get().pinned_threads, [k3, k2]));
+}
+
+#[gpui::test]
 fn the_current_thread_is_never_guessed_from_the_archived_ones(cx: &mut TestAppContext) {
     let state = seeded(cx, true);
     // Worktree a is selected with no thread in focus; its newest thread
