@@ -2,6 +2,7 @@
 //! tested next to their code. No GPUI state, no I/O.
 
 pub mod agent_status;
+pub mod attachments;
 pub mod branch_name;
 pub mod browser;
 pub mod change_selection;

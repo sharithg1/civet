@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 use civet_client::events::{HostState, RepoKind};
 use civet_client::hosts::ManagerConfig;
 use civet_proto::{AgentStatus, ClientId, PaneId, WorktreeId};
-use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    AppContext as _, ClipboardItem, Entity, Image, ImageFormat, Modifiers, TestAppContext,
+    VisualTestContext, px, size,
+};
 
 use super::RootView;
 use super::new_thread::{
@@ -23,6 +26,7 @@ use super::new_thread::{
 };
 use crate::app_state::AppState;
 use crate::client::Client;
+use crate::logic::attachments::{Attachment, AttachmentSource};
 use crate::logic::worktree_view::tests::pane;
 use crate::models::layout::NewWorktreeRequest;
 use crate::models::prefs::{CreateStep, PrefValues, Prefs, StepKind, ThreadProject};
@@ -772,6 +776,30 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
         assert_eq!(s.worktrees_of("local").len(), 2, "no new worktree");
         assert_eq!(s.active_workspace().unwrap().tabs.len(), 2);
     });
+
+    // Attachments: a file on This Mac stays where it is; a pasted image
+    // lands in a temp file on the host.
+    let doc = tmp.path().join("spec.md");
+    std::fs::write(&doc, "the spec\n").unwrap();
+    let files = vec![
+        Attachment::local(1, &doc.display().to_string()),
+        Attachment::bytes(2, "clipboard-1.png".into(), vec![0x89, b'P', b'N', b'G']),
+    ];
+    let up = vcx.update(|_, cx| state.store.read(cx).upload_attachments("local", files));
+    let paths = Rc::new(RefCell::new(None));
+    let pp = paths.clone();
+    vcx.update(|_, cx| {
+        cx.spawn(async move |_| *pp.borrow_mut() = Some(up.await))
+            .detach()
+    });
+    wait_for(vcx, "the upload", |_| paths.borrow().is_some());
+    let paths = paths.borrow_mut().take().unwrap().expect("uploaded");
+    assert_eq!(paths[0], doc.display().to_string());
+    assert!(paths[1].ends_with("/clipboard-1.png"), "{}", paths[1]);
+    assert_eq!(
+        std::fs::read(&paths[1]).unwrap(),
+        vec![0x89, b'P', b'N', b'G']
+    );
     drop(rt);
 }
 
@@ -902,4 +930,133 @@ fn cmd_shift_n_opens_quick_ask_in_the_threads_view_only(cx: &mut TestAppContext)
     draw(vcx);
     assert!(!drawn(vcx, "quick-ask"));
     vcx.update(|_, cx| assert!(root.read(cx).sidebar_view().read(cx).quick_ask().is_none()));
+}
+
+// ── Attachments ─────────────────────────────────────────────────────────
+
+fn attached(c: &Entity<NewThreadView>, vcx: &mut VisualTestContext) -> Vec<String> {
+    vcx.update(|_, cx| {
+        c.read(cx)
+            .attachments()
+            .iter()
+            .map(|a| a.name.clone())
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn files_and_images_attach_show_as_chips_and_come_off(cx: &mut TestAppContext) {
+    let _state = seeded(cx);
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    assert!(drawn(vcx, "nt-attach"), "the paperclip");
+    assert!(!drawn(vcx, "nt-attachments"), "no chips yet");
+
+    // Picked or dropped files (the same file once).
+    vcx.update(|_, cx| {
+        c.update(cx, |c, cx| {
+            c.attach_files(vec!["/Users/me/shot.png".into(), "/tmp/spec.md".into()], cx);
+            c.attach_files(vec!["/tmp/spec.md".into()], cx);
+        })
+    });
+    draw(vcx);
+    assert_eq!(attached(&c, vcx), vec!["shot.png", "spec.md"]);
+    assert!(drawn(vcx, "nt-attachment:shot.png"));
+    assert!(drawn(vcx, "nt-attachment:spec.md"));
+
+    // ⌘V of a screenshot attaches it; text pastes as text.
+    let png = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+    let took =
+        vcx.update(|_, cx| c.update(cx, |c, cx| c.paste(&ClipboardItem::new_image(&png), cx)));
+    assert!(took);
+    let took = vcx.update(|_, cx| {
+        c.update(cx, |c, cx| {
+            c.paste(&ClipboardItem::new_string("hi".into()), cx)
+        })
+    });
+    assert!(!took, "text goes in the task");
+    draw(vcx);
+    let names = attached(&c, vcx);
+    assert_eq!(names.len(), 3);
+    assert!(
+        names[2].starts_with("clipboard-") && names[2].ends_with(".png"),
+        "{names:?}"
+    );
+    vcx.update(|_, cx| {
+        let a = &c.read(cx).attachments()[2];
+        assert!(a.is_image());
+        assert_eq!(a.source, AttachmentSource::Bytes(Arc::new(vec![1, 2, 3])));
+    });
+
+    // × takes one off.
+    click(vcx, "nt-attachment-remove:spec.md");
+    assert!(!drawn(vcx, "nt-attachment:spec.md"));
+    assert_eq!(attached(&c, vcx).len(), 2);
+
+    // A plain terminal gets no task: no paperclip, no chips, no pastes.
+    click(vcx, "nt-config");
+    click(vcx, "nt-agent-seg:Terminal");
+    assert!(!drawn(vcx, "nt-attach"));
+    assert!(!drawn(vcx, "nt-attachments"));
+    let took =
+        vcx.update(|_, cx| c.update(cx, |c, cx| c.paste(&ClipboardItem::new_image(&png), cx)));
+    assert!(!took);
+    // Back to an agent: they are still there.
+    click(vcx, "nt-agent-seg:Claude");
+    assert!(drawn(vcx, "nt-attachment:shot.png"));
+}
+
+#[gpui::test]
+fn a_failed_upload_stops_before_the_worktree_and_keeps_the_files(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let _state = seeded(cx);
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    vcx.simulate_input("Fix the layout");
+    vcx.update(|_, cx| {
+        c.update(cx, |c, cx| {
+            c.attach_bytes("clipboard-1.png".into(), vec![1, 2, 3], cx)
+        })
+    });
+    draw(vcx);
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
+    draw(vcx);
+    assert!(drawn(vcx, "nt-progress"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vcx.update(|_, cx| c.read(cx).is_provisioning()) {
+        assert!(Instant::now() < deadline, "the upload never returned");
+        std::thread::sleep(Duration::from_millis(10));
+        draw(vcx);
+    }
+    vcx.update(|_, cx| {
+        let p = c.read(cx).provision().expect("still showing");
+        let keys: Vec<RowKey> = p.rows.iter().map(|r| r.key).collect();
+        assert_eq!(
+            &keys[..3],
+            &[
+                RowKey::Connect,
+                RowKey::Attachments,
+                RowKey::Stage(CreateStage::Workspace)
+            ]
+        );
+        assert_eq!(p.rows[1].text(), "Upload 1 image");
+        assert!(
+            matches!(p.rows[1].state, Some(StageState::Failed(_))),
+            "{:?}",
+            p.rows[1].state
+        );
+        assert!(p.rows[2].state.is_none(), "no worktree was made");
+        let err = p.error.clone().unwrap();
+        assert!(err.starts_with("Could not upload clipboard-1.png"), "{err}");
+    });
+    assert!(drawn(vcx, "nt-retry"));
+
+    // Back to the draft: the task and its files.
+    click(vcx, "nt-back");
+    assert!(drawn(vcx, "nt-composer"));
+    assert_eq!(prompt_text(&c, vcx), "Fix the layout");
+    assert_eq!(attached(&c, vcx), vec!["clipboard-1.png"]);
+    assert!(drawn(vcx, "nt-attachment:clipboard-1.png"));
 }

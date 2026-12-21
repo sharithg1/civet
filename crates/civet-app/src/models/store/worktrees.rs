@@ -13,6 +13,7 @@ use civet_proto::{
 use gpui::{Context, Task};
 
 use super::{DEFAULT_SPAWN_SIZE, Store, gone, is_folder_repo, is_workspace_repo, ws_key, wt_key};
+use crate::logic::attachments::{Attachment, AttachmentSource};
 use crate::logic::shell_words::{agent_of, parse_command};
 use crate::logic::threads::{ThreadKind, ask_args, thread_key};
 use crate::logic::working_set::Section;
@@ -428,6 +429,50 @@ impl Store {
                 }
                 Err(e) => s.toaster.error(cx, "Could not start the agent", &e),
             });
+        })
+    }
+
+    /// Makes a new thread's attachments usable on `host_id`
+    /// (`logic::attachments`): a file on This Mac is used where it is, as
+    /// a pane's drop does; anything else is uploaded into a fresh temp
+    /// directory on the host. Their paths there, in order; the first one
+    /// that fails stops it ("<name>: <why>").
+    pub fn upload_attachments(
+        &self,
+        host_id: &str,
+        files: Vec<Attachment>,
+    ) -> impl std::future::Future<Output = Result<Vec<String>, CmdError>> + 'static + use<> {
+        let host = host_id.to_owned();
+        self.client.call(move |h| async move {
+            let mut out = Vec::with_capacity(files.len());
+            for f in files {
+                let r = match f.source {
+                    AttachmentSource::Local(path) => h
+                        .prepare_file_drop(&host, vec![path.clone()])
+                        .await
+                        .and_then(|v| {
+                            let d = v.into_iter().next();
+                            d.as_ref().and_then(|d| d.path.clone()).ok_or_else(|| {
+                                CmdError::new(
+                                    "io",
+                                    d.and_then(|d| d.error)
+                                        .unwrap_or_else(|| format!("could not read {path}")),
+                                )
+                            })
+                        }),
+                    AttachmentSource::Bytes(data) => {
+                        h.upload_file(&host, f.name.clone(), data.to_vec()).await
+                    }
+                };
+                match r {
+                    Ok(p) => out.push(p),
+                    Err(e) if e.message.starts_with(&f.name) => return Err(e),
+                    Err(e) => {
+                        return Err(CmdError::new(e.code, format!("{}: {}", f.name, e.message)));
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 
