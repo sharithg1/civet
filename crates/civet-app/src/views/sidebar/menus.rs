@@ -13,7 +13,7 @@ use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
 use super::stubs::{self, UpdateMode, WorktreeLifecycle};
 use crate::app_state::AppState;
-use crate::logic::threads::Snooze;
+use crate::logic::threads::{Snooze, ThreadKind};
 use crate::logic::worktree_view::{ClearedLabel, now_ms};
 use crate::models::floating::has_floating_workspaces;
 use crate::models::layout::{AddProjectRequest, WorktreeRef};
@@ -89,6 +89,12 @@ pub enum MenuAction {
         /// `logic::threads::thread_key`.
         key: String,
         snooze: Option<Snooze>,
+    },
+    /// "Mark as Ask" / "Mark as Task": a thread's kind (by
+    /// `logic::threads::thread_key`; a Task is the default, not stored).
+    SetThreadKind {
+        key: String,
+        kind: ThreadKind,
     },
     /// Closes a thread's pane (asking first while its agent works).
     DeleteThread {
@@ -441,13 +447,14 @@ pub struct ThreadMenuCtx {
     /// Its `logic::threads::thread_key`.
     pub snooze_key: String,
     pub snoozed: bool,
+    pub kind: ThreadKind,
     pub pr: Option<PullRequestInfo>,
     /// Its own worktree's branch (None: the main checkout or a folder).
     pub branch: Option<String>,
 }
 
-/// A thread card's right-click menu: snooze (or wake), its PR and branch,
-/// then delete the thread, or its whole worktree.
+/// A thread card's right-click menu: snooze (or wake), its kind (Ask /
+/// Task), its PR and branch, then delete the thread, or its whole worktree.
 pub fn thread_menu(c: &ThreadMenuCtx) -> Vec<MenuEntry> {
     let (h, pane) = (c.host_id.clone(), c.pane);
     let mut m = Vec::new();
@@ -472,6 +479,22 @@ pub fn thread_menu(c: &ThreadMenuCtx) -> Vec<MenuEntry> {
             ));
         }
     }
+    let (label, kind) = match c.kind {
+        ThreadKind::Task => ("Mark as Ask", ThreadKind::Ask),
+        ThreadKind::Ask => ("Mark as Task", ThreadKind::Task),
+    };
+    m.push(MenuEntry::Separator);
+    m.push(item(
+        label,
+        Some(match kind {
+            ThreadKind::Ask => IconName::MessageCircleQuestionMark,
+            ThreadKind::Task => IconName::SquarePen,
+        }),
+        MenuAction::SetThreadKind {
+            key: c.snooze_key.clone(),
+            kind,
+        },
+    ));
     if c.pr.is_some() || c.branch.is_some() {
         m.push(MenuEntry::Separator);
     }
@@ -588,6 +611,16 @@ pub fn run(action: &MenuAction, cx: &mut App) {
                 })
             });
         }
+        MenuAction::SetThreadKind { key, kind } => state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| match kind {
+                ThreadKind::Task => {
+                    v.thread_kinds.remove(&key);
+                }
+                ThreadKind::Ask => {
+                    v.thread_kinds.insert(key, kind);
+                }
+            })
+        }),
         MenuAction::DeleteThread { host_id, pane } => {
             store.update(cx, |s, cx| s.close_panes(&host_id, vec![pane], cx))
         }

@@ -52,6 +52,8 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     Layers,
     ListEnd,
     Lock,
+    // The threads view's Ask marker and Quick Ask.
+    MessageCircleQuestionMark,
     // kit's colour theme picker (its header).
     Palette,
     // The sidebar project menu's Unpin.

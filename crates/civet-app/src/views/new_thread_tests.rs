@@ -774,3 +774,132 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
     });
     drop(rt);
 }
+
+// ── Sharing a checkout, Quick Ask ───────────────────────────────────────
+
+/// Makes thread `pane` (host h) an Ask.
+fn mark_ask(state: &AppState, vcx: &mut VisualTestContext, pane: u64) {
+    vcx.update(|_, cx| {
+        let started = state
+            .store
+            .read(cx)
+            .pane("h", PaneId(pane))
+            .unwrap()
+            .created_at_ms;
+        let k = crate::logic::threads::thread_key("h", PaneId(pane), started);
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.thread_kinds
+                    .insert(k, crate::logic::threads::ThreadKind::Ask);
+            })
+        });
+    });
+    draw(vcx);
+}
+
+#[gpui::test]
+fn a_second_task_in_a_busy_checkout_warns_first(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    // A new worktree shares nothing.
+    assert!(!drawn(vcx, "nt-shared"));
+    // Worktree a has Task 1 working: warned, and the start waits.
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_existing("a", cx)));
+    draw(vcx);
+    assert!(drawn(vcx, "nt-shared"));
+    vcx.update(|_, cx| {
+        let v = c.read(cx);
+        assert_eq!(v.shared_checkout(cx), Some(("a".into(), "Task 1".into())));
+        assert_eq!(
+            v.blocker(cx).as_deref(),
+            Some("A thread is already working in a")
+        );
+    });
+    vcx.simulate_keystrokes("cmd-enter");
+    draw(vcx);
+    vcx.update(|_, cx| assert!(!c.read(cx).is_provisioning(), "⌘↩ waits too"));
+    // b is quiet.
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_existing("b", cx)));
+    draw(vcx);
+    assert!(!drawn(vcx, "nt-shared"));
+    // The main checkout with a waiting Task in it.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            let mut p = pane(2);
+            p.info.worktree = Some(WorktreeId("main".into()));
+            p.info.agent = Some("codex".into());
+            p.info.title = "Refactor".into();
+            p.info.status = AgentStatus::NeedsInput;
+            s.panes.entry("h".into()).or_default().insert(PaneId(2), p);
+            cx.notify();
+        });
+        c.update(cx, |c, cx| c.set_destination(Destination::Main, cx));
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "nt-shared"));
+    vcx.update(|_, cx| {
+        assert_eq!(
+            c.read(cx).blocker(cx).as_deref(),
+            Some("A thread is already working in the main checkout")
+        );
+    });
+    // An Ask is read-only: it neither warns nor counts.
+    mark_ask(&state, vcx, 2);
+    assert!(!drawn(vcx, "nt-shared"));
+    vcx.update(|_, cx| assert_eq!(c.read(cx).blocker(cx), None));
+    // Back to a: Start anyway goes ahead.
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_existing("a", cx)));
+    draw(vcx);
+    click(vcx, "nt-share-anyway");
+    vcx.update(|_, cx| {
+        let v = c.read(cx);
+        let prov = v.provision().expect("started");
+        assert_eq!(prov.params().reuse.as_deref(), Some("a"));
+    });
+}
+
+#[gpui::test]
+fn cmd_shift_n_opens_quick_ask_in_the_threads_view_only(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    let (root, vcx) = open_root(cx);
+    vcx.update(|_, cx| {
+        state
+            .layout
+            .update(cx, |l, cx| l.set_sidebar_open(false, cx))
+    });
+    draw(vcx);
+    vcx.dispatch_action(crate::actions::QuickAsk);
+    draw(vcx);
+    assert!(drawn(vcx, "quick-ask"), "the sidebar opens for it");
+    vcx.update(|_, cx| {
+        assert!(state.layout.read(cx).sidebar_open);
+        let sidebar = root.read(cx).sidebar_view().read(cx);
+        let q = sidebar.quick_ask().expect("open");
+        // The current pane's project (worktree a is r's).
+        assert_eq!((q.host_id.as_str(), q.repo.as_str()), ("h", "r"));
+    });
+    // The question field has the focus.
+    vcx.simulate_input("Why");
+    vcx.update(|_, cx| {
+        let sidebar = root.read(cx).sidebar_view().read(cx);
+        assert_eq!(sidebar.quick_ask().unwrap().input.read(cx).value(), "Why");
+    });
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(!drawn(vcx, "quick-ask"));
+    // The classic sidebar: nothing.
+    vcx.update(|_, cx| {
+        state
+            .prefs
+            .update(cx, |p, cx| p.update(cx, |v| v.threads_sidebar = false))
+    });
+    draw(vcx);
+    vcx.dispatch_action(crate::actions::QuickAsk);
+    draw(vcx);
+    assert!(!drawn(vcx, "quick-ask"));
+    vcx.update(|_, cx| assert!(root.read(cx).sidebar_view().read(cx).quick_ask().is_none()));
+}
