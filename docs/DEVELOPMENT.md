@@ -183,8 +183,67 @@ CIVET_STATE_DIR=$S/state CIVET_WEBKIT_DIR=$S/webkit CIVET_DEV_BACKGROUND=1 \
 | `CIVET_NO_UPDATE_CHECK=1` | | No periodic update checks (debug builds never run them; their manual check needs `CIVET_UPDATE_ENDPOINT`). |
 | `CIVET_LOG` | | `tracing` filter (default `info`), to stderr and `<state>/logs/civet-desktop.log`. |
 | `CIVET_DEV_BUILD_DAEMONS=0` | | Debug builds don't build a missing or stale remote daemon (`scripts/build-remote.sh` into `target/civet-dist`); the connect fails with the stale-binary error instead. |
+| `CIVET_DEV_SHARED_DAEMONS` | | Debug builds: unset (without `CIVET_STATE_DIR`) or `1` = attach to the installed app's running daemons (`~/.civet` here and on SSH hosts), attach-only; `0` = the dev build's own daemons; an absolute path = that local daemon state dir. Interactions still act on the shared live sessions; see [Sharing the installed app's daemons](#sharing-the-installed-apps-daemons). |
 | `CIVET_BROWSER_URL` | | What ⇧⌘O's browser tab opens (default `http://localhost:3000`). |
 | `CIVET_BROWSER_PERSIST=1` | | Browser tabs keep cookies and storage across launches in a dev run too (by default a dev run, background or with `CIVET_STATE_DIR`, keeps them in memory). The store is keyed off the state dir, so it is never the installed app's. |
+
+#### Sharing the installed app's daemons
+
+By default a debug build (`cargo run -p civet-app`) attaches to the
+installed app's daemons, `~/.civet` here and on every SSH host, so it
+shows the same panes and threads as the installed Civet:
+
+```sh
+cargo run -p civet-app                               # shares the installed app's daemons
+CIVET_DEV_SHARED_DAEMONS=0 cargo run -p civet-app    # its own daemons (~/.civet-dev)
+```
+
+With `CIVET_STATE_DIR` set (scratch and fixture runs) a debug build keeps
+its own daemons unless `CIVET_DEV_SHARED_DAEMONS` is set to `1` or a
+path. Release builds (the installed app) never do any of this.
+
+- **Attach-only.** It reads the running daemon's `daemon.json` (here, or
+  with one read-only ssh call on a remote) and dials it. It never uploads,
+  installs, starts, upgrades or replaces a daemon, and it never resizes a
+  pane it did not spawn. "Restart daemon" is refused (the host stays
+  connected), and no upgrade is offered.
+- **No running daemon.** The attach waits up to 10 s for a running daemon
+  (one the installed app is restarting is briefly gone, or still advertises
+  the old one), so the dev build re-attaches across such a restart. After
+  that, with no daemon running on a host (the installed app was never
+  connected there, or the daemon stopped), the connect fails with "no
+  running civetd to attach to": open the installed Civet and connect the
+  host there, then reconnect, or run with `CIVET_DEV_SHARED_DAEMONS=0`. A
+  stale `daemon.json` whose daemon is gone fails the same way; nothing is
+  started in its place.
+- **Version skew** within the protocol is allowed: requests newer than the
+  daemon are gated by their `*_MIN_DAEMON_VERSION` as for any older
+  daemon, and the connect notes the difference. A daemon of another
+  protocol is refused, never replaced.
+- **Shared panes keep their size.** Showing one of the installed app's
+  panes keeps the daemon's size (it may look clipped or padded); panes the
+  dev build spawns follow its window.
+- **Thread metadata follows the installed app.** Pins and their order,
+  archive, snoozes, Task / Ask kinds, names and activity, plus archived
+  worktrees and hidden projects, are copied read-only from the installed
+  app's `desktop/prefs.json` at start and whenever it changes. The
+  installed app is the source of truth: such a change made in the dev
+  build lasts until the installed app next saves its prefs. Thread keys
+  include the host id, so this matches only for hosts saved under the same
+  id in both apps.
+- **Its own desktop state.** Other prefs, saved hosts, client id and logs
+  stay in `~/.civet-dev`, so the daemons see a second client next to the
+  installed app. A desktop state dir equal to the daemons' dir is refused:
+  the app exits at start rather than run as the installed app's client.
+- **Everything you do in it is real.** Attach-only covers daemon lifecycle
+  and pane sizes only: typing into a pane, sending prompts, closing a tab
+  (which kills its pane), starting or stopping agents, and creating or
+  removing worktrees all act on the installed app's live sessions. Both
+  apps post notifications for the same agents.
+
+To try the mode in isolation, point it at a fixture's state dir and keep
+the desktop state elsewhere: `CIVET_DEV_SHARED_DAEMONS=$S/state` with
+`CIVET_STATE_DIR=$S/dev-state`.
 
 `scripts/gpui-dev-fixtures.sh SCRATCH` sets up a scratch state dir with a
 local `civetd`, a git repo with worktrees and uncommitted changes, a shell
@@ -204,7 +263,9 @@ The local daemon is started detached (`civetd serve --detach
 dialogs, notifications) can only be checked in a visible run (no
 `CIVET_DEV_BACKGROUND`), which takes focus.
 
-Outside a bundle (`cargo run`) the app uploads daemons from
+Outside a bundle (`cargo run`), when it runs its own daemons
+(`CIVET_DEV_SHARED_DAEMONS=0`, or a scratch `CIVET_STATE_DIR`; by default
+a debug build attaches to the installed app's instead), the app uploads daemons from
 `$CIVET_DIST_DIR`, then `~/.civet/dist`, then (debug builds) the
 workspace `target/civet-dist`, which it builds with
 `scripts/build-remote.sh` when none of them has this version's

@@ -113,6 +113,25 @@ pub fn run() {
     let state_dir = client::state_dir();
     init_logging(&state_dir);
     tracing::info!(version = VERSION, state_dir = %state_dir.display(), "civet-app starting");
+    let shared = match client::shared_daemons(&state_dir) {
+        Ok(shared) => shared,
+        Err(why) => {
+            // Never fall back to the normal connector on that dir: it would
+            // run as the installed app's client, with its prefs.
+            tracing::error!("{}: {why}; not starting", client::SHARED_DAEMONS_ENV);
+            eprintln!("civet-app: {}: {why}", client::SHARED_DAEMONS_ENV);
+            std::process::exit(2);
+        }
+    };
+    if let Some(s) = &shared {
+        tracing::warn!(
+            local = %s.local_state_dir.display(),
+            "{}: attached to the installed Civet's daemons (attach-only: never started, \
+             upgraded or restarted here; shared panes are not resized; \
+             CIVET_DEV_SHARED_DAEMONS=0 for the dev build's own)",
+            client::SHARED_DAEMONS_ENV
+        );
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("civet-rt")
@@ -135,10 +154,24 @@ pub fn run() {
             let connector = Arc::new(Client::ssh_connector(
                 &state_dir,
                 crate::bundle::resource_dir().as_deref(),
+                shared.as_ref(),
             ));
-            let (client, events) = Client::new(handle.clone(), connector, Default::default());
+            let (client, events) = Client::new(
+                handle.clone(),
+                connector,
+                client::manager_config(shared.as_ref()),
+            );
             watch_platform(&client, cx);
             let state = AppState::init(client.clone(), &state_dir, window_size().0, cx);
+            if let Some(s) = &shared {
+                // The threads view's pins, archive, snoozes… follow the
+                // installed app's (read-only).
+                crate::models::shared_prefs::follow(
+                    &state.prefs,
+                    &s.local_state_dir.join(crate::app_state::DESKTOP_DIR),
+                    cx,
+                );
+            }
             let init_store = state.store.update(cx, |s, cx| s.init_app(cx));
             init_store.detach();
             let window = match open_main_window(cx) {

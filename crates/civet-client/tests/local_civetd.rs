@@ -94,6 +94,8 @@ async fn local_mode_quic_then_stdio_tunnel() {
         remote_state_dir: None,
         bundled_dist: None,
         dev_workspace: None,
+        attach_only: false,
+        attach_wait: civet_client::connect::ATTACH_WAIT,
     });
     let mgr = HostManager::new(
         ManagerConfig::default(),
