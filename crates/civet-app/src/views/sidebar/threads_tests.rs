@@ -888,3 +888,59 @@ fn a_started_ask_is_listed_as_an_ask_and_shown(cx: &mut TestAppContext) {
         assert_eq!(s.focused_pane(), Some(("h".to_owned(), PaneId(7))));
     });
 }
+
+/// Whether thread `pane`'s card is the selected one.
+fn selected(view: &Entity<Sidebar>, vcx: &mut VisualTestContext, pane: u64) -> bool {
+    vcx.update(|_, cx| {
+        let g = view.read(cx).thread_groups(cx);
+        [&g.pinned, &g.active, &g.snoozed, &g.settled]
+            .into_iter()
+            .flatten()
+            .find(|c| c.pane == PaneId(pane))
+            .is_some_and(|c| c.facts.selected)
+    })
+}
+
+#[gpui::test]
+fn a_thread_stays_selected_while_another_tab_of_its_worktree_has_focus(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    // A second thread in a, older than 1; shell 5 is in a too.
+    state.store.update(cx, |s, cx| {
+        let p = agent(6, "a", AgentStatus::Idle, 7 * HOUR);
+        s.panes.entry("h".into()).or_default().insert(PaneId(6), p);
+        cx.notify();
+    });
+    let (view, vcx) = open(cx);
+    let focus_shell = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            state.store.update(cx, |s, cx| {
+                s.open_pane_in_tab("h", "a", PaneId(5), true, cx)
+            })
+        });
+        draw(vcx);
+    };
+    // Nothing focused yet in a: its terminal alone selects its newest
+    // thread.
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.select_worktree("h", "a", cx))
+    });
+    focus_shell(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| state.store.read(cx).focused_pane()),
+        Some(("h".to_owned(), PaneId(5)))
+    );
+    assert!(selected(&view, vcx, 1));
+    assert!(!selected(&view, vcx, 6));
+    // The older thread, then the terminal: the card stays on it.
+    click(vcx, "thread:h:6");
+    assert!(selected(&view, vcx, 6));
+    focus_shell(vcx);
+    assert!(selected(&view, vcx, 6), "still the thread the user is in");
+    assert!(!selected(&view, vcx, 1));
+    // Another worktree: none of a's.
+    click(vcx, "thread:h:3");
+    assert!(selected(&view, vcx, 3));
+    assert!(!selected(&view, vcx, 6));
+}
