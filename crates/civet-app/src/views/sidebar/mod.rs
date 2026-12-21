@@ -114,11 +114,9 @@ pub struct Sidebar {
     host_menu_open: Option<String>,
     /// The threads view's project picker, while open (and what it emits).
     picker: Option<(gpui::Entity<project_picker::ProjectPicker>, Subscription)>,
-    /// The threads view's "Settled" group is open.
-    settled_open: bool,
-    /// What the threads view lists: its threads, or the footer's snoozed
-    /// or archived ones.
-    thread_view: threads::ThreadView,
+    /// The threads view's sections that show their threads (the rest
+    /// show only their heading).
+    open_sections: HashSet<crate::logic::threads::Group>,
     /// The thread being renamed (its title is a field).
     renaming: Option<threads::Renaming>,
     /// A pinned thread being dragged among the pins.
@@ -214,8 +212,10 @@ impl Sidebar {
             scrolled_at: Rc::new(Cell::new(None)),
             host_menu_open: None,
             picker: None,
-            settled_open: false,
-            thread_view: threads::ThreadView::List,
+            open_sections: crate::logic::threads::Group::ALL
+                .into_iter()
+                .filter(|g| g.starts_open())
+                .collect(),
             renaming: None,
             pin_drag: None,
             snooze_wake: None,

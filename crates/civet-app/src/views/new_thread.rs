@@ -285,6 +285,9 @@ pub struct NewThreadView {
     /// The draft's attachments, and the last id given to one.
     attachments: Vec<Attachment>,
     attachment_id: u64,
+    /// Why the project changed with the host (it isn't on the new one),
+    /// until the next pick.
+    host_note: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -295,6 +298,29 @@ impl std::fmt::Debug for NewThreadView {
             .field("repo", &self.repo)
             .field("dest", &self.dest)
             .finish_non_exhaustive()
+    }
+}
+
+/// What the composer says when another host doesn't have the project
+/// that was picked (`old`): the one it switched to (`new`, with its
+/// base), or that the host has none. None when it kept the project (or
+/// there was none to keep).
+pub fn host_switch_note(
+    old: Option<&str>,
+    host: &str,
+    new: Option<&str>,
+    base: &str,
+) -> Option<String> {
+    let old = old?;
+    match new {
+        Some(n) if n == old => None,
+        Some(n) if base.is_empty() => Some(format!("{old} isn't on {host}: switched to {n}.")),
+        Some(n) => Some(format!(
+            "{old} isn't on {host}: switched to {n} (from {base})."
+        )),
+        None => Some(format!(
+            "{old} isn't on {host}, and it has no git projects: add one, or pick another host."
+        )),
     }
 }
 
@@ -394,6 +420,7 @@ impl NewThreadView {
             provision: None,
             attachments: Vec::new(),
             attachment_id: 0,
+            host_note: None,
             _subs: subs,
         };
         this.open(req, window, cx);
@@ -674,6 +701,7 @@ impl NewThreadView {
     /// Another project: its defaults (agent, commands, base), a new
     /// worktree. A typed task stays.
     pub fn pick(&mut self, host_id: &str, repo: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.host_note = None;
         self.host_id = host_id.to_owned();
         self.repo = repo.to_owned();
         self.branch_edit = None;
@@ -767,23 +795,31 @@ impl NewThreadView {
         CmdRow { step, input }
     }
 
-    /// Another host: its project of the same name, else its first.
+    /// Another host: its project of the same name, else its first, and
+    /// then a note under the pickers says so (and which base it took).
     pub fn pick_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let repo = {
+        let (repo, old, new, host) = {
             let store = self.state.store.read(cx);
             let name = store
                 .repo(&self.host_id, &self.repo)
                 .map(|r| r.repo.name.clone());
             let repos = git_repos(store, host_id);
-            repos
+            let (id, new) = repos
                 .iter()
                 .find(|(_, n)| Some(n) == name.as_ref())
                 .or(repos.first())
-                .map(|(id, _)| id.clone())
-                .unwrap_or_default()
+                .map(|(id, n)| (id.clone(), Some(n.clone())))
+                .unwrap_or_default();
+            (id, name, new, store.host_label(host_id))
         };
         self.pick(host_id, &repo, window, cx);
+        self.host_note = host_switch_note(old.as_deref(), &host, new.as_deref(), &self.base(cx));
         self.focus(window, cx);
+    }
+
+    /// The note from the last host switch, if it changed the project.
+    pub fn host_note(&self) -> Option<&str> {
+        self.host_note.as_deref()
     }
 
     pub fn set_destination(&mut self, dest: Destination, cx: &mut Context<Self>) {
@@ -951,6 +987,7 @@ impl NewThreadView {
         }
         // Asked again for the next thread.
         self.share_anyway = None;
+        self.host_note = None;
         let steps = self.steps();
         let prompt = self.prompt_text(cx);
         let key = wt_key(&self.host_id, &self.repo);
@@ -1562,10 +1599,27 @@ impl NewThreadView {
             .find(|(id, _)| *id == self.repo)
             .map_or_else(|| "Pick a project".to_owned(), |(_, n)| n.clone());
         let host_label = store.host_label(&self.host_id);
+        // A host without this project says so: picking it switches project.
+        let current_name = repos
+            .iter()
+            .find(|(id, _)| *id == self.repo)
+            .map(|(_, n)| n.clone());
         let hosts: Vec<(String, String, bool)> = store
             .host_order
             .iter()
-            .map(|h| (h.clone(), store.host_label(h), store.is_connected(h)))
+            .map(|h| {
+                let label = store.host_label(h);
+                let missing = h != &self.host_id
+                    && store.is_connected(h)
+                    && current_name
+                        .as_ref()
+                        .is_some_and(|n| !git_repos(store, h).iter().any(|(_, m)| m == n));
+                let label = match (&current_name, missing) {
+                    (Some(n), true) => format!("{label} · no {n} there"),
+                    _ => label,
+                };
+                (h.clone(), label, store.is_connected(h))
+            })
             .collect();
         let main = self.main_branch(cx).unwrap_or_else(|| "main".into());
         let existing = self.existing_choices(cx);
@@ -2225,6 +2279,18 @@ impl NewThreadView {
             )
             .child(card)
             .child(div().mt(px(12.)).child(self.context_row(cx)))
+            .children(self.host_note.clone().map(|note| {
+                div()
+                    .debug_selector(|| "nt-host-note".into())
+                    .mt(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(kit::theme::text::XS)
+                    .text_color(p.quiet)
+                    .child(icon(IconName::ArrowRightLeft, 12., p.quiet))
+                    .child(note)
+            }))
             .child(div().mt(px(10.)).child(self.hint(cx)))
             .when(
                 self.branch_open && self.dest == Destination::NewWorktree,
