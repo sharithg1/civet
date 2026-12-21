@@ -117,6 +117,9 @@ pub struct Sidebar {
     /// The threads view's sections that show their threads (the rest
     /// show only their heading).
     open_sections: HashSet<crate::logic::threads::Group>,
+    /// The thread in focus (`thread_key`) when the user collapsed each
+    /// section: it folds away with the rest instead of staying shown.
+    folded_focus: HashMap<crate::logic::threads::Group, String>,
     /// The thread being renamed (its title is a field).
     renaming: Option<threads::Renaming>,
     /// A pinned thread being dragged among the pins.
@@ -216,6 +219,7 @@ impl Sidebar {
                 .into_iter()
                 .filter(|g| g.starts_open())
                 .collect(),
+            folded_focus: HashMap::new(),
             renaming: None,
             pin_drag: None,
             snooze_wake: None,
