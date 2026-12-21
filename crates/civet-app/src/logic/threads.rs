@@ -22,9 +22,13 @@
 //!   PR merged, its project hidden or worktree archived, an Ask quiet for
 //!   [`ASK_SETTLE_MS`], or nothing done with it for [`RECENT_WINDOW_MS`].
 //!   Never while it works or waits for the user, nor while selected.
-//! - **Snoozed** and **Archived**: out of the list until woken
-//!   ([`Snooze`]) or restored; the footer lists them. Archiving leaves the
-//!   session running.
+//! - **Snoozed** and **Archived**: out of the other groups until woken
+//!   ([`Snooze`]) or restored; collapsed sections at the bottom. Archiving
+//!   leaves the session running.
+//!
+//! Each group is a section under a heading of the same kind
+//! ([`Group::label`], [`Group::about`] says who belongs there); a settled
+//! card says why it settled ([`settle_reason`]).
 //!
 //! A thread is a **Task** (work: its own worktree, branch and PR) unless
 //! the user made it an **Ask** ([`ThreadKind`]): a question about a
@@ -156,7 +160,7 @@ pub struct ThreadFacts {
     /// Its place among the pinned threads (the user's order).
     pub pin: Option<usize>,
     /// Its project is hidden or its worktree archived.
-    pub shelved: bool,
+    pub shelved: Option<Shelved>,
     /// Its worktree's pull request was merged: the work is done.
     pub merged: bool,
     /// It is the thread the user is in: the focused pane of the selected
@@ -172,6 +176,14 @@ pub struct ThreadFacts {
     pub quiet_since: u64,
 }
 
+/// How a thread's project or worktree was put away (the classic
+/// sidebar's Hide project / Archive worktree).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Shelved {
+    ProjectHidden,
+    WorktreeArchived,
+}
+
 /// Where a thread goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Group {
@@ -182,18 +194,120 @@ pub enum Group {
     Archived,
 }
 
-/// Whether an unpinned thread is put away under Settled at `now`: its PR
-/// merged, its project hidden or worktree archived, an Ask quiet for
-/// [`ASK_SETTLE_MS`], or nothing done with it for [`RECENT_WINDOW_MS`].
-/// Never while it works or waits for the user.
-fn settles(f: &ThreadFacts, now: u64) -> bool {
-    if matches!(f.status, ThreadStatus::NeedsInput | ThreadStatus::Working) {
-        return false;
+impl Group {
+    /// Every group, in the list's order: each a section with a heading.
+    pub const ALL: [Self; 5] = [
+        Self::Pinned,
+        Self::Threads,
+        Self::Settled,
+        Self::Snoozed,
+        Self::Archived,
+    ];
+
+    /// Its section's heading.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pinned => "Pinned",
+            Self::Threads => "Active",
+            Self::Settled => "Settled",
+            Self::Snoozed => "Snoozed",
+            Self::Archived => "Archived",
+        }
     }
-    f.merged
-        || f.shelved
-        || (f.ask && now.saturating_sub(f.quiet_since) >= ASK_SETTLE_MS)
-        || now.saturating_sub(f.last) >= RECENT_WINDOW_MS
+
+    /// Which threads its section holds (its heading's tooltip).
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Pinned => {
+                "Threads you pinned, in your order (drag one, or Move up / down \
+                 in its menu). A pinned thread never settles."
+            }
+            Self::Threads => {
+                "Threads you're working with, newest interaction first: \
+                 started, a prompt sent, an answer to its agent, a restore. What \
+                 an agent does changes its status, not its place."
+            }
+            Self::Settled => {
+                "Threads you're done with: PR merged, project hidden, worktree \
+                 archived, an Ask quiet for 5 minutes, or 48 hours without an \
+                 interaction. Never while working, waiting for you, or selected."
+            }
+            Self::Snoozed => "Threads snoozed from their menu: back in the list when they wake.",
+            Self::Archived => {
+                "Threads you archived (their sessions keep running). Restore \
+                 one from its menu to put it back on top."
+            }
+        }
+    }
+
+    /// Its section's id (`threads-section:<id>`).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Pinned => "pinned",
+            Self::Threads => "active",
+            Self::Settled => "settled",
+            Self::Snoozed => "snoozed",
+            Self::Archived => "archived",
+        }
+    }
+
+    /// Open until the user collapses it: Pinned and Active; the put-away
+    /// ones start collapsed.
+    pub fn starts_open(self) -> bool {
+        matches!(self, Self::Pinned | Self::Threads)
+    }
+}
+
+/// Why a thread settled (its card says so, unless it is just old).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettleReason {
+    Merged,
+    ProjectHidden,
+    WorktreeArchived,
+    /// An Ask quiet for [`ASK_SETTLE_MS`].
+    Answered,
+    /// Nothing done with it for [`RECENT_WINDOW_MS`] (its age says so).
+    Quiet,
+}
+
+impl SettleReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Merged => "PR merged",
+            Self::ProjectHidden => "project hidden",
+            Self::WorktreeArchived => "worktree archived",
+            Self::Answered => "answered",
+            Self::Quiet => "quiet",
+        }
+    }
+}
+
+/// Why an unpinned thread is put away under Settled at `now`, if it is:
+/// its PR merged, its project hidden or worktree archived, an Ask quiet
+/// for [`ASK_SETTLE_MS`], or nothing done with it for
+/// [`RECENT_WINDOW_MS`]. Never while it works or waits for the user.
+pub fn settle_reason(f: &ThreadFacts, now: u64) -> Option<SettleReason> {
+    if matches!(f.status, ThreadStatus::NeedsInput | ThreadStatus::Working) {
+        return None;
+    }
+    if f.merged {
+        Some(SettleReason::Merged)
+    } else if let Some(s) = f.shelved {
+        Some(match s {
+            Shelved::ProjectHidden => SettleReason::ProjectHidden,
+            Shelved::WorktreeArchived => SettleReason::WorktreeArchived,
+        })
+    } else if f.ask && now.saturating_sub(f.quiet_since) >= ASK_SETTLE_MS {
+        Some(SettleReason::Answered)
+    } else if now.saturating_sub(f.last) >= RECENT_WINDOW_MS {
+        Some(SettleReason::Quiet)
+    } else {
+        None
+    }
+}
+
+fn settles(f: &ThreadFacts, now: u64) -> bool {
+    settle_reason(f, now).is_some()
 }
 
 /// The group of a thread at `now`. Archived and snoozed threads leave the
@@ -248,6 +362,17 @@ impl<T> Groups<T> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// One group's threads.
+    pub fn of(&self, group: Group) -> &[T] {
+        match group {
+            Group::Pinned => &self.pinned,
+            Group::Threads => &self.threads,
+            Group::Settled => &self.settled,
+            Group::Snoozed => &self.snoozed,
+            Group::Archived => &self.archived,
+        }
     }
 }
 
@@ -498,7 +623,7 @@ mod tests {
             status,
             last: NOW - ago,
             pin: None,
-            shelved: false,
+            shelved: None,
             merged: false,
             selected: false,
             snoozed: false,
@@ -812,7 +937,7 @@ mod tests {
         // not while it works or waits; a pin keeps it.
         for put_away in [
             ThreadFacts {
-                shelved: true,
+                shelved: Some(Shelved::ProjectHidden),
                 ..idle_new
             },
             ThreadFacts {
@@ -842,6 +967,81 @@ mod tests {
             assert_eq!(group_of(&selected, NOW), Group::Threads);
         }
     }
+    #[test]
+    fn a_settled_thread_knows_why() {
+        let m = 60 * 1000;
+        let recent = facts(ThreadStatus::Idle, 20 * m);
+        assert_eq!(settle_reason(&recent, NOW), None);
+        let with = |f: ThreadFacts| settle_reason(&f, NOW);
+        assert_eq!(
+            with(ThreadFacts {
+                merged: true,
+                ..recent
+            }),
+            Some(SettleReason::Merged)
+        );
+        assert_eq!(
+            with(ThreadFacts {
+                shelved: Some(Shelved::WorktreeArchived),
+                ..recent
+            }),
+            Some(SettleReason::WorktreeArchived)
+        );
+        assert_eq!(
+            with(ThreadFacts {
+                shelved: Some(Shelved::ProjectHidden),
+                ..recent
+            }),
+            Some(SettleReason::ProjectHidden)
+        );
+        // A 20-minute-old Ask, quiet past its window: answered.
+        assert_eq!(
+            with(ThreadFacts {
+                ask: true,
+                quiet_since: NOW - ASK_SETTLE_MS,
+                ..recent
+            }),
+            Some(SettleReason::Answered)
+        );
+        assert_eq!(
+            with(facts(ThreadStatus::Idle, 48 * H)),
+            Some(SettleReason::Quiet)
+        );
+        // Working or waiting: never, whatever else.
+        assert_eq!(
+            with(ThreadFacts {
+                merged: true,
+                ..facts(ThreadStatus::Working, 100 * H)
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn every_group_is_a_section_with_a_heading() {
+        let g = group(
+            vec![
+                facts(ThreadStatus::Idle, H),
+                facts(ThreadStatus::Idle, 100 * H),
+            ],
+            |f| *f,
+            NOW,
+        );
+        assert_eq!(g.of(Group::Threads).len(), 1);
+        assert_eq!(g.of(Group::Settled).len(), 1);
+        assert!(g.of(Group::Archived).is_empty());
+        let labels: Vec<_> = Group::ALL.iter().map(|g| g.label()).collect();
+        assert_eq!(
+            labels,
+            ["Pinned", "Active", "Settled", "Snoozed", "Archived"]
+        );
+        let open: Vec<_> = Group::ALL.iter().map(|g| g.starts_open()).collect();
+        assert_eq!(open, [true, true, false, false, false]);
+        for g in Group::ALL {
+            assert!(!g.about().is_empty());
+        }
+    }
+
     #[test]
     fn threads_sort_by_interaction_and_pins_by_the_users_order() {
         let pin = |i, f: ThreadFacts| ThreadFacts { pin: Some(i), ..f };

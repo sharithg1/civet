@@ -21,8 +21,8 @@ use gpui::{
 
 use super::RootView;
 use super::new_thread::{
-    Destination, NewThreadView, RowKey, launch_steps, launch_summary, new_branch, split_steps,
-    thread_title,
+    Destination, NewThreadView, RowKey, host_switch_note, launch_steps, launch_summary, new_branch,
+    split_steps, thread_title,
 };
 use crate::app_state::AppState;
 use crate::client::Client;
@@ -800,6 +800,83 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
         std::fs::read(&paths[1]).unwrap(),
         vec![0x89, b'P', b'N', b'G']
     );
+
+    // The whole handoff, composer to agent: a task with an image attached
+    // reaches the agent as its last argument, the image's path at its end.
+    // The "agent" is a script that writes its arguments (NUL-separated).
+    let argv_file = tmp.path().join("argv");
+    let script = tmp.path().join("agent.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "printf '%s\\0' \"$@\" > '{}'\nexec sleep 5\n",
+            argv_file.display()
+        ),
+    )
+    .unwrap();
+    let image = tmp.path().join("icon.png");
+    std::fs::write(&image, [0x89, b'P', b'N', b'G']).unwrap();
+    vcx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.agent_command = format!("/bin/sh {}", script.display());
+            })
+        });
+        state.layout.update(cx, |l, cx| {
+            l.set_new_thread(
+                Some(NewWorktreeRequest {
+                    host_id: "local".into(),
+                    repo: Some(repo_id.clone()),
+                }),
+                cx,
+            )
+        })
+    });
+    draw(vcx);
+    vcx.update(|window, cx| {
+        c.update(cx, |c, cx| {
+            // The agent again (the draft before ran a terminal).
+            c.pick("local", &repo_id, window, cx);
+            c.prompt_input()
+                .update(cx, |p, cx| p.set_value("Describe the image", window, cx));
+            c.attach_files(vec![image.display().to_string()], cx);
+        })
+    });
+    draw(vcx);
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
+    wait_for(vcx, "the thread with an image", |cx| {
+        cx.update(|_, cx| {
+            let l = state.layout.read(cx);
+            l.new_thread.is_none() && l.pending_thread.is_none()
+        })
+    });
+    wait_for(vcx, "the agent's arguments", |_| {
+        std::fs::read(&argv_file).is_ok_and(|b| !b.is_empty())
+    });
+    let raw = String::from_utf8(std::fs::read(&argv_file).unwrap()).unwrap();
+    let args: Vec<&str> = raw.trim_end_matches('\0').split('\0').collect();
+    assert_eq!(
+        args[0],
+        format!(
+            "Describe the image\n\nAttached file (read it):\n- {}",
+            image.display()
+        ),
+        "the task, then the image: {args:?}"
+    );
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        let w = s
+            .worktrees_of("local")
+            .into_iter()
+            .find(|w| w.branch.as_deref() == Some("describe-the-image"))
+            .expect("its worktree")
+            .id
+            .0
+            .clone();
+        let panes = s.panes_of_worktree("local", &w);
+        assert_eq!(panes.len(), 1, "one agent");
+        assert_eq!(panes[0].agent.as_deref(), Some("claude"));
+    });
     drop(rt);
 }
 
@@ -930,6 +1007,88 @@ fn cmd_shift_n_opens_quick_ask_in_the_threads_view_only(cx: &mut TestAppContext)
     draw(vcx);
     assert!(!drawn(vcx, "quick-ask"));
     vcx.update(|_, cx| assert!(root.read(cx).sidebar_view().read(cx).quick_ask().is_none()));
+}
+
+// ── Host and project ────────────────────────────────────────────────────
+
+#[test]
+fn a_host_switch_says_when_it_changed_the_project() {
+    assert_eq!(
+        host_switch_note(Some("civet"), "dev", Some("civet"), "main"),
+        None
+    );
+    assert_eq!(host_switch_note(None, "dev", Some("api"), "develop"), None);
+    assert_eq!(
+        host_switch_note(Some("civet"), "dev", Some("api"), "develop").as_deref(),
+        Some("civet isn't on dev: switched to api (from develop).")
+    );
+    assert_eq!(
+        host_switch_note(Some("civet"), "dev", Some("api"), "").as_deref(),
+        Some("civet isn't on dev: switched to api.")
+    );
+    assert!(
+        host_switch_note(Some("civet"), "dev", None, "")
+            .unwrap()
+            .contains("no git projects")
+    );
+}
+
+#[gpui::test]
+fn switching_host_keeps_the_project_or_says_what_it_switched_to(cx: &mut TestAppContext) {
+    let state = seeded(cx);
+    // A second host with s (as on h) and n, whose base is develop; n
+    // comes first, so a project missing there falls back to it.
+    state.store.update(cx, |s, cx| {
+        s.on_host_state(
+            civet_client::events::HostStateEvent {
+                host_id: "h2".into(),
+                ..host_event(HostState::Connected)
+            },
+            cx,
+        );
+        let mut n = repo("n", RepoKind::Git);
+        n.repo.default_branch = Some("develop".into());
+        s.repos
+            .insert("h2".into(), vec![n, repo("s", RepoKind::Git)]);
+        s.worktrees
+            .insert(wt_key("h2", "n"), vec![wt("nmain", "n", true)]);
+        s.worktrees
+            .insert(wt_key("h2", "s"), vec![wt("s2main", "s", true)]);
+        cx.notify();
+    });
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    vcx.update(|_, cx| assert_eq!(c.read(cx).host_note(), None));
+    let h2 = vcx.update(|_, cx| state.store.read(cx).host_label("h2"));
+
+    // r isn't on h2: n, and the composer says so (with n's base).
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick_host("h2", window, cx)));
+    draw(vcx);
+    vcx.update(|_, cx| {
+        let c = c.read(cx);
+        assert_eq!(c.repo(), "n");
+        assert_eq!(
+            c.host_note(),
+            Some(format!("r isn't on {h2}: switched to n (from develop).").as_str())
+        );
+    });
+    assert!(drawn(vcx, "nt-host-note"));
+
+    // Picking a project is a choice: the note goes.
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick("h2", "s", window, cx)));
+    draw(vcx);
+    assert!(!drawn(vcx, "nt-host-note"));
+
+    // s is on both: back on h it stays, nothing to say.
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick_host("h", window, cx)));
+    draw(vcx);
+    vcx.update(|_, cx| {
+        let c = c.read(cx);
+        assert_eq!((c.host_id(), c.repo()), ("h", "s"));
+        assert_eq!(c.host_note(), None);
+    });
+    assert!(!drawn(vcx, "nt-host-note"));
 }
 
 // ── Attachments ─────────────────────────────────────────────────────────

@@ -6,11 +6,11 @@ use civet_client::events::{HostState, RepoKind};
 use civet_proto::{AgentStatus, PaneId, WorktreeId};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 
-use super::threads::{NewThread, ThreadView};
+use super::threads::NewThread;
 use super::*;
 use crate::app_state::AppState;
 use crate::logic::project_picker::ChoiceKind;
-use crate::logic::threads::{ASK_SETTLE_MS, ThreadKind, thread_key};
+use crate::logic::threads::{ASK_SETTLE_MS, Group, ThreadKind, thread_key};
 use crate::logic::worktree_view::{now_ms, tests::pane};
 use crate::models::layout::NewWorktreeRequest;
 use crate::models::store::tests::{app, host_event, repo, wt};
@@ -149,7 +149,13 @@ fn threads_sort_by_interaction_with_quiet_ones_settled(cx: &mut TestAppContext) 
     let (view, vcx) = open(cx);
     // Newest first (started 1 h, 5 h, 9 h ago), whatever each is doing;
     // the shell is no thread and the old idle one is settled (collapsed).
-    let order = ["thread:h:3", "thread:h:1", "thread:h:2", "threads-settled"];
+    let order = [
+        "threads-section:active",
+        "thread:h:3",
+        "thread:h:1",
+        "thread:h:2",
+        "threads-section:settled",
+    ];
     for w in order.windows(2) {
         assert!(top(vcx, w[0]) < top(vcx, w[1]), "{} above {}", w[0], w[1]);
     }
@@ -168,22 +174,28 @@ fn threads_sort_by_interaction_with_quiet_ones_settled(cx: &mut TestAppContext) 
         assert!(!g.settled[0].linked, "the main checkout");
     });
     // Settled opens below the active threads.
-    click(vcx, "threads-settled");
-    assert!(vcx.update(|_, cx| view.read(cx).settled_open()));
-    assert!(top(vcx, "threads-settled") < top(vcx, "thread:h:4"));
-    click(vcx, "threads-settled");
+    click(vcx, "threads-section:settled");
+    assert!(vcx.update(|_, cx| view.read(cx).section_open(Group::Settled)));
+    assert!(top(vcx, "threads-section:settled") < top(vcx, "thread:h:4"));
+    click(vcx, "threads-section:settled");
     assert!(!drawn(vcx, "thread:h:4"));
+    // Active collapses the same way.
+    click(vcx, "threads-section:active");
+    assert!(!drawn(vcx, "thread:h:3"));
+    assert!(drawn(vcx, "threads-section:active"));
+    click(vcx, "threads-section:active");
+    assert!(drawn(vcx, "thread:h:3"));
 }
 
 #[gpui::test]
-fn pinned_threads_lead_above_a_rule_and_a_pinned_project_doesnt(cx: &mut TestAppContext) {
+fn pinned_threads_lead_under_their_heading_and_a_pinned_project_doesnt(cx: &mut TestAppContext) {
     let state = seeded(cx, true);
     // A pinned project (the classic sidebar's) pins none of its threads.
     state
         .store
         .update(cx, |s, cx| s.set_repo_pinned("h", "s", true, cx));
     let (_view, vcx) = open(cx);
-    assert!(!drawn(vcx, "threads-pinned-rule"));
+    assert!(!drawn(vcx, "threads-section:pinned"));
     assert!(!drawn(vcx, "thread:h:3:pin"));
     let k = key(&state, vcx, 2);
     vcx.update(|_, cx| {
@@ -193,8 +205,15 @@ fn pinned_threads_lead_above_a_rule_and_a_pinned_project_doesnt(cx: &mut TestApp
     });
     draw(vcx);
     assert!(drawn(vcx, "thread:h:2:pin"));
-    assert!(top(vcx, "thread:h:2") < top(vcx, "threads-pinned-rule"));
-    assert!(top(vcx, "threads-pinned-rule") < top(vcx, "thread:h:3"));
+    let order = [
+        "threads-section:pinned",
+        "thread:h:2",
+        "threads-section:active",
+        "thread:h:3",
+    ];
+    for w in order.windows(2) {
+        assert!(top(vcx, w[0]) < top(vcx, w[1]), "{} above {}", w[0], w[1]);
+    }
 }
 
 #[gpui::test]
@@ -210,7 +229,10 @@ fn the_project_filter_narrows_the_list(cx: &mut TestAppContext) {
     assert!(drawn(vcx, "thread:h:3"));
     assert!(!drawn(vcx, "thread:h:1"));
     assert!(!drawn(vcx, "thread:h:2"));
-    assert!(!drawn(vcx, "threads-settled"), "nothing settled in s");
+    assert!(
+        !drawn(vcx, "threads-section:settled"),
+        "nothing settled in s"
+    );
     vcx.update(|_, cx| view.update(cx, |v, cx| v.set_thread_filter(None, cx)));
     draw(vcx);
     assert!(drawn(vcx, "thread:h:1"));
@@ -495,24 +517,26 @@ fn a_thread_snoozes_from_its_menu_and_comes_back(cx: &mut TestAppContext) {
     ] {
         assert!(drawn(vcx, &format!("menu:{item}")), "{item} in the menu");
     }
-    assert!(!drawn(vcx, "threads-footer-snoozed"), "nothing snoozed yet");
+    assert!(
+        !drawn(vcx, "threads-section:snoozed"),
+        "nothing snoozed yet"
+    );
     click(vcx, "menu:Snooze for 1 hour");
     assert!(snoozed(&state, vcx, 1));
-    assert!(!drawn(vcx, "thread:h:1"), "out of the list");
-    // The footer lists it, in place of the list.
-    click(vcx, "threads-footer-snoozed");
+    assert!(!drawn(vcx, "thread:h:1"), "out of Active");
+    // Its own section, collapsed like Settled, below the rest.
+    assert!(top(vcx, "threads-section:settled") < top(vcx, "threads-section:snoozed"));
+    click(vcx, "threads-section:snoozed");
     assert!(drawn(vcx, "thread:h:1"));
-    assert!(!drawn(vcx, "thread:h:2"), "only the snoozed ones");
-    assert!(top(vcx, "threads-view-back") < top(vcx, "thread:h:1"));
+    assert!(drawn(vcx, "thread:h:2"), "the list stays");
+    assert!(top(vcx, "threads-section:snoozed") < top(vcx, "thread:h:1"));
     // Its menu wakes it.
     right_click(vcx, "thread:h:1");
     assert!(!drawn(vcx, "menu:Snooze for 1 hour"));
     click(vcx, "menu:Unsnooze");
     assert!(!snoozed(&state, vcx, 1));
-    assert!(drawn(vcx, "threads-view-empty"));
-    click(vcx, "threads-view-back");
-    assert!(!drawn(vcx, "threads-footer-snoozed"));
-    assert!(drawn(vcx, "thread:h:1"));
+    assert!(!drawn(vcx, "threads-section:snoozed"));
+    assert!(top(vcx, "threads-section:active") < top(vcx, "thread:h:1"));
 }
 
 #[gpui::test]
@@ -529,13 +553,13 @@ fn a_snoozed_thread_wakes_on_time(cx: &mut TestAppContext) {
     });
     draw(vcx);
     assert!(!drawn(vcx, "thread:h:2"));
-    assert!(drawn(vcx, "threads-footer-snoozed"));
+    assert!(drawn(vcx, "threads-section:snoozed"));
     std::thread::sleep(std::time::Duration::from_millis(80));
     vcx.executor()
         .advance_clock(std::time::Duration::from_millis(100));
     draw(vcx);
     assert!(drawn(vcx, "thread:h:2"), "back without any other redraw");
-    assert!(!drawn(vcx, "threads-footer-snoozed"));
+    assert!(!drawn(vcx, "threads-section:snoozed"));
 }
 
 #[test]
@@ -785,7 +809,7 @@ fn a_quiet_ask_settles_after_a_few_minutes(cx: &mut TestAppContext) {
 fn a_task_in_the_main_checkout_says_so(cx: &mut TestAppContext) {
     let _state = seeded(cx, true);
     let (_view, vcx) = open(cx);
-    click(vcx, "threads-settled");
+    click(vcx, "threads-section:settled");
     assert!(drawn(vcx, "thread:h:4:main-checkout"));
     assert!(drawn(vcx, "thread:h:3:main-checkout"));
     assert!(
@@ -894,11 +918,7 @@ fn quick_ask_opens_on_the_current_project_and_esc_closes_it(cx: &mut TestAppCont
         })
     });
     vcx.update(|_, cx| assert_eq!(view.read(cx).quick_ask().unwrap().repo, "r"));
-    // From the Archived view, it opens on the list.
-    vcx.update(|_, cx| view.update(cx, |v, cx| v.set_thread_view(ThreadView::Archived, cx)));
-    vcx.update(|window, cx| view.update(cx, |v, cx| v.open_quick_ask(window, cx)));
     draw(vcx);
-    vcx.update(|_, cx| assert_eq!(view.read(cx).thread_view(), ThreadView::List));
     assert!(drawn(vcx, "quick-ask-input"));
     // ↩ on an empty question does nothing; Esc closes.
     vcx.simulate_keystrokes("enter");
@@ -1275,7 +1295,7 @@ fn pins_come_from_the_menu_and_move_up_down_or_by_drag(cx: &mut TestAppContext) 
     let (k2, k3) = (key(&state, vcx, 2), key(&state, vcx, 3));
     vcx.update(|_, cx| assert_eq!(state.prefs.read(cx).get().pinned_threads, [k2, k3]));
     // A pin doesn't drag into the threads.
-    assert!(top(vcx, "threads-pinned-rule") < top(vcx, "thread:h:1"));
+    assert!(top(vcx, "threads-section:active") < top(vcx, "thread:h:1"));
     // Unpinned: back by its interactions.
     right_click(vcx, "thread:h:2");
     click(vcx, "menu:Unpin thread");
@@ -1320,22 +1340,125 @@ fn archived_threads_leave_the_list_and_come_back_on_top(cx: &mut TestAppContext)
             "not closed"
         );
     });
-    // The footer lists it.
-    click(vcx, "threads-footer-archived");
+    // Its own section, collapsed, last; opened like Settled.
+    assert!(top(vcx, "threads-section:settled") < top(vcx, "threads-section:archived"));
+    click(vcx, "threads-section:archived");
     assert!(drawn(vcx, "thread:h:2"));
-    assert!(!drawn(vcx, "thread:h:3"));
+    assert!(top(vcx, "threads-section:archived") < top(vcx, "thread:h:2"));
     right_click(vcx, "thread:h:2");
     assert!(!drawn(vcx, "menu:Archive thread"));
     assert!(!drawn(vcx, "menu:Snooze for 1 hour"));
     click(vcx, "menu:Restore thread");
     // Restored: on top of the threads (a restore is an interaction).
-    click(vcx, "threads-view-back");
     assert_eq!(order(&view, vcx), [2, 3, 1]);
-    assert!(!drawn(vcx, "threads-footer-archived"));
+    assert!(!drawn(vcx, "threads-section:archived"));
 }
 
 #[gpui::test]
-fn the_footer_views_count_the_filtered_project(cx: &mut TestAppContext) {
+fn archiving_the_thread_in_focus_keeps_its_card_under_archived(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    let k1 = key(&state, vcx, 1);
+    vcx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| v.archive_thread(&k1, true, now_ms()))
+        })
+    });
+    // The pane in front is 2: archived, its pane stays open (the session
+    // runs on), and so does its card, alone under the collapsed heading.
+    click(vcx, "thread:h:2");
+    right_click(vcx, "thread:h:2");
+    click(vcx, "menu:Archive thread");
+    vcx.update(|_, cx| {
+        assert_eq!(
+            state.store.read(cx).focused_pane(),
+            Some(("h".to_owned(), PaneId(2)))
+        );
+        assert!(!view.read(cx).section_open(Group::Archived));
+    });
+    assert!(drawn(vcx, "threads-section:archived"));
+    assert!(drawn(vcx, "thread:h:2"));
+    assert!(!drawn(vcx, "thread:h:1"), "the rest stay collapsed");
+    assert!(top(vcx, "threads-section:archived") < top(vcx, "thread:h:2"));
+    // Another thread in front: it folds away with the rest.
+    click(vcx, "thread:h:3");
+    assert!(!drawn(vcx, "thread:h:2"));
+}
+
+#[gpui::test]
+fn a_pin_shown_under_its_collapsed_heading_keeps_its_pin_menu(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (_view, vcx) = open(cx);
+    for pane in [2, 3] {
+        right_click(vcx, &format!("thread:h:{pane}"));
+        click(vcx, "menu:Pin thread");
+    }
+    click(vcx, "thread:h:3");
+    click(vcx, "threads-section:pinned");
+    assert!(drawn(vcx, "thread:h:3"), "the thread in focus stays");
+    assert!(!drawn(vcx, "thread:h:2"));
+    right_click(vcx, "thread:h:3");
+    assert!(drawn(vcx, "menu:Unpin thread"));
+    assert!(!drawn(vcx, "menu:Pin thread"));
+    click(vcx, "menu:Move up");
+    let (k2, k3) = (key(&state, vcx, 2), key(&state, vcx, 3));
+    vcx.update(|_, cx| assert_eq!(state.prefs.read(cx).get().pinned_threads, [k3, k2]));
+}
+
+#[gpui::test]
+fn the_current_thread_is_never_guessed_from_the_archived_ones(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    // Worktree a is selected with no thread in focus; its newest thread
+    // (6) is archived: the card in focus is 1, and Archived stays shut.
+    state.store.update(cx, |s, cx| {
+        let p = agent(6, "a", AgentStatus::Idle, 0);
+        s.panes.get_mut("h").unwrap().insert(p.id, p);
+        s.active = Some(crate::models::layout::WorktreeRef {
+            host_id: "h".into(),
+            worktree: "a".into(),
+        });
+        cx.notify();
+    });
+    let (view, vcx) = open(cx);
+    let k6 = key(&state, vcx, 6);
+    vcx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| v.archive_thread(&k6, true, now_ms()))
+        })
+    });
+    draw(vcx);
+    vcx.update(|_, cx| {
+        let g = view.read(cx).thread_groups(cx);
+        assert!(!g.archived[0].facts.selected);
+        let one = g.threads.iter().find(|c| c.pane == PaneId(1)).unwrap();
+        assert!(one.facts.selected);
+    });
+    assert!(drawn(vcx, "threads-section:archived"));
+    assert!(!drawn(vcx, "thread:h:6"));
+}
+
+#[gpui::test]
+fn a_settled_card_says_why_unless_it_is_just_old(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (_view, vcx) = open(cx);
+    // 3 (an hour old) settles with its archived worktree.
+    vcx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.archived_worktrees.insert(ws_key("h", "smain"), true);
+            })
+        })
+    });
+    draw(vcx);
+    click(vcx, "threads-section:settled");
+    assert!(drawn(vcx, "thread:h:3:settled:WorktreeArchived"));
+    // 4 is three days old: its age says it all.
+    assert!(drawn(vcx, "thread:h:4"));
+    assert!(!drawn(vcx, "thread:h:4:settled:Quiet"));
+}
+
+#[gpui::test]
+fn the_sections_count_the_filtered_project(cx: &mut TestAppContext) {
     let state = seeded(cx, true);
     let (view, vcx) = open(cx);
     let (k1, k3) = (key(&state, vcx, 1), key(&state, vcx, 3));
@@ -1348,8 +1471,8 @@ fn the_footer_views_count_the_filtered_project(cx: &mut TestAppContext) {
         })
     });
     draw(vcx);
-    assert!(drawn(vcx, "threads-footer-archived"));
-    assert!(drawn(vcx, "threads-footer-snoozed"));
+    assert!(drawn(vcx, "threads-section:archived"));
+    assert!(drawn(vcx, "threads-section:snoozed"));
     // Project s has the snoozed one only.
     vcx.update(|_, cx| {
         view.update(cx, |v, cx| {
@@ -1357,9 +1480,10 @@ fn the_footer_views_count_the_filtered_project(cx: &mut TestAppContext) {
         })
     });
     draw(vcx);
-    assert!(!drawn(vcx, "threads-footer-archived"));
-    assert!(drawn(vcx, "threads-footer-snoozed"));
+    assert!(!drawn(vcx, "threads-section:archived"));
+    assert!(drawn(vcx, "threads-section:snoozed"));
     assert!(drawn(vcx, "threads-all-away"));
+    assert!(top(vcx, "threads-all-away") < top(vcx, "threads-section:snoozed"));
 }
 
 #[gpui::test]
