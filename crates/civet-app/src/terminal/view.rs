@@ -542,6 +542,13 @@ impl TerminalView {
     /// are queued synchronously. Errors are reported at most once per
     /// [`INPUT_ERROR_INTERVAL`] and only while the host is connected.
     pub fn send(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
+        self.write_input(data, true, cx);
+    }
+
+    /// [`Self::send`]; `typed`: the user's input (a focus report isn't:
+    /// no [`ViewEvent::Sent`], so focusing a waiting agent's pane never
+    /// counts as answering it).
+    fn write_input(&mut self, data: Vec<u8>, typed: bool, cx: &mut Context<Self>) {
         if self.screen.closed || data.is_empty() || self.read_only {
             return;
         }
@@ -566,7 +573,9 @@ impl TerminalView {
             self.last_input_event = Some(now);
             cx.emit(ViewEvent::Input);
         }
-        cx.emit(ViewEvent::Sent { submit });
+        if typed {
+            cx.emit(ViewEvent::Sent { submit });
+        }
         self.restart_blink(cx);
         if self.screen.scroll_to_bottom() {
             cx.notify();
@@ -613,7 +622,7 @@ impl TerminalView {
         self.focused = true;
         // DECSET 1004: the program asked to hear about focus.
         if self.screen.modes().focus_events {
-            self.send(b"\x1b[I".to_vec(), cx);
+            self.write_input(b"\x1b[I".to_vec(), false, cx);
         }
         self.restart_blink(cx);
         cx.emit(ViewEvent::Focused);

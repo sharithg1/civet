@@ -312,9 +312,31 @@ pub fn pin_target(
 }
 
 /// Whether bytes sent to a pane submit a line (a prompt, a command, an
-/// answer picked with ↩).
+/// answer picked with ↩): a bare CR. ESC CR (⇧↩ / ⌥↩, a newline in the
+/// prompt) and CRs inside a bracketed paste don't.
 pub fn submits(data: &[u8]) -> bool {
-    data.contains(&b'\r')
+    const PASTE_START: &[u8] = b"\x1b[200~";
+    const PASTE_END: &[u8] = b"\x1b[201~";
+    let mut pasting = false;
+    let mut i = 0;
+    while i < data.len() {
+        let rest = &data[i..];
+        if rest.starts_with(PASTE_START) {
+            pasting = true;
+            i += PASTE_START.len();
+        } else if rest.starts_with(PASTE_END) {
+            pasting = false;
+            i += PASTE_END.len();
+        } else if data[i] == 0x1b {
+            // ESC and the byte it prefixes (ESC CR is a newline).
+            i += 2;
+        } else if data[i] == b'\r' && !pasting {
+            return true;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// A thread's key in `PrefValues::snoozed_threads`: its host, pane and
@@ -936,6 +958,13 @@ mod tests {
         assert!(submits(b"\r"));
         assert!(!submits(b"fix the"));
         assert!(!submits(b"\x1b[A"));
+        // ⇧↩ is a newline in the prompt.
+        assert!(!submits(b"\x1b\r"));
+        // A multi-line paste isn't sent; ↩ after it is.
+        assert!(!submits(b"\x1b[200~one\rtwo\x1b[201~"));
+        assert!(submits(b"\x1b[200~one\x1b[201~\r"));
+        // Without bracketed paste, its CRs do submit.
+        assert!(submits(b"one\rtwo"));
     }
     #[test]
     fn ties_keep_the_input_order() {

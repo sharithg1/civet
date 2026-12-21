@@ -241,14 +241,19 @@ impl Store {
                 }
                 // A prompt submitted (the hook's running with its text):
                 // the user's, so the thread moves up. Every one, not only
-                // the first that labels it; a change only, as a resync
-                // repeats the last status.
-                if changed
-                    && e.source == AgentStatusSource::Hook
+                // the first that labels it: a status change, or a newer
+                // hook while it already runs (a resync repeats the last
+                // one, with its time).
+                if e.source == AgentStatusSource::Hook
                     && e.status == AgentStatus::Running
                     && e.message.as_deref().is_some_and(|m| !m.trim().is_empty())
                 {
-                    self.note_thread_interaction(&host_id, e.pane, cx);
+                    let key = ws_key(&host_id, &e.pane.0.to_string());
+                    let newer = self.prompt_at.get(&key).is_some_and(|&t| e.at_ms > t);
+                    self.prompt_at.insert(key, e.at_ms);
+                    if changed || newer {
+                        self.note_thread_interaction(&host_id, e.pane, cx);
+                    }
                 }
                 if changed {
                     self.status_at

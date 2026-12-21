@@ -388,6 +388,10 @@ pub struct Store {
     /// When this app session saw a pane's agent status change or the pane
     /// exit (ms), by `wsKey(host, pane)`: when an Ask went quiet.
     pub status_at: HashMap<String, u64>,
+    /// The time (`at_ms`, the daemon's) of the last prompt-submit hook
+    /// seen per pane, by `wsKey(host, pane)`: a newer one while the agent
+    /// is already running is another prompt; the same one is a replay.
+    pub prompt_at: HashMap<String, u64>,
     sync: SyncState,
 }
 
@@ -430,6 +434,7 @@ impl Store {
             forwards: HashMap::new(),
             dirty_files: HashSet::new(),
             status_at: HashMap::new(),
+            prompt_at: HashMap::new(),
             sync: SyncState::default(),
         }
     }
@@ -814,6 +819,7 @@ impl Store {
             m.remove(&pane);
         }
         self.status_at.remove(&ws_key(host_id, &pane.0.to_string()));
+        self.prompt_at.remove(&ws_key(host_id, &pane.0.to_string()));
         self.prune_thread_prefs(host_id, cx);
         let keys: Vec<String> = self
             .workspaces

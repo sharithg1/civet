@@ -782,6 +782,8 @@ impl Sidebar {
             .repo(&host_id, &repo)
             .map_or_else(|| repo.clone(), |r| r.repo.name.clone());
         let placeholder = format!("Ask about {name}…");
+        // Its card is on the list, not in the Snoozed / Archived views.
+        self.thread_view = ThreadView::List;
         match &mut self.quick_ask {
             Some(q) => {
                 q.host_id = host_id;
@@ -1230,11 +1232,13 @@ impl Sidebar {
             })
             .when(renaming.is_none(), |d| {
                 d.on_click(move |_, _, cx| {
-                    // The thread in focus already: nothing to do (the
-                    // composer over it aside).
-                    let composing = AppState::try_global(cx)
-                        .is_some_and(|s| s.layout.read(cx).new_thread.is_some());
-                    if focused && !composing {
+                    // The thread in focus and shown already: nothing to
+                    // do (the composer or the host stats over it aside).
+                    let covered = AppState::try_global(cx).is_some_and(|s| {
+                        let l = s.layout.read(cx);
+                        l.new_thread.is_some() || l.stats_open
+                    });
+                    if focused && !covered {
                         return;
                     }
                     close_composer(cx);

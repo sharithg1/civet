@@ -6,7 +6,7 @@ use civet_client::events::{HostState, RepoKind};
 use civet_proto::{AgentStatus, PaneId, WorktreeId};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 
-use super::threads::NewThread;
+use super::threads::{NewThread, ThreadView};
 use super::*;
 use crate::app_state::AppState;
 use crate::logic::project_picker::ChoiceKind;
@@ -894,6 +894,12 @@ fn quick_ask_opens_on_the_current_project_and_esc_closes_it(cx: &mut TestAppCont
         })
     });
     vcx.update(|_, cx| assert_eq!(view.read(cx).quick_ask().unwrap().repo, "r"));
+    // From the Archived view, it opens on the list.
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.set_thread_view(ThreadView::Archived, cx)));
+    vcx.update(|window, cx| view.update(cx, |v, cx| v.open_quick_ask(window, cx)));
+    draw(vcx);
+    vcx.update(|_, cx| assert_eq!(view.read(cx).thread_view(), ThreadView::List));
+    assert!(drawn(vcx, "quick-ask-input"));
     // ↩ on an empty question does nothing; Esc closes.
     vcx.simulate_keystrokes("enter");
     draw(vcx);
@@ -1087,6 +1093,11 @@ fn clicking_the_thread_in_focus_does_nothing(cx: &mut TestAppContext) {
             Some(("h".to_owned(), PaneId(2)))
         );
     });
+    // The host stats over it: the click shows the thread again.
+    vcx.update(|_, cx| state.layout.update(cx, |l, cx| l.set_stats_open(true, cx)));
+    draw(vcx);
+    click(vcx, "thread:h:2");
+    vcx.update(|_, cx| assert!(!state.layout.read(cx).stats_open));
 }
 
 #[gpui::test]
@@ -1150,6 +1161,39 @@ fn a_submitted_prompt_or_an_answer_moves_a_thread_up(cx: &mut TestAppContext) {
     });
     draw(vcx);
     assert_eq!(order(&view, vcx), [3, 2, 1]);
+    // Another prompt while it already runs moves it again; a replay of the
+    // same hook (a resync) doesn't.
+    let hook = |vcx: &mut VisualTestContext, at_ms: u64| {
+        vcx.update(|_, cx| {
+            state.store.update(cx, |s, cx| {
+                s.on_daemon_event(
+                    civet_client::events::DaemonEventPayload {
+                        host_id: "h".into(),
+                        event: civet_proto::Event::AgentStatus(civet_proto::AgentStatusEvent {
+                            pane: PaneId(3),
+                            status: AgentStatus::Running,
+                            previous: AgentStatus::Running,
+                            source: civet_proto::AgentStatusSource::Hook,
+                            message: Some("one more thing".into()),
+                            at_ms,
+                        }),
+                    },
+                    cx,
+                )
+            })
+        });
+        draw(vcx);
+    };
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    keys(vcx, 1, true);
+    assert_eq!(order(&view, vcx), [1, 3, 2]);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    hook(vcx, 5);
+    assert_eq!(order(&view, vcx), [3, 1, 2]);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    keys(vcx, 1, true);
+    hook(vcx, 5);
+    assert_eq!(order(&view, vcx), [1, 3, 2], "a replay");
 }
 
 #[gpui::test]
