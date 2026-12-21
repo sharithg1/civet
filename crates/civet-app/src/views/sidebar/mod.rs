@@ -121,6 +121,8 @@ pub struct Sidebar {
     snoozed_open: bool,
     /// The redraw for when the next snoozed thread wakes (its time, ms).
     snooze_wake: Option<(u64, gpui::Task<()>)>,
+    /// The threads view's Quick Ask prompt, while open (⇧⌘N).
+    quick_ask: Option<threads::QuickAsk>,
     _subs: Vec<Subscription>,
 }
 
@@ -209,6 +211,7 @@ impl Sidebar {
             projects_open: true,
             snoozed_open: false,
             snooze_wake: None,
+            quick_ask: None,
             _subs: subs,
         }
     }

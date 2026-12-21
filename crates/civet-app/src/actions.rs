@@ -51,6 +51,9 @@ actions!(
         ToggleRightPanel,
         /// ⌥N: New worktree in the active project.
         NewWorktree,
+        /// ⇧⌘N (threads view): the Quick Ask prompt, a read-only agent
+        /// asked about the current project.
+        QuickAsk,
         /// ⌥T: a terminal tab (connected only).
         OptionTerminal,
         /// ⌥C: a Claude Code tab.

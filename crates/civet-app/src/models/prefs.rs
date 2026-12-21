@@ -20,6 +20,7 @@ use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::logic::threads::ThreadKind;
 use crate::logic::worktree_view::ClearedLabel;
 
 /// The prefs file in the desktop dir.
@@ -207,6 +208,11 @@ pub struct PrefValues {
     /// when each wakes (ms since the epoch).
     #[serde(default)]
     pub snoozed_threads: BTreeMap<String, u64>,
+    /// Threads the user made Asks (or back into Tasks), by
+    /// `logic::threads::thread_key`; a thread not listed is a Task.
+    /// Entries go with their panes (`Store::prune_thread_kinds`).
+    #[serde(default)]
+    pub thread_kinds: BTreeMap<String, ThreadKind>,
     /// The colour theme's id (`kit::theme::THEMES`); an unknown one shows
     /// the default theme and is kept as saved.
     pub theme: String,
@@ -256,6 +262,7 @@ impl Default for PrefValues {
             create_bases: BTreeMap::new(),
             last_thread_project: None,
             snoozed_threads: BTreeMap::new(),
+            thread_kinds: BTreeMap::new(),
             theme: kit::theme::DEFAULT_THEME.into(),
             extra: Map::new(),
         }
@@ -297,6 +304,11 @@ impl PrefValues {
         }
     }
 
+    /// A thread's kind by its `logic::threads::thread_key`.
+    pub fn thread_kind(&self, key: &str) -> ThreadKind {
+        self.thread_kinds.get(key).copied().unwrap_or_default()
+    }
+
     /// `resetPrefs`: the defaults, keeping saved data and the layout
     /// (`KEPT_ON_RESET`).
     pub fn reset(&self) -> Self {
@@ -305,6 +317,7 @@ impl PrefValues {
             create_bases: self.create_bases.clone(),
             last_thread_project: self.last_thread_project.clone(),
             snoozed_threads: self.snoozed_threads.clone(),
+            thread_kinds: self.thread_kinds.clone(),
             archived_worktrees: self.archived_worktrees.clone(),
             cleared_labels: self.cleared_labels.clone(),
             host_order: self.host_order.clone(),

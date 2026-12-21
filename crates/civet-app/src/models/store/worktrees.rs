@@ -14,6 +14,7 @@ use gpui::{Context, Task};
 
 use super::{DEFAULT_SPAWN_SIZE, Store, gone, is_folder_repo, is_workspace_repo, ws_key, wt_key};
 use crate::logic::shell_words::{agent_of, parse_command};
+use crate::logic::threads::{ThreadKind, ask_args, thread_key};
 use crate::logic::working_set::Section;
 use crate::logic::worktree_view::{ClearedLabel, worktree_branch};
 use crate::models::layout::ConfirmRequest;
@@ -428,6 +429,73 @@ impl Store {
                 Err(e) => s.toaster.error(cx, "Could not start the agent", &e),
             });
         })
+    }
+
+    /// The experimental threads view's Quick Ask: `kind`'s agent, read-only
+    /// (`logic::threads::ask_args`), asked `prompt` in `worktree` (a
+    /// project's main checkout or a workspace's root), listed as an Ask.
+    /// Resolves to the pane once it runs; a failure is the caller's to show.
+    pub fn start_ask(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        kind: AgentKind,
+        prompt: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<PaneId, CmdError>> {
+        let prompt = prompt.trim().to_owned();
+        if prompt.is_empty() {
+            return Task::ready(Err(err("invalid", "Type a question")));
+        }
+        let Some(wt) = self.worktree(host_id, worktree).cloned() else {
+            return Task::ready(Err(err("notFound", "That checkout is gone")));
+        };
+        let line = self.prefs.read(cx).get().agent_command_for(kind).to_owned();
+        let Some(mut parsed) = parse_command(&line) else {
+            return Task::ready(Err(err("invalid", "No agent command configured")));
+        };
+        parsed.command.args = ask_args(&parsed.command.program, &parsed.command.args);
+        parsed.command.args.push(prompt.clone());
+        let req = SpawnPaneRequest {
+            worktree: Some(wt.id.clone()),
+            cwd: Some(wt.path.clone()),
+            agent: agent_of(&parsed.command, Some(kind.as_str())),
+            command: Some(parsed.command),
+            env: parsed.env,
+            size: DEFAULT_SPAWN_SIZE,
+            title: Some(first_chars(&prompt, 80)),
+        };
+        let h = host_id.to_owned();
+        let call = self
+            .client
+            .call(move |m| async move { m.spawn_pane(&h, req).await });
+        let (host_id, worktree) = (host_id.to_owned(), worktree.to_owned());
+        cx.spawn(async move |this, cx| {
+            let pane = call.await?;
+            this.update(cx, |s, cx| s.adopt_ask(&host_id, &worktree, pane, cx))
+                .map_err(gone)
+        })
+    }
+
+    /// An Ask's pane is up: listed as an Ask, then shown (the thread view
+    /// follows the user to it, as a new thread does).
+    pub fn adopt_ask(
+        &mut self,
+        host_id: &str,
+        worktree: &str,
+        pane: civet_proto::PaneInfo,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        let (id, key) = (pane.id, thread_key(host_id, pane.id, pane.created_at_ms));
+        self.add_pane_snapshot(host_id, pane, cx);
+        self.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.thread_kinds.insert(key, ThreadKind::Ask);
+            })
+        });
+        self.select_worktree(host_id, worktree, cx);
+        self.open_pane_in_tab(host_id, worktree, id, true, cx);
+        id
     }
 
     /// `setupExited`. Why only failures toast: a shell pane exiting is not

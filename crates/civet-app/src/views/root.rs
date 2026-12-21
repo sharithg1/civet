@@ -738,6 +738,23 @@ impl Render for RootView {
                     true
                 })
             }))
+            .on_action(cx.listener(|this, _: &QuickAsk, window, cx| {
+                // The threads view's only: the classic sidebar has no Asks.
+                if this.blocked(cx) || !this.state.prefs.read(cx).get().threads_sidebar {
+                    cx.propagate();
+                    return;
+                }
+                this.state
+                    .layout
+                    .update(cx, |l, cx| l.set_sidebar_open(true, cx));
+                let opened = this
+                    .sidebar_view()
+                    .clone()
+                    .update(cx, |s, cx| s.open_quick_ask(window, cx));
+                if !opened {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &OptionTerminal, _, cx| {
                 this.option(cx, |this, cx| {
                     let Some((h, w)) = this.connected_target(cx) else {

@@ -9,6 +9,7 @@ use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px
 use super::threads::NewThread;
 use super::*;
 use crate::app_state::AppState;
+use crate::logic::threads::{ASK_SETTLE_MS, ThreadKind, thread_key};
 use crate::logic::worktree_view::{now_ms, tests::pane};
 use crate::models::layout::NewWorktreeRequest;
 use crate::models::store::tests::{app, host_event, repo, wt};
@@ -451,13 +452,22 @@ fn the_thread_menu_fits_the_thread() {
         pane: PaneId(4),
         snooze_key: "h\u{0}4\u{0}1".into(),
         snoozed: true,
+        kind: ThreadKind::Task,
         pr: None,
         branch: None,
     };
     // The main checkout: no branch to copy, no worktree to remove.
     assert_eq!(
         labels(&thread_menu(&main)),
-        ["Unsnooze", "---", "Delete thread"]
+        ["Unsnooze", "---", "Mark as Ask", "---", "Delete thread"]
+    );
+    let ask = ThreadMenuCtx {
+        kind: ThreadKind::Ask,
+        ..main
+    };
+    assert_eq!(
+        labels(&thread_menu(&ask)),
+        ["Unsnooze", "---", "Mark as Task", "---", "Delete thread"]
     );
 }
 
@@ -540,4 +550,273 @@ fn new_thread_targets_the_filtered_project_and_never_swaps_a_folder(cx: &mut Tes
         })
     });
     assert_eq!(target(vcx), None);
+}
+
+// ── Asks ────────────────────────────────────────────────────────────────
+
+/// Makes thread `pane` an Ask, as the Quick Ask or its menu would.
+fn mark_ask(state: &AppState, cx: &mut VisualTestContext, pane: u64) {
+    let k = key(state, cx, pane);
+    cx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.thread_kinds.insert(k, ThreadKind::Ask);
+            })
+        })
+    });
+    draw(cx);
+}
+
+fn kind(state: &AppState, cx: &mut VisualTestContext, pane: u64) -> ThreadKind {
+    let k = key(state, cx, pane);
+    cx.update(|_, cx| state.prefs.read(cx).get().thread_kind(&k))
+}
+
+/// Ask 6 in r's main checkout, finished `ago` ms ago and unread.
+fn seed_done_ask(state: &AppState, cx: &mut TestAppContext, ago: u64) {
+    state.store.update(cx, |s, cx| {
+        let p = agent(6, "main", AgentStatus::Done, ago);
+        let k = thread_key("h", PaneId(6), p.created_at_ms);
+        s.panes.entry("h".into()).or_default().insert(PaneId(6), p);
+        s.unread.insert(ws_key("h", "main"), AgentStatus::Done);
+        s.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.thread_kinds.insert(k, ThreadKind::Ask);
+            })
+        });
+        cx.notify();
+    });
+}
+
+#[gpui::test]
+fn an_ask_card_shows_a_marker_not_a_branch_and_is_never_finished(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    seed_done_ask(&state, cx, 60 * 1000);
+    let (view, vcx) = open(cx);
+    // Done and its checkout unread: a Task would be Finished.
+    assert!(drawn(vcx, "thread:h:6:ask"));
+    assert!(drawn(vcx, "thread:h:6:status:Idle"));
+    assert!(!drawn(vcx, "thread:h:6:status:Finished"));
+    assert!(
+        !drawn(vcx, "thread:h:6:main-checkout"),
+        "an Ask shows no branch"
+    );
+    assert!(!drawn(vcx, "thread:h:1:ask"), "a Task has no marker");
+    vcx.update(|_, cx| {
+        let g = view.read(cx).thread_groups(cx);
+        let c = g.active.iter().find(|c| c.pane == PaneId(6)).unwrap();
+        assert_eq!(c.kind, ThreadKind::Ask);
+        assert!(c.facts.ask);
+    });
+}
+
+#[gpui::test]
+fn a_quiet_ask_settles_after_a_few_minutes(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    seed_done_ask(&state, cx, ASK_SETTLE_MS + 60 * 1000);
+    // Its project is pinned: a Task there would stay on top.
+    vcx_pin(&state, cx, "r");
+    let (view, vcx) = open(cx);
+    assert!(!drawn(vcx, "thread:h:6"), "settled (collapsed)");
+    vcx.update(|_, cx| {
+        let g = view.read(cx).thread_groups(cx);
+        assert!(g.settled.iter().any(|c| c.pane == PaneId(6)));
+        assert!(g.pinned.iter().any(|c| c.pane == PaneId(1)), "a Task stays");
+    });
+    // Waiting on the user again: back in front.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.panes
+                .get_mut("h")
+                .unwrap()
+                .get_mut(&PaneId(6))
+                .unwrap()
+                .info
+                .status = AgentStatus::NeedsInput;
+            cx.notify();
+        })
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "thread:h:6:status:NeedsInput"));
+    // Its quiet time is when its status last changed, not its start.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            let p = s.panes.get_mut("h").unwrap().get_mut(&PaneId(6)).unwrap();
+            p.info.status = AgentStatus::Done;
+            s.status_at.insert(ws_key("h", "6"), now_ms());
+            cx.notify();
+        })
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "thread:h:6:status:Idle"), "answered just now");
+}
+
+#[gpui::test]
+fn a_task_in_the_main_checkout_says_so(cx: &mut TestAppContext) {
+    let _state = seeded(cx, true);
+    let (_view, vcx) = open(cx);
+    click(vcx, "threads-settled");
+    assert!(drawn(vcx, "thread:h:4:main-checkout"));
+    assert!(drawn(vcx, "thread:h:3:main-checkout"));
+    assert!(
+        !drawn(vcx, "thread:h:1:main-checkout"),
+        "a worktree of its own"
+    );
+}
+
+#[gpui::test]
+fn mark_as_ask_and_back_from_the_card_menu(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (_view, vcx) = open(cx);
+    // A thread started anywhere (here a worktree) is a Task until marked.
+    assert_eq!(kind(&state, vcx, 1), ThreadKind::Task);
+    right_click(vcx, "thread:h:1");
+    assert!(!drawn(vcx, "menu:Mark as Task"));
+    click(vcx, "menu:Mark as Ask");
+    assert_eq!(kind(&state, vcx, 1), ThreadKind::Ask);
+    assert!(drawn(vcx, "thread:h:1:ask"));
+    right_click(vcx, "thread:h:1");
+    assert!(!drawn(vcx, "menu:Mark as Ask"));
+    click(vcx, "menu:Mark as Task");
+    assert_eq!(kind(&state, vcx, 1), ThreadKind::Task);
+    assert!(!drawn(vcx, "thread:h:1:ask"));
+    // A Task isn't stored: the map holds Asks only.
+    vcx.update(|_, cx| assert!(state.prefs.read(cx).get().thread_kinds.is_empty()));
+}
+
+#[gpui::test]
+fn thread_kinds_persist_and_go_with_their_panes(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (_view, vcx) = open(cx);
+    mark_ask(&state, vcx, 1);
+    mark_ask(&state, vcx, 2);
+    let (k1, k2) = (key(&state, vcx, 1), key(&state, vcx, 2));
+    // Saved in prefs.json, kept by a prefs reset.
+    vcx.update(|_, cx| {
+        let v = state.prefs.read(cx).get().clone();
+        let back = crate::models::prefs::PrefValues::from_json(&v.to_json());
+        assert_eq!(back.thread_kind(&k1), ThreadKind::Ask);
+        assert_eq!(v.reset().thread_kind(&k2), ThreadKind::Ask);
+        // Another host's entry, whose panes this one doesn't know.
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.thread_kinds
+                    .insert(thread_key("other", PaneId(1), 5), ThreadKind::Ask);
+            })
+        });
+    });
+    // Pane 1 closes: its kind goes, 2's stays.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.on_daemon_event(
+                civet_client::events::DaemonEventPayload {
+                    host_id: "h".into(),
+                    event: civet_proto::Event::PaneClosed { pane: PaneId(1) },
+                },
+                cx,
+            )
+        })
+    });
+    let kinds = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| state.prefs.read(cx).get().thread_kinds.clone())
+    };
+    let k = kinds(vcx);
+    assert!(!k.contains_key(&k1));
+    assert!(k.contains_key(&k2));
+    // A fresh pane list without 2 (a daemon restart numbers from 1 again).
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.apply_pane_list("h", Vec::new(), cx))
+    });
+    let k = kinds(vcx);
+    assert!(!k.contains_key(&k2));
+    assert_eq!(k.len(), 1, "another host's kinds are its own");
+}
+
+#[gpui::test]
+fn quick_ask_opens_on_the_current_project_and_esc_closes_it(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    state.store.update(cx, |s, cx| {
+        s.active = Some(crate::models::layout::WorktreeRef {
+            host_id: "h".into(),
+            worktree: "smain".into(),
+        });
+        cx.notify();
+    });
+    let (view, vcx) = open(cx);
+    assert!(!drawn(vcx, "quick-ask"));
+    let opened = vcx.update(|window, cx| view.update(cx, |v, cx| v.open_quick_ask(window, cx)));
+    assert!(opened);
+    draw(vcx);
+    assert!(drawn(vcx, "quick-ask-input"));
+    // On top of the list.
+    assert!(top(vcx, "quick-ask") < top(vcx, "thread:h:2"));
+    vcx.update(|_, cx| {
+        let q = view.read(cx).quick_ask().expect("open");
+        assert_eq!((q.host_id.as_str(), q.repo.as_str()), ("h", "s"));
+    });
+    // The project filter wins over the current pane.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_thread_filter(Some(("h".into(), "r".into())), cx);
+            v.open_quick_ask(window, cx);
+        })
+    });
+    vcx.update(|_, cx| assert_eq!(view.read(cx).quick_ask().unwrap().repo, "r"));
+    // ↩ on an empty question does nothing; Esc closes.
+    vcx.simulate_keystrokes("enter");
+    draw(vcx);
+    assert!(drawn(vcx, "quick-ask"));
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(!drawn(vcx, "quick-ask"));
+    let _ = state;
+}
+
+#[gpui::test]
+fn a_failed_quick_ask_keeps_its_question(cx: &mut TestAppContext) {
+    // The client never connects: the spawn fails.
+    cx.executor().allow_parking();
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    vcx.update(|window, cx| view.update(cx, |v, cx| v.open_quick_ask(window, cx)));
+    draw(vcx);
+    vcx.simulate_input("Where is the reconnect logic?");
+    vcx.simulate_keystrokes("enter");
+    for _ in 0..50 {
+        draw(vcx);
+        if drawn(vcx, "quick-ask-error") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(drawn(vcx, "quick-ask-error"));
+    vcx.update(|_, cx| {
+        let q = view.read(cx).quick_ask().expect("still open");
+        assert!(!q.starting);
+        assert_eq!(q.input.read(cx).value(), "Where is the reconnect logic?");
+        assert!(state.prefs.read(cx).get().thread_kinds.is_empty());
+    });
+}
+
+#[gpui::test]
+fn a_started_ask_is_listed_as_an_ask_and_shown(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (_view, vcx) = open(cx);
+    // What `start_ask` does with the daemon's reply.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            let mut p = agent(7, "smain", AgentStatus::Running, 0).info;
+            p.title = "How does sync work?".into();
+            s.adopt_ask("h", "smain", p, cx)
+        })
+    });
+    draw(vcx);
+    assert_eq!(kind(&state, vcx, 7), ThreadKind::Ask);
+    assert!(drawn(vcx, "thread:h:7:ask"));
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        assert_eq!(s.focused_pane(), Some(("h".to_owned(), PaneId(7))));
+    });
 }
