@@ -13,7 +13,7 @@
 //! default, `-2`, `-3`… on collision); optionally apply the uncommitted
 //! changes; `SetupWorktree` (the repo's worktree template: copied files,
 //! `CIVET_PORT`, the setup script in its own pane); `SpawnPane` running
-//! `<agent> <prompt>` there (the template's agent command and prompt unless
+//! `<agent> <prompt>` there, at the size of the pane the handoff runs in (the template's agent command and prompt unless
 //! `--agent` / a command is given). The desktop app picks it all up from the
 //! daemon's events. Prints one JSON object.
 
@@ -44,7 +44,8 @@ const MAX_SLUG: usize = 48;
 const MAX_TITLE: usize = 60;
 /// Branch suffixes tried when the generated name is taken.
 const MAX_SUFFIX: u32 = 50;
-/// Initial size of the new pane (clients resize it when they attach).
+/// Initial size of the new panes when the source pane's size is unknown
+/// (see [`initial_size`]).
 const PANE_SIZE: TermSize = TermSize::new(120, 36);
 /// Connecting to the local socket and each request.
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -195,6 +196,7 @@ async fn run(
     prompt: &str,
     patch: Option<Vec<u8>>,
 ) -> anyhow::Result<Handoff> {
+    let size = initial_size(session).await;
     let repo = find_or_add_repo(session, src).await?;
     let wt = create_worktree(session, &repo, opts.branch.as_deref(), title, base).await?;
     let branch = wt.branch.clone().unwrap_or_default();
@@ -222,7 +224,7 @@ async fn run(
     };
 
     let (setup, setup_error) = match opts.setup {
-        true => match setup_worktree(session, &wt).await {
+        true => match setup_worktree(session, &wt, size).await {
             Ok(s) => (Some(s), None),
             Err(e) => (None, Some(e)),
         },
@@ -246,7 +248,7 @@ async fn run(
             cwd: None,
             command: Some(CommandSpec::new(program.clone(), args.iter().cloned())),
             env: Vec::new(),
-            size: PANE_SIZE,
+            size,
             title: Some(title.to_owned()),
             agent: Some(agent.clone()),
         },
@@ -289,10 +291,11 @@ async fn run(
 async fn setup_worktree(
     session: &ClientSession,
     wt: &WorktreeInfo,
+    size: TermSize,
 ) -> Result<WorktreeSetup, String> {
     let req = Request::SetupWorktree {
         worktree: wt.id.clone(),
-        size: PANE_SIZE,
+        size,
     };
     let r = match request_within(session, req, SETUP_TIMEOUT).await {
         Ok(Response::WorktreeSetUp(s)) => {
@@ -514,6 +517,33 @@ async fn create_worktree(
         }
     }
     bail!("no free branch name {stem}, {stem}-2 … {stem}-{MAX_SUFFIX}; pass --branch")
+}
+
+/// Size of the new panes: that of the pane the handoff runs in
+/// (`CIVET_PANE_ID`), so the agent starts at the size of the window it is
+/// shown in. Clients resize panes they show, but not always: a dev build
+/// sharing the installed app's daemons never resizes panes it did not spawn
+/// (`ManagerConfig::resize_shared_panes`). [`PANE_SIZE`] when the source
+/// pane is not one of this daemon's.
+async fn initial_size(session: &ClientSession) -> TermSize {
+    let Some(id) = std::env::var(civet_proto::ENV_PANE_ID)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    else {
+        return PANE_SIZE;
+    };
+    match request(session, Request::ListPanes).await {
+        Ok(Response::Panes(panes)) => source_size(&panes, id),
+        _ => PANE_SIZE,
+    }
+}
+
+/// The size of pane `id` among `panes`, else [`PANE_SIZE`].
+fn source_size(panes: &[PaneInfo], id: u64) -> TermSize {
+    panes
+        .iter()
+        .find(|p| p.id.0 == id)
+        .map_or(PANE_SIZE, |p| p.size.sanitized())
 }
 
 async fn spawn(session: &ClientSession, req: SpawnPaneRequest) -> anyhow::Result<PaneInfo> {
