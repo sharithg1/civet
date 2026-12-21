@@ -272,8 +272,7 @@ async fn handoff_applies_the_worktree_template() {
 }
 
 /// The new pane starts at the size of the pane the handoff runs in, so the
-/// agent fits the window showing it even when no client resizes the pane
-/// (a dev build never resizes panes it did not spawn).
+/// agent fits the window showing it before any client resizes the pane.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handoff_pane_starts_at_the_source_pane_size() {
     let state = tempfile::tempdir().unwrap();

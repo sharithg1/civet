@@ -5,7 +5,7 @@
 //! [`UiEvents`] and a [`Connector`]; tests plug in recorders and an
 //! in-process daemon.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -96,13 +96,6 @@ pub struct ManagerConfig {
     pub notify_interval: Duration,
     /// At most one OSC 52 clipboard write per pane per this interval.
     pub clipboard_interval: Duration,
-    /// Resize panes this manager did not spawn. Off for a dev build that
-    /// shares the installed app's daemons (`CIVET_DEV_SHARED_DAEMONS`):
-    /// showing one of their panes must not resize it under the installed
-    /// app (and the agent in it). [`HostManager::resize_pane`] is then a
-    /// no-op for those panes and the view keeps the daemon's size; panes
-    /// spawned here still follow this window.
-    pub resize_shared_panes: bool,
 }
 
 impl Default for ManagerConfig {
@@ -113,7 +106,6 @@ impl Default for ManagerConfig {
             predict_min_rtt: DEFAULT_MIN_RTT,
             notify_interval: Duration::from_secs(10),
             clipboard_interval: Duration::from_secs(1),
-            resize_shared_panes: true,
         }
     }
 }
@@ -150,9 +142,6 @@ struct Host {
     /// Per-pane lock serializing subscribe (attach) and the linger
     /// unsubscribe, so an expiring linger never cancels a new attach.
     sub_locks: Mutex<HashMap<PaneId, Arc<tokio::sync::Mutex<()>>>>,
-    /// Panes this manager spawned (`spawn_pane`, `launch_agent`), which it
-    /// may resize when [`ManagerConfig::resize_shared_panes`] is off.
-    spawned: Mutex<HashSet<PaneId>>,
     task: Mutex<Option<JoinHandle<()>>>,
     /// Events of a freshly installed session, until the host task takes them.
     pending_events: Mutex<Option<UnboundedReceiver<SessionEvent>>>,
@@ -423,7 +412,6 @@ impl HostManager {
             notified: Mutex::new(HashMap::new()),
             clipboard_at: Mutex::new(HashMap::new()),
             sub_locks: Mutex::new(HashMap::new()),
-            spawned: Mutex::new(HashSet::new()),
             task: Mutex::new(None),
             pending_events: Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -475,9 +463,8 @@ impl HostManager {
     fn install(&self, host: &Arc<Host>, est: Established) {
         let hello = est.session.server_hello();
         *lock(&host.choice) = est.choice;
-        let instance_changed = {
+        {
             let mut st = lock(&host.status);
-            let changed = st.instance_id.is_some_and(|old| old != hello.instance_id);
             st.daemon_version = Some(est.daemon_version.clone());
             st.instance_id = Some(hello.instance_id);
             st.transport = Some(est.transport);
@@ -491,12 +478,6 @@ impl HostManager {
                     "older daemon kept (live panes); restart_daemon upgrades it"
                 );
             }
-            changed
-        };
-        if instance_changed {
-            // Pane ids restart with each daemon instance: none of the old
-            // ones are this manager's on the new daemon.
-            lock(&host.spawned).clear();
         }
         *lock(&host.session) = Some(est.session.clone());
         *lock(&host.pending_events) = Some(est.events);
@@ -685,7 +666,6 @@ impl HostManager {
                 tracing::info!(host = %host.id, resumed, instance_changed, "connection (re)established");
                 lock(&host.status).instance_id = Some(server_hello.instance_id);
                 if instance_changed {
-                    lock(&host.spawned).clear();
                     host.close_all_views();
                 } else if !resumed {
                     // Fresh session: input numbering restarted at 1 and old
@@ -1764,7 +1744,6 @@ impl HostManager {
     ) -> Result<PaneInfo, CmdError> {
         let host = self.host(host_id)?;
         let info = expect_response!(host.session()?.request(Request::SpawnPane(req)).await?, Response::PaneSpawned(p) => p)?;
-        lock(&host.spawned).insert(info.id);
         lock(&host.panes).insert(info.id, info.clone());
         Ok(info)
     }
@@ -1780,7 +1759,6 @@ impl HostManager {
             host.session()?.request(Request::LaunchAgent(req)).await?,
             Response::AgentLaunched { worktree, pane } => LaunchedAgent { worktree, pane }
         )?;
-        lock(&host.spawned).insert(launched.pane.id);
         lock(&host.panes).insert(launched.pane.id, launched.pane.clone());
         Ok(launched)
     }
@@ -1920,16 +1898,7 @@ impl HostManager {
         }
     }
 
-    /// Whether `resize_pane` may resize `pane` (see
-    /// [`ManagerConfig::resize_shared_panes`]).
-    fn may_resize(&self, host: &Host, pane: PaneId) -> bool {
-        self.inner.cfg.resize_shared_panes || lock(&host.spawned).contains(&pane)
-    }
-
-    /// `resize_pane`. Always results in a record carrying the size, except
-    /// for a pane this manager may not resize
-    /// ([`ManagerConfig::resize_shared_panes`]): nothing is sent and the
-    /// view keeps the daemon's size.
+    /// `resize_pane`. Always results in a record carrying the size.
     pub async fn resize_pane(
         &self,
         host_id: &str,
@@ -1937,10 +1906,6 @@ impl HostManager {
         size: TermSize,
     ) -> Result<(), CmdError> {
         let host = self.host(host_id)?;
-        if !self.may_resize(&host, pane) {
-            tracing::debug!(host = %host_id, pane = pane.0, "not resizing a shared pane");
-            return Ok(());
-        }
         let size = size.sanitized();
         expect_response!(host.session()?.request(Request::ResizePane { pane, size }).await?, Response::Ok => ())?;
         if let Some(v) = host.view(pane) {

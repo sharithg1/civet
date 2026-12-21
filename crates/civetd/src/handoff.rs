@@ -521,10 +521,8 @@ async fn create_worktree(
 
 /// Size of the new panes: that of the pane the handoff runs in
 /// (`CIVET_PANE_ID`), so the agent starts at the size of the window it is
-/// shown in. Clients resize panes they show, but not always: a dev build
-/// sharing the installed app's daemons never resizes panes it did not spawn
-/// (`ManagerConfig::resize_shared_panes`). [`PANE_SIZE`] when the source
-/// pane is not one of this daemon's.
+/// shown in from its first frame, before any client resizes it.
+/// [`PANE_SIZE`] when the source pane is not one of this daemon's.
 async fn initial_size(session: &ClientSession) -> TermSize {
     let Some(id) = std::env::var(civet_proto::ENV_PANE_ID)
         .ok()
