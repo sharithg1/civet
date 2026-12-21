@@ -234,6 +234,11 @@ pub struct PrefValues {
     /// Threads the user renamed: their names, by thread key.
     #[serde(default)]
     pub thread_titles: BTreeMap<String, String>,
+    /// Dev builds sharing the installed app's daemons: whether the
+    /// installed app's thread metadata was copied in once
+    /// (`models::shared_prefs::import_once`); it is never copied again.
+    #[serde(default)]
+    pub imported_shared_thread_meta: bool,
     /// The colour theme's id (`kit::theme::THEMES`); an unknown one shows
     /// the default theme and is kept as saved.
     pub theme: String,
@@ -289,6 +294,7 @@ impl Default for PrefValues {
             pinned_threads: Vec::new(),
             archived_threads: BTreeMap::new(),
             thread_titles: BTreeMap::new(),
+            imported_shared_thread_meta: false,
             theme: kit::theme::DEFAULT_THEME.into(),
             extra: Map::new(),
         }
@@ -415,6 +421,7 @@ impl PrefValues {
             pinned_threads: self.pinned_threads.clone(),
             archived_threads: self.archived_threads.clone(),
             thread_titles: self.thread_titles.clone(),
+            imported_shared_thread_meta: self.imported_shared_thread_meta,
             archived_worktrees: self.archived_worktrees.clone(),
             cleared_labels: self.cleared_labels.clone(),
             host_order: self.host_order.clone(),
