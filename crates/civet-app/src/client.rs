@@ -228,7 +228,8 @@ fn apply_dev_settings(c: &mut SshConnector, state_dir: &Path, shared: Option<&Sh
 /// own, so it shows the same panes and threads. On by default in debug
 /// builds without `CIVET_STATE_DIR`; `0` runs the dev build's own daemons.
 /// Its desktop state (prefs, saved hosts, client id, logs) stays its own;
-/// the thread metadata follows the installed app's (`models::shared_prefs`).
+/// the thread metadata is copied from the installed app's once, at the
+/// first start that shares, and never synced again (`models::shared_prefs`).
 pub const SHARED_DAEMONS_ENV: &str = "CIVET_DEV_SHARED_DAEMONS";
 
 /// The daemons a dev build shares ([`SHARED_DAEMONS_ENV`]). Remote hosts

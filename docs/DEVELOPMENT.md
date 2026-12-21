@@ -223,22 +223,24 @@ path. Release builds (the installed app) never do any of this.
   it shows to its window, like any other client, the installed app's panes
   included. When both apps show the same pane, the last one to resize it
   wins; the other shows it clipped or padded until its window refits.
-- **Thread metadata follows the installed app.** Pins and their order,
-  archive, snoozes, Task / Ask kinds, names and activity, plus archived
-  worktrees and hidden projects, are copied read-only from the installed
-  app's `desktop/prefs.json` at start and whenever it changes. The
-  installed app is the source of truth: such a change made in the dev
-  build lasts until the installed app next saves its prefs. Thread keys
-  include the host id, so this matches only for hosts saved under the same
-  id in both apps.
+- **Thread metadata is copied from the installed app once.** Pins and
+  their order, archive, snoozes, Task / Ask kinds, names and activity,
+  plus archived worktrees and hidden projects, are copied read-only from
+  the installed app's `desktop/prefs.json` at the first start that shares
+  its daemons (the dev build's prefs then record
+  `importedSharedThreadMeta`). After that the two apps keep their own: a
+  pin or archive made in one never shows up in the other. To copy again,
+  remove `importedSharedThreadMeta` from `~/.civet-dev/desktop/prefs.json`
+  while the dev build is closed. Thread keys include the host id, so the
+  copy matches only for hosts saved under the same id in both apps.
 - **Its own desktop state.** Other prefs, saved hosts, client id and logs
   stay in `~/.civet-dev`, so the daemons see a second client next to the
   installed app. A desktop state dir equal to the daemons' dir is refused:
   the app exits at start rather than run as the installed app's client.
-- **Everything you do in it is real.** Attach-only covers daemon lifecycle
-  and pane sizes only: typing into a pane, sending prompts, closing a tab
-  (which kills its pane), starting or stopping agents, and creating or
-  removing worktrees all act on the installed app's live sessions. Both
+- **Everything you do in it is real.** Attach-only covers the daemon's
+  lifecycle only: resizing or typing into a pane, sending prompts, closing
+  a tab (which kills its pane), starting or stopping agents, and creating
+  or removing worktrees all act on the installed app's live sessions. Both
   apps post notifications for the same agents.
 
 To try the mode in isolation, point it at a fixture's state dir and keep
