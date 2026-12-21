@@ -223,14 +223,16 @@ path. Release builds (the installed app) never do any of this.
 - **Shared panes keep their size.** Showing one of the installed app's
   panes keeps the daemon's size (it may look clipped or padded); panes the
   dev build spawns follow its window.
-- **Thread metadata follows the installed app.** Pins and their order,
-  archive, snoozes, Task / Ask kinds, names and activity, plus archived
-  worktrees and hidden projects, are copied read-only from the installed
-  app's `desktop/prefs.json` at start and whenever it changes. The
-  installed app is the source of truth: such a change made in the dev
-  build lasts until the installed app next saves its prefs. Thread keys
-  include the host id, so this matches only for hosts saved under the same
-  id in both apps.
+- **Thread metadata is copied from the installed app once.** Pins and
+  their order, archive, snoozes, Task / Ask kinds, names and activity,
+  plus archived worktrees and hidden projects, are copied read-only from
+  the installed app's `desktop/prefs.json` at the first start that shares
+  its daemons (the dev build's prefs then record
+  `importedSharedThreadMeta`). After that the two apps keep their own: a
+  pin or archive made in one never shows up in the other. To copy again,
+  remove `importedSharedThreadMeta` from `~/.civet-dev/desktop/prefs.json`
+  while the dev build is closed. Thread keys include the host id, so the
+  copy matches only for hosts saved under the same id in both apps.
 - **Its own desktop state.** Other prefs, saved hosts, client id and logs
   stay in `~/.civet-dev`, so the daemons see a second client next to the
   installed app. A desktop state dir equal to the daemons' dir is refused:

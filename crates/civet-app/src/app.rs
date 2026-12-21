@@ -164,9 +164,10 @@ pub fn run() {
             watch_platform(&client, cx);
             let state = AppState::init(client.clone(), &state_dir, window_size().0, cx);
             if let Some(s) = &shared {
-                // The threads view's pins, archive, snoozes… follow the
-                // installed app's (read-only).
-                crate::models::shared_prefs::follow(
+                // The threads view's pins, archive, snoozes… start as the
+                // installed app's (copied once, read-only), then stay the
+                // dev build's own.
+                crate::models::shared_prefs::import_once(
                     &state.prefs,
                     &s.local_state_dir.join(crate::app_state::DESKTOP_DIR),
                     cx,
