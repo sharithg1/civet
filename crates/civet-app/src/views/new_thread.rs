@@ -18,6 +18,13 @@
 //! new worktree's tabs. A failed worktree shows its error with Retry and
 //! Back to composer. The draft stays while the composer is away.
 //!
+//! Files and images can go with the task (`logic::attachments`): the
+//! paperclip picks them, a drop from the Finder adds them, and ⌘V in the
+//! task pastes a screenshot or files copied in the Finder. They show as
+//! chips under the task (× removes one), and upload to the thread's host
+//! as its first progress step; their paths there end the task the agent
+//! gets. A plain terminal takes none (it gets no task).
+//!
 //! A thread in an existing worktree or the main checkout where another
 //! Task is working or waiting (`sidebar::threads::busy_task`; Asks are
 //! read-only and don't count) waits behind an inline warning until the
@@ -28,7 +35,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FontWeight, SharedString, Subscription, Window, div, px,
+    AnyElement, App, ClipboardEntry, ClipboardItem, Context, Div, Entity, ExternalPaths,
+    FontWeight, PathPromptOptions, SharedString, Subscription, Window, div, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -43,7 +51,9 @@ use super::sidebar::menus::menu_row;
 use super::sidebar::stubs::{self, TemplateDefaults};
 use super::sidebar::threads::busy_task;
 use crate::app_state::AppState;
+use crate::logic::attachments::{self, Attachment};
 use crate::logic::branch_name::{branch_name_error, free_branch};
+use crate::logic::file_drop::clipboard_image_name;
 use crate::logic::worktree_view::worktree_branch;
 use crate::models::layout::{NewWorktreeRequest, PendingThread};
 use crate::models::prefs::{CreateStep, PrefValues, StepKind, ThreadProject, step_agent};
@@ -52,7 +62,7 @@ use crate::models::store::{
 };
 use crate::theme::{ActivePalette as _, ButtonDisabledExt as _};
 use crate::views::chrome::{
-    IconName, agent_logo, button_icon, icon, kbd, project_tile, ring_glyph,
+    IconName, agent_logo, button_icon, icon, icon_button, kbd, project_tile, ring_glyph,
 };
 
 const PLACEHOLDER: &str = "Describe a task, fix a bug, or explore the codebase…";
@@ -169,6 +179,8 @@ pub fn new_branch(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKey {
     Connect,
+    /// The attachments' upload to the host, before the worktree.
+    Attachments,
     Stage(CreateStage),
 }
 
@@ -213,6 +225,10 @@ pub struct Provision {
     /// the ones that didn't start).
     all_steps: Vec<CreateStep>,
     prompt: String,
+    /// The files going with the task; their paths on the host once
+    /// uploaded (then `prompt` ends with them).
+    attachments: Vec<Attachment>,
+    uploaded: Option<Vec<String>>,
     /// The store's step `j` of this run is row `Step(step_map[j])`.
     step_map: Vec<usize>,
     pub title: String,
@@ -266,6 +282,9 @@ pub struct NewThreadView {
     /// Task: "Start anyway" for that one only.
     share_anyway: Option<String>,
     provision: Option<Provision>,
+    /// The draft's attachments, and the last id given to one.
+    attachments: Vec<Attachment>,
+    attachment_id: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -373,6 +392,8 @@ impl NewThreadView {
             touched_prompt: false,
             share_anyway: None,
             provision: None,
+            attachments: Vec::new(),
+            attachment_id: 0,
             _subs: subs,
         };
         this.open(req, window, cx);
@@ -411,6 +432,17 @@ impl NewThreadView {
 
     pub fn prompt_input(&self) -> &Entity<TextareaState> {
         &self.prompt
+    }
+
+    /// The draft's attachments.
+    pub fn attachments(&self) -> &[Attachment] {
+        &self.attachments
+    }
+
+    /// Whether the thread takes attachments: an agent does, a plain
+    /// terminal gets no task to put them in.
+    pub fn takes_attachments(&self) -> bool {
+        step_agent(self.agent).is_some()
     }
 
     pub fn branch_input(&self) -> &Entity<InputState> {
@@ -827,6 +859,88 @@ impl NewThreadView {
         cx.notify();
     }
 
+    // ── Attachments ─────────────────────────────────────────────────────
+
+    /// Attaches files on this Mac (picked, dropped, or copied in the
+    /// Finder and pasted); one already attached isn't added twice.
+    pub fn attach_files(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        if self.provision.is_some() || !self.takes_attachments() {
+            return;
+        }
+        if attachments::add_local(&mut self.attachments, &mut self.attachment_id, &paths) > 0 {
+            cx.notify();
+        }
+    }
+
+    /// Attaches pasted data (a screenshot) as `name`.
+    pub fn attach_bytes(&mut self, name: String, data: Vec<u8>, cx: &mut Context<Self>) {
+        if self.provision.is_some() || !self.takes_attachments() || data.is_empty() {
+            return;
+        }
+        self.attachment_id += 1;
+        self.attachments
+            .push(Attachment::bytes(self.attachment_id, name, data));
+        cx.notify();
+    }
+
+    pub fn remove_attachment(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.attachments.retain(|a| a.id != id);
+        cx.notify();
+    }
+
+    /// ⌘V in the task: files copied in the Finder, or an image with no
+    /// text (a screenshot), become attachments; whether it took the paste
+    /// (text pastes as text).
+    pub fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        if !self.takes_attachments() {
+            return false;
+        }
+        let paths: Vec<String> = item
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                ClipboardEntry::ExternalPaths(p) => Some(p.paths().to_vec()),
+                _ => None,
+            })
+            .flatten()
+            .map(|p| p.display().to_string())
+            .collect();
+        if !paths.is_empty() {
+            self.attach_files(paths, cx);
+            return true;
+        }
+        if item.text().is_some_and(|t| !t.is_empty()) {
+            return false;
+        }
+        let Some(image) = item.entries().iter().find_map(|e| match e {
+            ClipboardEntry::Image(i) => Some(i.clone()),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let name = clipboard_image_name(image.format.mime_type(), std::time::SystemTime::now());
+        self.attach_bytes(name, image.bytes, cx);
+        true
+    }
+
+    /// The paperclip: the system's file picker (several at once).
+    pub fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let paths = paths.iter().map(|p| p.display().to_string()).collect();
+            let _ = this.update(cx, |this, cx| this.attach_files(paths, cx));
+        })
+        .detach();
+    }
+
     // ── Starting ────────────────────────────────────────────────────────
 
     /// ⌘↩ / the arrow: saves the defaults when asked, lists the thread in
@@ -906,12 +1020,31 @@ impl NewThreadView {
                     .map_or_else(|| self.repo.clone(), |r| r.repo.name.clone()),
             )
         };
-        let rows = self.progress_rows(&host_label, &shown_branch, setup, &steps);
+        let attachments = if self.takes_attachments() {
+            self.attachments.clone()
+        } else {
+            Vec::new()
+        };
+        let mut rows = self.progress_rows(&host_label, &shown_branch, setup, &steps);
+        if !attachments.is_empty() {
+            let n = attachments::count_label(&attachments);
+            rows.insert(
+                1,
+                ProgressRow::new(
+                    RowKey::Attachments,
+                    format!("Upload {n}"),
+                    format!("Uploading {n} to {host_label}"),
+                    format!("Uploaded {n}"),
+                ),
+            );
+        }
         self.provision = Some(Provision {
             params,
             step_map: (0..steps.len()).collect(),
             all_steps: steps,
             prompt: prompt.clone(),
+            attachments,
+            uploaded: None,
             title: thread_title(&prompt, &shown_branch),
             context: format!("{project} · {host_label}"),
             project,
@@ -1034,9 +1167,66 @@ impl NewThreadView {
                 .unwrap_or_else(|| params.branch.clone()),
             failed: false,
         };
+        // The attachments go up first (again after a failed upload).
+        let upload =
+            (!p.attachments.is_empty() && p.uploaded.is_none()).then(|| p.attachments.clone());
         self.state
             .layout
             .update(cx, |l, cx| l.set_pending_thread(Some(pending), cx));
+        match upload {
+            Some(files) => self.upload(&params.host_id, files, window, cx),
+            None => self.launch(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Uploads the attachments to the host, then ends the task with their
+    /// paths there and launches; a failure stops before the worktree.
+    fn upload(
+        &mut self,
+        host_id: &str,
+        files: Vec<Attachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_row(RowKey::Attachments, StageState::Running);
+        let task = self.state.store.read(cx).upload_attachments(host_id, files);
+        cx.spawn_in(window, async move |this, cx| {
+            let r = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match r {
+                Ok(paths) => {
+                    if let Some(p) = this.provision.as_mut() {
+                        p.prompt = attachments::prompt_with(&p.prompt, &paths);
+                        p.params.prompt = p.prompt.clone();
+                        p.uploaded = Some(paths);
+                    }
+                    this.set_row(RowKey::Attachments, StageState::Done(None));
+                    this.launch(window, cx);
+                }
+                Err(e) => {
+                    this.set_row(RowKey::Attachments, StageState::Failed(e.message.clone()));
+                    this.failed(format!("Could not upload {}", e.message), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_row(&mut self, key: RowKey, st: StageState) {
+        if let Some(row) = self
+            .provision
+            .as_mut()
+            .and_then(|p| p.rows.iter_mut().find(|r| r.key == key))
+        {
+            row.state = Some(st);
+        }
+    }
+
+    /// Creates (or opens) the workspace and starts the steps.
+    fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(params) = self.provision.as_ref().map(|p| p.params.clone()) else {
+            return;
+        };
         let task = self
             .state
             .store
@@ -1163,6 +1353,7 @@ impl NewThreadView {
     /// time, and the composer closes.
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.provision = None;
+        self.attachments.clear();
         self.touched_prompt = false;
         self.branch_open = false;
         let (h, r) = (self.host_id.clone(), self.repo.clone());
@@ -1266,6 +1457,67 @@ impl NewThreadView {
         agent_logo(name, size, cx).unwrap_or_else(|| {
             icon(IconName::Terminal, size, cx.palette().quiet).into_any_element()
         })
+    }
+
+    /// The draft's attachments under the task: an icon, the name, ×.
+    fn attachment_chips(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.attachments.is_empty() || !self.takes_attachments() {
+            return None;
+        }
+        let p = cx.palette().clone();
+        let chips = self.attachments.iter().map(|a| {
+            let id = a.id;
+            let sel = format!("nt-attachment:{}", a.name);
+            div()
+                .debug_selector(move || sel)
+                .h(px(24.))
+                .max_w(px(240.))
+                .pl(px(8.))
+                .pr(px(2.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(kit::theme::radius::MD)
+                .border_1()
+                .border_color(p.border)
+                .bg(p.muted)
+                .text_size(kit::theme::text::XS)
+                .text_color(p.soft)
+                .child(icon(
+                    if a.is_image() {
+                        IconName::FileImage
+                    } else {
+                        IconName::FileText
+                    },
+                    12.,
+                    p.quiet,
+                ))
+                .child(div().min_w_0().truncate().child(a.name.clone()))
+                .child(
+                    icon_button(
+                        SharedString::from(format!("nt-attachment-remove:{id}")),
+                        IconName::X,
+                        12.,
+                        "Remove",
+                        cx,
+                    )
+                    .debug_selector({
+                        let s = format!("nt-attachment-remove:{}", a.name);
+                        move || s
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_attachment(id, cx))),
+                )
+        });
+        Some(
+            div()
+                .debug_selector(|| "nt-attachments".into())
+                .px(px(12.))
+                .pt(px(6.))
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(chips.collect::<Vec<_>>()),
+        )
     }
 
     fn agent_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1869,20 +2121,35 @@ impl NewThreadView {
             .h(px(32.))
             .tooltip(tip)
             .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)));
+        let takes = self.takes_attachments();
+        let this = cx.entity().downgrade();
+        let ring = p.ring;
         let card = div()
             .debug_selector(|| "nt-card".into())
             .rounded(kit::theme::radius::XL)
             .border_1()
             .border_color(p.border_strong)
             .bg(p.card)
+            // Files dropped from the Finder go with the task.
+            .when(takes, |d| {
+                d.drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(ring))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        let paths = paths.paths().iter().map(|p| p.display().to_string());
+                        this.attach_files(paths.collect(), cx);
+                    }))
+            })
             .child(
                 div().px(px(14.)).pt(px(12.)).child(
                     Textarea::new(&self.prompt)
                         .appearance(false)
                         .text_size(kit::theme::text::BASE)
-                        .line_height(px(22.)),
+                        .line_height(px(22.))
+                        .on_paste(move |item, _, cx| {
+                            this.update(cx, |v, cx| v.paste(item, cx)).unwrap_or(false)
+                        }),
                 ),
             )
+            .children(self.attachment_chips(cx))
             .child(
                 div()
                     .px(px(10.))
@@ -1891,7 +2158,26 @@ impl NewThreadView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(self.agent_picker(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .when(takes, |d| {
+                                d.child(
+                                    icon_button(
+                                        "nt-attach",
+                                        IconName::Paperclip,
+                                        14.,
+                                        "Attach files or images (or drop, or paste them)",
+                                        cx,
+                                    )
+                                    .debug_selector(|| "nt-attach".into())
+                                    .on_click(cx.listener(|this, _, w, cx| this.pick_files(w, cx))),
+                                )
+                            })
+                            .child(self.agent_picker(cx)),
+                    )
                     .child(
                         div()
                             .flex()
