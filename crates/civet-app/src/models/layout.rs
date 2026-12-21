@@ -125,6 +125,9 @@ pub struct Layout {
     pub add_project_after_connect: bool,
     pub confirm: Option<ConfirmRequest>,
     pub remove_worktree: Option<WorktreeRef>,
+    /// A thread card's "Rename…": the threads view turns that thread's
+    /// title into a field (and clears this).
+    pub rename_thread: Option<String>,
 }
 
 /// The right panel opens by default on windows at least this wide.
@@ -153,6 +156,7 @@ impl Layout {
             add_project_after_connect: false,
             confirm: None,
             remove_worktree: None,
+            rename_thread: None,
         }
     }
 
@@ -295,6 +299,11 @@ impl Layout {
 
     pub fn set_remove_worktree(&mut self, req: Option<WorktreeRef>, cx: &mut Context<Self>) {
         self.remove_worktree = req;
+        cx.notify();
+    }
+
+    pub fn set_rename_thread(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        self.rename_thread = key;
         cx.notify();
     }
 }

@@ -214,9 +214,26 @@ pub struct PrefValues {
     pub snoozed_threads: BTreeMap<String, u64>,
     /// Threads the user made Asks (or back into Tasks), by
     /// `logic::threads::thread_key`; a thread not listed is a Task.
-    /// Entries go with their panes (`Store::prune_thread_kinds`).
+    /// Entries go with their panes (`Store::prune_thread_prefs`), as do
+    /// the other per-thread maps below.
     #[serde(default)]
     pub thread_kinds: BTreeMap<String, ThreadKind>,
+    /// A thread's last meaningful interaction (ms since the epoch), by
+    /// `logic::threads::thread_key`: a prompt submitted, a key answering
+    /// its agent's question, a restore from Archived. Viewing it, and
+    /// whatever its agent does, don't count. Orders the threads view.
+    #[serde(default)]
+    pub thread_activity: BTreeMap<String, u64>,
+    /// Pinned threads (thread keys), in the user's order.
+    #[serde(default)]
+    pub pinned_threads: Vec<String>,
+    /// Archived threads (thread keys) and when they were archived (ms):
+    /// out of the list, their sessions untouched.
+    #[serde(default)]
+    pub archived_threads: BTreeMap<String, u64>,
+    /// Threads the user renamed: their names, by thread key.
+    #[serde(default)]
+    pub thread_titles: BTreeMap<String, String>,
     /// The colour theme's id (`kit::theme::THEMES`); an unknown one shows
     /// the default theme and is kept as saved.
     pub theme: String,
@@ -268,6 +285,10 @@ impl Default for PrefValues {
             thread_filter: None,
             snoozed_threads: BTreeMap::new(),
             thread_kinds: BTreeMap::new(),
+            thread_activity: BTreeMap::new(),
+            pinned_threads: Vec::new(),
+            archived_threads: BTreeMap::new(),
+            thread_titles: BTreeMap::new(),
             theme: kit::theme::DEFAULT_THEME.into(),
             extra: Map::new(),
         }
@@ -314,6 +335,72 @@ impl PrefValues {
         self.thread_kinds.get(key).copied().unwrap_or_default()
     }
 
+    /// Stamps a thread's last meaningful interaction (`thread_activity`).
+    pub fn stamp_thread(&mut self, key: &str, now: u64) {
+        self.thread_activity.insert(key.to_owned(), now);
+    }
+
+    /// Pins a thread (at the end of the pins) or unpins it.
+    pub fn pin_thread(&mut self, key: &str, pinned: bool) {
+        let at = self.pinned_threads.iter().position(|k| k == key);
+        match (pinned, at) {
+            (true, None) => self.pinned_threads.push(key.to_owned()),
+            (false, Some(i)) => {
+                self.pinned_threads.remove(i);
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves a pinned thread in front of `before` (None: to the end).
+    pub fn move_thread_pin(&mut self, key: &str, before: Option<&str>) {
+        self.pinned_threads = crate::logic::threads::move_pin(&self.pinned_threads, key, before);
+    }
+
+    /// Archives a thread (unpinned and unsnoozed: it is out of the way)
+    /// or restores it, which counts as an interaction: it comes back on
+    /// top of the list.
+    pub fn archive_thread(&mut self, key: &str, archived: bool, now: u64) {
+        if archived {
+            self.archived_threads.insert(key.to_owned(), now);
+            self.pin_thread(key, false);
+            self.snoozed_threads.remove(key);
+        } else if self.archived_threads.remove(key).is_some() {
+            self.stamp_thread(key, now);
+        }
+    }
+
+    /// Names a thread; an empty name gives it back its own.
+    pub fn rename_thread(&mut self, key: &str, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            self.thread_titles.remove(key);
+        } else {
+            self.thread_titles.insert(key.to_owned(), title.to_owned());
+        }
+    }
+
+    /// Drops what is kept per thread for keys `stale` says are gone.
+    /// Whether anything went.
+    pub fn prune_threads(&mut self, stale: impl Fn(&String) -> bool) -> bool {
+        let before = self.thread_kinds.len()
+            + self.thread_activity.len()
+            + self.pinned_threads.len()
+            + self.archived_threads.len()
+            + self.thread_titles.len();
+        self.thread_kinds.retain(|k, _| !stale(k));
+        self.thread_activity.retain(|k, _| !stale(k));
+        self.pinned_threads.retain(|k| !stale(k));
+        self.archived_threads.retain(|k, _| !stale(k));
+        self.thread_titles.retain(|k, _| !stale(k));
+        let after = self.thread_kinds.len()
+            + self.thread_activity.len()
+            + self.pinned_threads.len()
+            + self.archived_threads.len()
+            + self.thread_titles.len();
+        after != before
+    }
+
     /// `resetPrefs`: the defaults, keeping saved data and the layout
     /// (`KEPT_ON_RESET`).
     pub fn reset(&self) -> Self {
@@ -324,6 +411,10 @@ impl PrefValues {
             thread_filter: self.thread_filter.clone(),
             snoozed_threads: self.snoozed_threads.clone(),
             thread_kinds: self.thread_kinds.clone(),
+            thread_activity: self.thread_activity.clone(),
+            pinned_threads: self.pinned_threads.clone(),
+            archived_threads: self.archived_threads.clone(),
+            thread_titles: self.thread_titles.clone(),
             archived_worktrees: self.archived_worktrees.clone(),
             cleared_labels: self.cleared_labels.clone(),
             host_order: self.host_order.clone(),

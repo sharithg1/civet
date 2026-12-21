@@ -117,6 +117,9 @@ pub enum ViewEvent {
     /// The user typed or pasted into the pane (at most once per
     /// [`INPUT_EVENT_INTERVAL`]).
     Input,
+    /// Bytes went to the pane from the user: every time, with whether
+    /// they submit a line (↩).
+    Sent { submit: bool },
 }
 
 /// Timings for the Phase 0 measurements (docs/GPUI-PORT.md): how long the
@@ -539,11 +542,19 @@ impl TerminalView {
     /// are queued synchronously. Errors are reported at most once per
     /// [`INPUT_ERROR_INTERVAL`] and only while the host is connected.
     pub fn send(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
+        self.write_input(data, true, cx);
+    }
+
+    /// [`Self::send`]; `typed`: the user's input (a focus report isn't:
+    /// no [`ViewEvent::Sent`], so focusing a waiting agent's pane never
+    /// counts as answering it).
+    fn write_input(&mut self, data: Vec<u8>, typed: bool, cx: &mut Context<Self>) {
         if self.screen.closed || data.is_empty() || self.read_only {
             return;
         }
         let Some(io) = &self.io else { return };
         self.stats.input_sent();
+        let submit = crate::logic::threads::submits(&data);
         if let Err(e) = io.write(data) {
             let now = Instant::now();
             let quiet = self
@@ -561,6 +572,9 @@ impl TerminalView {
         {
             self.last_input_event = Some(now);
             cx.emit(ViewEvent::Input);
+        }
+        if typed {
+            cx.emit(ViewEvent::Sent { submit });
         }
         self.restart_blink(cx);
         if self.screen.scroll_to_bottom() {
@@ -608,7 +622,7 @@ impl TerminalView {
         self.focused = true;
         // DECSET 1004: the program asked to hear about focus.
         if self.screen.modes().focus_events {
-            self.send(b"\x1b[I".to_vec(), cx);
+            self.write_input(b"\x1b[I".to_vec(), false, cx);
         }
         self.restart_blink(cx);
         cx.emit(ViewEvent::Focused);

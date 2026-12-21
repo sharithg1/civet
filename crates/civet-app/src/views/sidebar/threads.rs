@@ -1,6 +1,8 @@
 //! The experimental threads view (`threadsSidebar` pref): every agent
 //! session across hosts and projects as a card, grouped by
-//! `logic::threads` (Pinned, Active, then a collapsed "Settled (N)").
+//! `logic::threads`: Pinned (the user's order; drag a pin, or Move up /
+//! down in its menu), Threads (newest meaningful interaction first, never
+//! reordered by what an agent does), then a collapsed "Settled (N)".
 //!
 //! On top: New thread (⌥N: the new-thread composer in the work area,
 //! `views::new_thread`, or an agent tab in a folder project), Search (⌘K),
@@ -13,10 +15,15 @@
 //! first, until it is ready. A card shows its
 //! project (pin, age on the right, in the accent colour when it wants the
 //! user), its title, and its branch with the PR number and a status glyph.
-//! A click focuses the pane, as a notification does (`Store::reveal_pane`);
-//! a right-click offers snooze (into a collapsed "Snoozed (N)" group with
-//! its wake time, until then), its PR and branch, and deleting the thread
-//! (its pane) or its worktree (`menus::thread_menu`).
+//! A click focuses the pane, as a notification does (`Store::reveal_pane`),
+//! and doesn't count as an interaction; a click on the thread already in
+//! focus does nothing. A right-click offers rename (the title turns into a
+//! field), pin / unpin, snooze, Ask / Task, archive, its PR and branch,
+//! and deleting the thread (its pane) or its worktree
+//! (`menus::thread_menu`). Snoozed and archived threads leave the list;
+//! the footer's Snoozed (N) and Archived (N) list them instead
+//! ([`ThreadView`]). Archiving leaves the session running; restoring
+//! brings the thread back on top.
 //!
 //! An Ask (`logic::threads::ThreadKind`) is a question, not work: ⇧⌘N
 //! opens a one-line prompt on top of the list for the filtered project
@@ -40,9 +47,10 @@ use gpui_component::popover::Popover;
 use gpui_component::spinner::Spinner;
 
 use super::project_picker::{PickerEvent, ProjectPicker};
-use super::{Sidebar, nav_item};
+use super::{DragAt, Ghost, Sidebar, drop_line_el, insertion_index, nav_item};
 use crate::app_state::AppState;
 use crate::logic::project_picker::{ChoiceKind, ProjectChoice};
+use crate::logic::reorder::drop_line;
 use crate::logic::threads::{self, Groups, ThreadFacts, ThreadKind, ThreadStatus, thread_key};
 use crate::logic::worktree_view::{agent_name, agent_title, ago, now_ms, worktree_branch};
 use crate::models::layout::{AddProjectRequest, NewWorktreeRequest};
@@ -50,7 +58,35 @@ use crate::models::prefs::{AgentKind, PrefValues, ThreadProject};
 use crate::models::store::{Store, is_folder_repo, is_workspace_repo, ws_key, wt_key};
 use crate::theme::ActivePalette as _;
 use crate::views::chrome::{DotKind, IconName, agent_logo, icon, project_tile, status_dot};
-use crate::views::sidebar::menus::{self, ThreadMenuCtx};
+use crate::views::sidebar::menus::{self, PinMoves, ThreadMenuCtx};
+
+/// What the threads view's list shows: the threads, or (from the footer)
+/// the snoozed or the archived ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThreadView {
+    #[default]
+    List,
+    Snoozed,
+    Archived,
+}
+
+/// A pinned thread while dragged (by its `thread_key`): it drops among
+/// the pins only.
+#[derive(Debug, Clone)]
+pub struct PinDrag(pub String);
+
+/// A thread's title while it is being renamed.
+pub struct Renaming {
+    pub key: String,
+    pub input: Entity<InputState>,
+    _subs: Vec<Subscription>,
+}
+
+impl std::fmt::Debug for Renaming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Renaming").field("key", &self.key).finish()
+    }
+}
 
 /// What "New thread" does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,8 +238,10 @@ pub struct ThreadCard {
     /// It runs in a git project's main checkout (not a worktree of its
     /// own): its card says so.
     pub main_checkout: bool,
-    /// Its `thread_key` (snoozes, kinds).
+    /// Its `thread_key` (snoozes, kinds, pins, archive, name).
     pub snooze_key: String,
+    /// Its pane has the focus now (a click on it does nothing).
+    pub focused: bool,
     /// When it wakes, while snoozed.
     pub snoozed_until: Option<u64>,
     pub facts: ThreadFacts,
@@ -238,14 +276,16 @@ impl Sidebar {
                     continue;
                 }
                 let k = wt_key(host_id, repo_id);
-                let pinned = prefs.pinned_repos.contains_key(&k);
                 let hidden = prefs.hidden_repos.contains_key(&k);
                 for wt in store.worktrees.get(&k).into_iter().flatten() {
                     let key = ws_key(host_id, &wt.id.0);
                     let archived = prefs.archived_worktrees.contains_key(&key);
                     let unread = store.unread.get(&key).copied();
-                    let stamp = prefs.worktree_activity.get(&key).copied().unwrap_or(0);
                     let pull = store.worktree_pull_request(host_id, wt).cloned();
+                    // Its PR merged: the work is done, the thread settles.
+                    let merged = pull
+                        .as_ref()
+                        .is_some_and(|p| p.state == civet_proto::PullRequestState::Merged);
                     let mut panes = store.panes_of_worktree(host_id, &wt.id.0);
                     panes.sort_by_key(|p| p.id);
                     for p in panes {
@@ -262,12 +302,17 @@ impl Sidebar {
                         let status =
                             ThreadStatus::of(p.status, p.exited, p.exit_code, unread, connected)
                                 .of_kind(kind);
-                        // An Ask's age is its own (when it went quiet): the
-                        // main checkout's activity is everyone's.
-                        let last = match kind {
-                            ThreadKind::Ask => store.pane_quiet_since(host_id, p),
-                            ThreadKind::Task => p.created_at_ms.max(stamp),
-                        };
+                        // The thread's own interactions, never its
+                        // worktree's (a selection stamps that).
+                        let last = prefs
+                            .thread_activity
+                            .get(&snooze_key)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(p.created_at_ms);
+                        let is_focused = focused
+                            .as_ref()
+                            .is_some_and(|(h, id)| h == host_id && *id == p.id);
                         let snoozed_until = prefs
                             .snoozed_threads
                             .get(&snooze_key)
@@ -279,11 +324,17 @@ impl Sidebar {
                             pane: p.id,
                             project: repo.repo.name.clone(),
                             host_label: many_hosts.then(|| store.host_label(host_id)),
-                            title: threads::thread_title(
-                                agent_title(p),
-                                p.prompt.clone(),
-                                &agent_name(p),
-                            ),
+                            title: prefs
+                                .thread_titles
+                                .get(&snooze_key)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    threads::thread_title(
+                                        agent_title(p),
+                                        p.prompt.clone(),
+                                        &agent_name(p),
+                                    )
+                                }),
                             branch: worktree_branch(wt),
                             linked: !wt.is_main
                                 && !is_folder_repo(Some(repo))
@@ -293,19 +344,21 @@ impl Sidebar {
                             agent: p.agent.clone(),
                             kind,
                             main_checkout: wt.is_main && !is_folder_repo(Some(repo)),
-                            snooze_key,
+                            focused: is_focused,
                             snoozed_until,
                             facts: ThreadFacts {
                                 status,
                                 last,
-                                pinned,
+                                pin: prefs.pinned_threads.iter().position(|k| *k == snooze_key),
                                 shelved: hidden || archived,
-                                selected: focused
-                                    .as_ref()
-                                    .is_some_and(|(h, id)| h == host_id && *id == p.id),
+                                merged,
+                                selected: is_focused,
                                 snoozed: snoozed_until.is_some(),
+                                archived: prefs.archived_threads.get(&snooze_key).copied(),
                                 ask: kind == ThreadKind::Ask,
+                                quiet_since: store.pane_quiet_since(host_id, p),
                             },
+                            snooze_key,
                         });
                     }
                 }
@@ -491,8 +544,114 @@ impl Sidebar {
         self.settled_open
     }
 
-    pub fn toggle_snoozed(&mut self, cx: &mut Context<Self>) {
-        self.snoozed_open = !self.snoozed_open;
+    /// What the list shows (the footer's Snoozed / Archived).
+    pub fn thread_view(&self) -> ThreadView {
+        self.thread_view
+    }
+
+    /// Shows the snoozed or archived threads, or (the same again, or
+    /// `List`) the threads.
+    pub fn set_thread_view(&mut self, view: ThreadView, cx: &mut Context<Self>) {
+        self.thread_view = if self.thread_view == view {
+            ThreadView::List
+        } else {
+            view
+        };
+        self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    /// The thread being renamed, if any.
+    pub fn renaming(&self) -> Option<&Renaming> {
+        self.renaming.as_ref()
+    }
+
+    /// "Rename…": the card's title turns into a field holding its name;
+    /// ↩ or leaving it saves, Esc cancels.
+    pub fn start_rename(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let g = self.thread_groups(cx);
+        let Some(card) = [&g.pinned, &g.threads, &g.settled, &g.snoozed, &g.archived]
+            .into_iter()
+            .flatten()
+            .find(|c| c.snooze_key == key)
+        else {
+            return;
+        };
+        let title = card.title.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        let subs =
+            vec![
+                cx.subscribe_in(&input, window, |this, _, e: &InputEvent, _, cx| match e {
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(cx),
+                    _ => {}
+                }),
+            ];
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.renaming = Some(Renaming {
+            key,
+            input,
+            _subs: subs,
+        });
+        cx.notify();
+    }
+
+    /// Saves the name being edited (an empty one gives the thread back its
+    /// own).
+    pub fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.renaming.take() else {
+            return;
+        };
+        let title = r.input.read(cx).value().to_string();
+        self.state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| v.rename_thread(&r.key, &title))
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        if self.renaming.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// A pin dragged over the `i`th of the `n` pins shown.
+    fn pin_drag_move(
+        &mut self,
+        i: usize,
+        n: usize,
+        e: &gpui::DragMoveEvent<PinDrag>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(to) = insertion_index(e.event.position.y, e.bounds, i, n) else {
+            return;
+        };
+        let at = DragAt {
+            id: e.drag(cx).0.clone(),
+            to,
+        };
+        if self.pin_drag.as_ref() != Some(&at) {
+            self.pin_drag = Some(at);
+            cx.notify();
+        }
+    }
+
+    /// Drops a dragged pin where its line shows, among the `shown` pins:
+    /// in front of the one there, or after the last one shown.
+    fn drop_pin(&mut self, d: &PinDrag, shown: &[String], cx: &mut Context<Self>) {
+        let Some(at) = self.pin_drag.take().filter(|a| a.id == d.0) else {
+            return;
+        };
+        let order = self.state.prefs.read(cx).get().pinned_threads.clone();
+        let before = match shown.get(at.to) {
+            Some(k) => Some(k.clone()),
+            None => shown
+                .last()
+                .and_then(|last| order.iter().position(|k| k == last))
+                .and_then(|i| order.get(i + 1).cloned()),
+        };
+        self.state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| v.move_thread_pin(&d.0, before.as_deref()))
+        });
         cx.notify();
     }
 
@@ -623,6 +782,8 @@ impl Sidebar {
             .repo(&host_id, &repo)
             .map_or_else(|| repo.clone(), |r| r.repo.name.clone());
         let placeholder = format!("Ask about {name}…");
+        // Its card is on the list, not in the Snoozed / Archived views.
+        self.thread_view = ThreadView::List;
         match &mut self.quick_ask {
             Some(q) => {
                 q.host_id = host_id;
@@ -863,8 +1024,14 @@ impl Sidebar {
             )
     }
 
-    /// A thread's card.
-    fn thread_card(&self, c: &ThreadCard, cx: &App) -> impl IntoElement + use<> {
+    /// A thread's card; `pins`: its place among the pins shown (it drags
+    /// among them).
+    fn thread_card(
+        &self,
+        c: &ThreadCard,
+        pins: Option<(usize, &[String])>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = cx.palette().clone();
         let now = now_ms();
         let f = c.facts;
@@ -894,7 +1061,16 @@ impl Sidebar {
                     .text_color(p.quiet)
                     .child(project),
             )
-            .when(f.pinned, |d| d.child(icon(IconName::Pin, 12., p.dim)))
+            .when(f.pin.is_some(), |d| {
+                d.child(
+                    div()
+                        .debug_selector({
+                            let s = format!("{}:pin", c.selector());
+                            move || s
+                        })
+                        .child(icon(IconName::Pin, 12., p.dim)),
+                )
+            })
             .child(match c.snoozed_until {
                 Some(t) => div()
                     .flex_none()
@@ -909,16 +1085,31 @@ impl Sidebar {
                     .text_color(age_color)
                     .child(ago(f.last, now)),
             });
-        let title = div()
-            .min_w_0()
-            .truncate()
-            .text_size(kit::theme::text::BASE)
-            .line_height(kit::theme::text::BASE_LINE)
-            .when(bright, |d| {
-                d.text_color(p.body).font_weight(gpui::FontWeight::MEDIUM)
-            })
-            .when(!bright, |d| d.text_color(p.quiet))
-            .child(c.title.clone());
+        let renaming = self
+            .renaming
+            .as_ref()
+            .filter(|r| r.key == c.snooze_key)
+            .map(|r| r.input.clone());
+        let title = match &renaming {
+            Some(input) => div()
+                .debug_selector({
+                    let s = format!("{}:rename", c.selector());
+                    move || s
+                })
+                .child(Input::new(input).small())
+                .into_any_element(),
+            None => div()
+                .min_w_0()
+                .truncate()
+                .text_size(kit::theme::text::BASE)
+                .line_height(kit::theme::text::BASE_LINE)
+                .when(bright, |d| {
+                    d.text_color(p.body).font_weight(gpui::FontWeight::MEDIUM)
+                })
+                .when(!bright, |d| d.text_color(p.quiet))
+                .child(c.title.clone())
+                .into_any_element(),
+        };
         let glyph: AnyElement = match f.status {
             ThreadStatus::Working => Spinner::new().xsmall().color(p.quiet).into_any_element(),
             ThreadStatus::NeedsInput => status_dot(DotKind::Wait, 6., cx).into_any_element(),
@@ -1008,7 +1199,16 @@ impl Sidebar {
                 .child(glyph),
         );
         let (h, w, pane) = (c.host_id.clone(), c.worktree.clone(), c.pane);
-        div()
+        let focused = c.focused;
+        let pin_moves = pins.map(|(i, shown)| {
+            let order = &self.state.prefs.read(cx).get().pinned_threads;
+            PinMoves {
+                up: threads::pin_target(order, shown, i, -1),
+                down: threads::pin_target(order, shown, i, 1),
+            }
+        });
+        let dragging = self.pin_drag.as_ref().is_some_and(|d| d.id == c.snooze_key);
+        let card = div()
             .id(SharedString::from(sel.clone()))
             .debug_selector(move || sel)
             .mx(px(8.))
@@ -1021,61 +1221,199 @@ impl Sidebar {
             .cursor_pointer()
             .when(f.selected, |d| d.bg(p.muted))
             .when(!f.selected, |d| d.hover(move |s| s.bg(hover)))
-            .on_click(move |_, _, cx| {
-                close_composer(cx);
-                if let Some(s) = AppState::try_store(cx) {
-                    s.update(cx, |s, cx| s.reveal_pane(&h, Some(&w), pane, cx));
-                }
+            .when(dragging, |d| d.opacity(0.5))
+            .when(renaming.is_some(), |d| {
+                d.on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.cancel_rename(cx);
+                    }
+                }))
+            })
+            .when(renaming.is_none(), |d| {
+                d.on_click(move |_, _, cx| {
+                    // The thread in focus and shown already: nothing to
+                    // do (the composer or the host stats over it aside).
+                    let covered = AppState::try_global(cx).is_some_and(|s| {
+                        let l = s.layout.read(cx);
+                        l.new_thread.is_some() || l.stats_open
+                    });
+                    if focused && !covered {
+                        return;
+                    }
+                    close_composer(cx);
+                    if let Some(s) = AppState::try_store(cx) {
+                        s.update(cx, |s, cx| s.reveal_pane(&h, Some(&w), pane, cx));
+                    }
+                })
             })
             .child(head)
             .child(title)
-            .child(foot)
-            .context_menu(self.row_menu(menus::thread_menu(&ThreadMenuCtx {
-                host_id: c.host_id.clone(),
-                worktree: c.worktree.clone(),
-                pane: c.pane,
-                snooze_key: c.snooze_key.clone(),
-                snoozed: c.snoozed_until.is_some(),
-                kind: c.kind,
-                pr: c.pull.clone(),
-                branch: c.linked.then(|| c.branch.clone()),
-            })))
+            .child(foot);
+        let card = match pins {
+            Some(_) => card.on_drag(PinDrag(c.snooze_key.clone()), |_, _, _, cx| {
+                cx.new(|_| Ghost)
+            }),
+            None => card,
+        };
+        let card = card.context_menu(self.row_menu(menus::thread_menu(&ThreadMenuCtx {
+            host_id: c.host_id.clone(),
+            worktree: c.worktree.clone(),
+            pane: c.pane,
+            snooze_key: c.snooze_key.clone(),
+            snoozed: c.snoozed_until.is_some(),
+            archived: f.archived.is_some(),
+            pin: pin_moves,
+            kind: c.kind,
+            pr: c.pull.clone(),
+            branch: c.linked.then(|| c.branch.clone()),
+        })));
+        let Some((i, shown)) = pins else {
+            return card.into_any_element();
+        };
+        // A pin drags among the pins: a line where it would go.
+        let n = shown.len();
+        let line = self
+            .pin_drag
+            .as_ref()
+            .and_then(|d| drop_line(shown, &d.id, d.to, i));
+        let shown = shown.to_vec();
+        div()
+            .id(SharedString::from(format!("pin:{}", c.selector())))
+            .relative()
+            .on_drag_move(
+                cx.listener(move |this, e: &gpui::DragMoveEvent<PinDrag>, _, cx| {
+                    this.pin_drag_move(i, n, e, cx)
+                }),
+            )
+            .on_drop(cx.listener(move |this, d: &PinDrag, _, cx| this.drop_pin(d, &shown, cx)))
+            .children(drop_line_el(line, cx))
+            .child(card)
+            .into_any_element()
     }
 
-    /// The "Snoozed (N)" row, like Settled's; in the attention colour while
-    /// a snoozed thread needs the user.
-    fn snoozed_row(&self, g: &[ThreadCard], cx: &mut Context<Self>) -> Stateful<Div> {
+    /// The footer's Snoozed (N) and Archived (N): each shows those threads
+    /// in place of the list (again: back to it). Snoozed is in the
+    /// attention colour while a snoozed thread needs the user. Each shows
+    /// once it has threads (or is open).
+    fn threads_footer(&self, g: &Groups<ThreadCard>, cx: &mut Context<Self>) -> Div {
         let p = cx.palette().clone();
-        let wants = g.iter().any(|c| c.facts.status.wants_attention());
-        let (hover, quiet) = (p.hover, p.quiet);
+        let wants = g.snoozed.iter().any(|c| c.facts.status.wants_attention());
+        let row = |id: &'static str,
+                   view: ThreadView,
+                   name: IconName,
+                   label: &'static str,
+                   n: usize,
+                   cx: &mut Context<Self>| {
+            let open = self.thread_view == view;
+            let (hover, body) = (p.hover, p.body);
+            let color = if view == ThreadView::Snoozed && wants {
+                p.status_wait
+            } else {
+                p.soft
+            };
+            (open || n > 0).then(|| {
+                div()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(kit::theme::radius::MD)
+                    .px(px(8.))
+                    .text_size(kit::theme::text::SM)
+                    .text_color(color)
+                    .cursor_pointer()
+                    .when(open, |d| d.bg(p.muted).text_color(body))
+                    .hover(move |s| s.bg(hover).text_color(body))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_thread_view(view, cx)))
+                    .child(icon(name, 14., p.quiet))
+                    .child(div().min_w_0().flex_1().truncate().child(label))
+                    .child(div().flex_none().text_color(p.dim).child(n.to_string()))
+            })
+        };
+        let snoozed = row(
+            "threads-footer-snoozed",
+            ThreadView::Snoozed,
+            IconName::AlarmClock,
+            "Snoozed",
+            g.snoozed.len(),
+            cx,
+        );
+        let archived = row(
+            "threads-footer-archived",
+            ThreadView::Archived,
+            IconName::Archive,
+            "Archived",
+            g.archived.len(),
+            cx,
+        );
         div()
-            .id("threads-snoozed")
-            .debug_selector(|| "threads-snoozed".into())
-            .mx(px(8.))
-            .mt(px(8.))
-            .h(px(28.))
+            .flex_none()
             .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded(kit::theme::radius::MD)
+            .flex_col()
+            .gap(px(1.))
             .px(px(8.))
-            .text_size(kit::theme::text::SM)
-            .text_color(if wants { p.status_wait } else { p.dim })
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover).text_color(quiet))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_snoozed(cx)))
-            .child(icon(IconName::AlarmClock, 12., p.dim))
-            .child(div().flex_none().child(format!("Snoozed ({})", g.len())))
-            .child(div().flex_1().h(px(1.)).bg(p.border_subtle))
-            .child(icon(
-                if self.snoozed_open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                },
-                14.,
-                p.dim,
-            ))
+            .when(snoozed.is_some() || archived.is_some(), |d| {
+                d.pt(px(6.)).border_t_1().border_color(p.border_subtle)
+            })
+            .children(snoozed)
+            .children(archived)
+    }
+
+    /// The snoozed or archived threads (the footer's views): a way back,
+    /// then their cards.
+    fn shelf_list(&self, g: &Groups<ThreadCard>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = cx.palette().clone();
+        let (cards, label, none) = match self.thread_view {
+            ThreadView::Snoozed => (&g.snoozed, "Snoozed", "No snoozed threads."),
+            _ => (&g.archived, "Archived", "No archived threads."),
+        };
+        let (hover, quiet) = (p.hover, p.quiet);
+        let mut out = vec![
+            div()
+                .id("threads-view-back")
+                .debug_selector(|| "threads-view-back".into())
+                .mx(px(8.))
+                .mb(px(4.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(kit::theme::radius::MD)
+                .px(px(8.))
+                .text_size(kit::theme::text::SM)
+                .text_color(p.dim)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover).text_color(quiet))
+                .on_click(cx.listener(|this, _, _, cx| this.set_thread_view(ThreadView::List, cx)))
+                .child(icon(IconName::ChevronLeft, 14., p.dim))
+                .child(
+                    div()
+                        .flex_none()
+                        .child(format!("{label} ({})", cards.len())),
+                )
+                .child(div().flex_1().h(px(1.)).bg(p.border_subtle))
+                .into_any_element(),
+        ];
+        if cards.is_empty() {
+            out.push(
+                div()
+                    .debug_selector(|| "threads-view-empty".into())
+                    .mx(px(8.))
+                    .px(px(8.))
+                    .py(px(8.))
+                    .text_size(kit::theme::text::SM)
+                    .text_color(p.dim)
+                    .child(none)
+                    .into_any_element(),
+            );
+        }
+        for c in cards {
+            out.push(self.thread_card(c, None, cx));
+        }
+        out
     }
 
     /// The "Settled (N)" row: a rule and a chevron; toggles the group.
@@ -1112,9 +1450,12 @@ impl Sidebar {
             ))
     }
 
-    /// The scrolling list: Pinned, a rule, Active, Snoozed, then Settled.
-    fn threads_list(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let g = self.thread_groups(cx);
+    /// The scrolling list: Pinned, a rule, Threads, then Settled (or the
+    /// footer's snoozed / archived threads).
+    fn threads_list(&self, g: &Groups<ThreadCard>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.thread_view != ThreadView::List {
+            return self.shelf_list(g, cx);
+        }
         let p = cx.palette().clone();
         let mut out: Vec<AnyElement> = Vec::new();
         let ask = self.quick_ask_card(cx);
@@ -1122,17 +1463,32 @@ impl Sidebar {
         let pending = self.pending_card(cx);
         let has_pending = pending.is_some() || self.quick_ask.is_some();
         out.extend(pending.map(IntoElement::into_any_element));
-        if g.is_empty() && has_pending {
+        if g.listed() == 0 && has_pending {
             return out;
         }
         if g.is_empty() {
             out.push(self.empty_threads(cx).into_any_element());
             return out;
         }
-        for c in &g.pinned {
-            out.push(self.thread_card(c, cx).into_any_element());
+        if g.listed() == 0 {
+            out.push(
+                div()
+                    .debug_selector(|| "threads-all-away".into())
+                    .mx(px(8.))
+                    .px(px(8.))
+                    .py(px(8.))
+                    .text_size(kit::theme::text::SM)
+                    .text_color(p.dim)
+                    .child("Every thread here is snoozed or archived (below).")
+                    .into_any_element(),
+            );
+            return out;
         }
-        if !g.pinned.is_empty() && !g.active.is_empty() {
+        let shown: Vec<String> = g.pinned.iter().map(|c| c.snooze_key.clone()).collect();
+        for (i, c) in g.pinned.iter().enumerate() {
+            out.push(self.thread_card(c, Some((i, &shown)), cx));
+        }
+        if !g.pinned.is_empty() && !g.threads.is_empty() {
             out.push(
                 div()
                     .debug_selector(|| "threads-pinned-rule".into())
@@ -1143,22 +1499,14 @@ impl Sidebar {
                     .into_any_element(),
             );
         }
-        for c in &g.active {
-            out.push(self.thread_card(c, cx).into_any_element());
-        }
-        if !g.snoozed.is_empty() {
-            out.push(self.snoozed_row(&g.snoozed, cx).into_any_element());
-            if self.snoozed_open {
-                for c in &g.snoozed {
-                    out.push(self.thread_card(c, cx).into_any_element());
-                }
-            }
+        for c in &g.threads {
+            out.push(self.thread_card(c, None, cx));
         }
         if !g.settled.is_empty() {
             out.push(self.settled_row(g.settled.len(), cx).into_any_element());
             if self.settled_open {
                 for c in &g.settled {
-                    out.push(self.thread_card(c, cx).into_any_element());
+                    out.push(self.thread_card(c, None, cx));
                 }
             }
         }
@@ -1330,9 +1678,11 @@ impl Sidebar {
         )
     }
 
-    /// The threads view's body between the top bar and the footer.
-    pub(super) fn threads_body(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
-        let list = self.threads_list(cx);
+    /// The threads view's body between the top bar and the footer: the
+    /// nav, the list, and the footer's Snoozed / Archived.
+    pub(super) fn threads_body(&self, cx: &mut Context<Self>) -> [AnyElement; 3] {
+        let g = self.thread_groups(cx);
+        let list = self.threads_list(&g, cx);
         [
             self.threads_nav(cx).into_any_element(),
             div()
@@ -1349,6 +1699,7 @@ impl Sidebar {
                 .gap(px(2.))
                 .children(list)
                 .into_any_element(),
+            self.threads_footer(&g, cx).into_any_element(),
         ]
     }
 }

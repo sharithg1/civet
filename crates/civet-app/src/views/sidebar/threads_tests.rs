@@ -6,7 +6,7 @@ use civet_client::events::{HostState, RepoKind};
 use civet_proto::{AgentStatus, PaneId, WorktreeId};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 
-use super::threads::NewThread;
+use super::threads::{NewThread, ThreadView};
 use super::*;
 use crate::app_state::AppState;
 use crate::logic::project_picker::ChoiceKind;
@@ -144,12 +144,12 @@ fn the_pref_swaps_the_tree_for_the_threads_live(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn threads_sort_by_attention_with_quiet_ones_settled(cx: &mut TestAppContext) {
+fn threads_sort_by_interaction_with_quiet_ones_settled(cx: &mut TestAppContext) {
     let _state = seeded(cx, true);
     let (view, vcx) = open(cx);
-    // Waiting, then working, then the recent idle one; the shell is no
-    // thread and the old idle one is settled (collapsed).
-    let order = ["thread:h:2", "thread:h:1", "thread:h:3", "threads-settled"];
+    // Newest first (started 1 h, 5 h, 9 h ago), whatever each is doing;
+    // the shell is no thread and the old idle one is settled (collapsed).
+    let order = ["thread:h:3", "thread:h:1", "thread:h:2", "threads-settled"];
     for w in order.windows(2) {
         assert!(top(vcx, w[0]) < top(vcx, w[1]), "{} above {}", w[0], w[1]);
     }
@@ -162,9 +162,9 @@ fn threads_sort_by_attention_with_quiet_ones_settled(cx: &mut TestAppContext) {
         let g = view.read(cx).thread_groups(cx);
         assert_eq!(g.settled.len(), 1);
         assert_eq!(g.settled[0].title, "Task 4");
-        assert_eq!(g.active[0].project, "r");
-        assert_eq!(g.active[0].branch, "b");
-        assert!(g.active[0].linked);
+        assert_eq!(g.threads[2].project, "r");
+        assert_eq!(g.threads[2].branch, "b");
+        assert!(g.threads[2].linked);
         assert!(!g.settled[0].linked, "the main checkout");
     });
     // Settled opens below the active threads.
@@ -176,18 +176,25 @@ fn threads_sort_by_attention_with_quiet_ones_settled(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn pinned_projects_lead_above_a_rule(cx: &mut TestAppContext) {
+fn pinned_threads_lead_above_a_rule_and_a_pinned_project_doesnt(cx: &mut TestAppContext) {
     let state = seeded(cx, true);
-    vcx_pin(&state, cx, "s");
-    let (_view, vcx) = open(cx);
-    assert!(top(vcx, "thread:h:3") < top(vcx, "threads-pinned-rule"));
-    assert!(top(vcx, "threads-pinned-rule") < top(vcx, "thread:h:2"));
-}
-
-fn vcx_pin(state: &AppState, cx: &mut TestAppContext, repo: &str) {
+    // A pinned project (the classic sidebar's) pins none of its threads.
     state
         .store
-        .update(cx, |s, cx| s.set_repo_pinned("h", repo, true, cx));
+        .update(cx, |s, cx| s.set_repo_pinned("h", "s", true, cx));
+    let (_view, vcx) = open(cx);
+    assert!(!drawn(vcx, "threads-pinned-rule"));
+    assert!(!drawn(vcx, "thread:h:3:pin"));
+    let k = key(&state, vcx, 2);
+    vcx.update(|_, cx| {
+        state
+            .prefs
+            .update(cx, |p, cx| p.update(cx, |v| v.pin_thread(&k, true)))
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "thread:h:2:pin"));
+    assert!(top(vcx, "thread:h:2") < top(vcx, "threads-pinned-rule"));
+    assert!(top(vcx, "threads-pinned-rule") < top(vcx, "thread:h:3"));
 }
 
 #[gpui::test]
@@ -221,7 +228,7 @@ fn clicking_a_thread_focuses_its_pane(cx: &mut TestAppContext) {
         assert_eq!(s.focused_pane(), Some(("h".to_owned(), PaneId(2))));
         // The card is the selected one now.
         let g = view.read(cx).thread_groups(cx);
-        let card = g.active.iter().find(|c| c.pane == PaneId(2)).unwrap();
+        let card = g.threads.iter().find(|c| c.pane == PaneId(2)).unwrap();
         assert!(card.facts.selected);
     });
     // Another thread in another project.
@@ -488,22 +495,23 @@ fn a_thread_snoozes_from_its_menu_and_comes_back(cx: &mut TestAppContext) {
     ] {
         assert!(drawn(vcx, &format!("menu:{item}")), "{item} in the menu");
     }
+    assert!(!drawn(vcx, "threads-footer-snoozed"), "nothing snoozed yet");
     click(vcx, "menu:Snooze for 1 hour");
     assert!(snoozed(&state, vcx, 1));
-    assert!(!drawn(vcx, "thread:h:1"), "out of Active");
-    assert!(
-        drawn(vcx, "threads-snoozed"),
-        "into a collapsed Snoozed group"
-    );
-    click(vcx, "threads-snoozed");
+    assert!(!drawn(vcx, "thread:h:1"), "out of the list");
+    // The footer lists it, in place of the list.
+    click(vcx, "threads-footer-snoozed");
     assert!(drawn(vcx, "thread:h:1"));
-    assert!(top(vcx, "threads-snoozed") < top(vcx, "thread:h:1"));
+    assert!(!drawn(vcx, "thread:h:2"), "only the snoozed ones");
+    assert!(top(vcx, "threads-view-back") < top(vcx, "thread:h:1"));
     // Its menu wakes it.
     right_click(vcx, "thread:h:1");
     assert!(!drawn(vcx, "menu:Snooze for 1 hour"));
     click(vcx, "menu:Unsnooze");
     assert!(!snoozed(&state, vcx, 1));
-    assert!(!drawn(vcx, "threads-snoozed"));
+    assert!(drawn(vcx, "threads-view-empty"));
+    click(vcx, "threads-view-back");
+    assert!(!drawn(vcx, "threads-footer-snoozed"));
     assert!(drawn(vcx, "thread:h:1"));
 }
 
@@ -521,24 +529,26 @@ fn a_snoozed_thread_wakes_on_time(cx: &mut TestAppContext) {
     });
     draw(vcx);
     assert!(!drawn(vcx, "thread:h:2"));
-    assert!(drawn(vcx, "threads-snoozed"));
+    assert!(drawn(vcx, "threads-footer-snoozed"));
     std::thread::sleep(std::time::Duration::from_millis(80));
     vcx.executor()
         .advance_clock(std::time::Duration::from_millis(100));
     draw(vcx);
     assert!(drawn(vcx, "thread:h:2"), "back without any other redraw");
-    assert!(!drawn(vcx, "threads-snoozed"));
+    assert!(!drawn(vcx, "threads-footer-snoozed"));
 }
 
 #[test]
 fn the_thread_menu_fits_the_thread() {
-    use crate::views::sidebar::menus::{ThreadMenuCtx, labels, thread_menu};
+    use crate::views::sidebar::menus::{PinMoves, ThreadMenuCtx, labels, thread_menu};
     let main = ThreadMenuCtx {
         host_id: "h".into(),
         worktree: "main".into(),
         pane: PaneId(4),
         snooze_key: "h\u{0}4\u{0}1".into(),
         snoozed: true,
+        archived: false,
+        pin: None,
         kind: ThreadKind::Task,
         pr: None,
         branch: None,
@@ -546,15 +556,66 @@ fn the_thread_menu_fits_the_thread() {
     // The main checkout: no branch to copy, no worktree to remove.
     assert_eq!(
         labels(&thread_menu(&main)),
-        ["Unsnooze", "---", "Mark as Ask", "---", "Delete thread"]
+        [
+            "Rename…",
+            "Pin thread",
+            "---",
+            "Unsnooze",
+            "---",
+            "Mark as Ask",
+            "Archive thread",
+            "---",
+            "Delete thread"
+        ]
     );
     let ask = ThreadMenuCtx {
         kind: ThreadKind::Ask,
-        ..main
+        ..main.clone()
     };
     assert_eq!(
         labels(&thread_menu(&ask)),
-        ["Unsnooze", "---", "Mark as Task", "---", "Delete thread"]
+        [
+            "Rename…",
+            "Pin thread",
+            "---",
+            "Unsnooze",
+            "---",
+            "Mark as Task",
+            "Archive thread",
+            "---",
+            "Delete thread"
+        ]
+    );
+    // Pinned: unpin, and move among the pins where it can.
+    let pinned = ThreadMenuCtx {
+        snoozed: false,
+        pin: Some(PinMoves {
+            up: None,
+            down: Some(None),
+        }),
+        ..main.clone()
+    };
+    // The first pin can't go up: disabled.
+    assert_eq!(
+        labels(&thread_menu(&pinned))[..4],
+        ["Rename…", "Unpin thread", "(Move up)", "Move down"]
+    );
+    // Archived: restore it; nothing to pin, snooze or archive.
+    let archived = ThreadMenuCtx {
+        archived: true,
+        snoozed: false,
+        ..main
+    };
+    assert_eq!(
+        labels(&thread_menu(&archived)),
+        [
+            "Rename…",
+            "Restore thread",
+            "---",
+            "Mark as Ask",
+            "---",
+            "Delete thread"
+        ]
     );
 }
 
@@ -672,7 +733,7 @@ fn an_ask_card_shows_a_marker_not_a_branch_and_is_never_finished(cx: &mut TestAp
     assert!(!drawn(vcx, "thread:h:1:ask"), "a Task has no marker");
     vcx.update(|_, cx| {
         let g = view.read(cx).thread_groups(cx);
-        let c = g.active.iter().find(|c| c.pane == PaneId(6)).unwrap();
+        let c = g.threads.iter().find(|c| c.pane == PaneId(6)).unwrap();
         assert_eq!(c.kind, ThreadKind::Ask);
         assert!(c.facts.ask);
     });
@@ -682,14 +743,15 @@ fn an_ask_card_shows_a_marker_not_a_branch_and_is_never_finished(cx: &mut TestAp
 fn a_quiet_ask_settles_after_a_few_minutes(cx: &mut TestAppContext) {
     let state = seeded(cx, true);
     seed_done_ask(&state, cx, ASK_SETTLE_MS + 60 * 1000);
-    // Its project is pinned: a Task there would stay on top.
-    vcx_pin(&state, cx, "r");
     let (view, vcx) = open(cx);
     assert!(!drawn(vcx, "thread:h:6"), "settled (collapsed)");
     vcx.update(|_, cx| {
         let g = view.read(cx).thread_groups(cx);
         assert!(g.settled.iter().any(|c| c.pane == PaneId(6)));
-        assert!(g.pinned.iter().any(|c| c.pane == PaneId(1)), "a Task stays");
+        assert!(
+            g.threads.iter().any(|c| c.pane == PaneId(1)),
+            "a Task stays"
+        );
     });
     // Waiting on the user again: back in front.
     vcx.update(|_, cx| {
@@ -832,6 +894,12 @@ fn quick_ask_opens_on_the_current_project_and_esc_closes_it(cx: &mut TestAppCont
         })
     });
     vcx.update(|_, cx| assert_eq!(view.read(cx).quick_ask().unwrap().repo, "r"));
+    // From the Archived view, it opens on the list.
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.set_thread_view(ThreadView::Archived, cx)));
+    vcx.update(|window, cx| view.update(cx, |v, cx| v.open_quick_ask(window, cx)));
+    draw(vcx);
+    vcx.update(|_, cx| assert_eq!(view.read(cx).thread_view(), ThreadView::List));
+    assert!(drawn(vcx, "quick-ask-input"));
     // ↩ on an empty question does nothing; Esc closes.
     vcx.simulate_keystrokes("enter");
     draw(vcx);
@@ -893,7 +961,7 @@ fn a_started_ask_is_listed_as_an_ask_and_shown(cx: &mut TestAppContext) {
 fn selected(view: &Entity<Sidebar>, vcx: &mut VisualTestContext, pane: u64) -> bool {
     vcx.update(|_, cx| {
         let g = view.read(cx).thread_groups(cx);
-        [&g.pinned, &g.active, &g.snoozed, &g.settled]
+        [&g.pinned, &g.threads, &g.snoozed, &g.settled, &g.archived]
             .into_iter()
             .flatten()
             .find(|c| c.pane == PaneId(pane))
@@ -943,4 +1011,454 @@ fn a_thread_stays_selected_while_another_tab_of_its_worktree_has_focus(cx: &mut 
     click(vcx, "thread:h:3");
     assert!(selected(&view, vcx, 3));
     assert!(!selected(&view, vcx, 6));
+}
+
+// ── Priority: what moves a thread, and what doesn't ─────────────────────
+
+/// The listed cards' panes, top to bottom (pinned, then threads).
+fn order(view: &Entity<Sidebar>, vcx: &mut VisualTestContext) -> Vec<u64> {
+    vcx.update(|_, cx| {
+        let g = view.read(cx).thread_groups(cx);
+        g.pinned
+            .iter()
+            .chain(&g.threads)
+            .map(|c| c.pane.0)
+            .collect()
+    })
+}
+
+fn set_status(state: &AppState, vcx: &mut VisualTestContext, pane: u64, status: AgentStatus) {
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            let p = s
+                .panes
+                .get_mut("h")
+                .unwrap()
+                .get_mut(&PaneId(pane))
+                .unwrap();
+            p.info.status = status;
+            s.status_at.insert(ws_key("h", &pane.to_string()), now_ms());
+            cx.notify();
+        })
+    });
+    draw(vcx);
+}
+
+#[gpui::test]
+fn selecting_a_thread_never_moves_or_stamps_it(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    assert_eq!(order(&view, vcx), [3, 1, 2]);
+    // The oldest one, then another: clicks are views, not work.
+    click(vcx, "thread:h:2");
+    click(vcx, "thread:h:1");
+    assert_eq!(order(&view, vcx), [3, 1, 2]);
+    vcx.update(|_, cx| assert!(state.prefs.read(cx).get().thread_activity.is_empty()));
+}
+
+#[gpui::test]
+fn clicking_the_thread_in_focus_does_nothing(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (_view, vcx) = open(cx);
+    click(vcx, "thread:h:2");
+    // News arrives for its worktree while the user is in it; a click on
+    // the same card doesn't reselect (which would clear it).
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.unread.insert(ws_key("h", "b"), AgentStatus::Done);
+            cx.notify();
+        })
+    });
+    click(vcx, "thread:h:2");
+    vcx.update(|_, cx| {
+        assert!(state.store.read(cx).unread.contains_key(&ws_key("h", "b")));
+    });
+    // Another tab of its worktree focused: the click goes back to it.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            let shell = {
+                let mut p = pane(7);
+                p.info.worktree = Some(WorktreeId("b".into()));
+                p
+            };
+            s.panes.get_mut("h").unwrap().insert(PaneId(7), shell);
+            s.open_pane_in_tab("h", "b", PaneId(7), true, cx);
+        })
+    });
+    draw(vcx);
+    click(vcx, "thread:h:2");
+    vcx.update(|_, cx| {
+        assert_eq!(
+            state.store.read(cx).focused_pane(),
+            Some(("h".to_owned(), PaneId(2)))
+        );
+    });
+    // The host stats over it: the click shows the thread again.
+    vcx.update(|_, cx| state.layout.update(cx, |l, cx| l.set_stats_open(true, cx)));
+    draw(vcx);
+    click(vcx, "thread:h:2");
+    vcx.update(|_, cx| assert!(!state.layout.read(cx).stats_open));
+}
+
+#[gpui::test]
+fn agent_activity_changes_the_glyph_never_the_place(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    for (pane, status) in [
+        (2, AgentStatus::Running),
+        (3, AgentStatus::NeedsInput),
+        (1, AgentStatus::Done),
+        (2, AgentStatus::Idle),
+    ] {
+        set_status(&state, vcx, pane, status);
+        assert_eq!(order(&view, vcx), [3, 1, 2], "{pane} {status:?}");
+    }
+    assert!(drawn(vcx, "thread:h:3:status:NeedsInput"));
+    vcx.update(|_, cx| assert!(state.prefs.read(cx).get().thread_activity.is_empty()));
+}
+
+#[gpui::test]
+fn a_submitted_prompt_or_an_answer_moves_a_thread_up(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    let keys = |vcx: &mut VisualTestContext, pane: u64, submit: bool| {
+        vcx.update(|_, cx| {
+            state
+                .store
+                .update(cx, |s, cx| s.note_pane_keys("h", PaneId(pane), submit, cx))
+        });
+        draw(vcx);
+    };
+    // Typing into an idle agent isn't an interaction yet; ↩ is.
+    keys(vcx, 1, false);
+    assert_eq!(order(&view, vcx), [3, 1, 2]);
+    keys(vcx, 1, true);
+    assert_eq!(order(&view, vcx), [1, 3, 2]);
+    // Any key while its agent waits answers it (a permission prompt).
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    keys(vcx, 2, false);
+    assert_eq!(order(&view, vcx), [2, 1, 3]);
+    // A prompt the agent's hook reports (sent from anywhere) too.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    set_status(&state, vcx, 3, AgentStatus::Idle);
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.on_daemon_event(
+                civet_client::events::DaemonEventPayload {
+                    host_id: "h".into(),
+                    event: civet_proto::Event::AgentStatus(civet_proto::AgentStatusEvent {
+                        pane: PaneId(3),
+                        status: AgentStatus::Running,
+                        previous: AgentStatus::Idle,
+                        source: civet_proto::AgentStatusSource::Hook,
+                        message: Some("and the docs".into()),
+                        at_ms: 0,
+                    }),
+                },
+                cx,
+            )
+        })
+    });
+    draw(vcx);
+    assert_eq!(order(&view, vcx), [3, 2, 1]);
+    // Another prompt while it already runs moves it again; a replay of the
+    // same hook (a resync) doesn't.
+    let hook = |vcx: &mut VisualTestContext, at_ms: u64| {
+        vcx.update(|_, cx| {
+            state.store.update(cx, |s, cx| {
+                s.on_daemon_event(
+                    civet_client::events::DaemonEventPayload {
+                        host_id: "h".into(),
+                        event: civet_proto::Event::AgentStatus(civet_proto::AgentStatusEvent {
+                            pane: PaneId(3),
+                            status: AgentStatus::Running,
+                            previous: AgentStatus::Running,
+                            source: civet_proto::AgentStatusSource::Hook,
+                            message: Some("one more thing".into()),
+                            at_ms,
+                        }),
+                    },
+                    cx,
+                )
+            })
+        });
+        draw(vcx);
+    };
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    keys(vcx, 1, true);
+    assert_eq!(order(&view, vcx), [1, 3, 2]);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    hook(vcx, 5);
+    assert_eq!(order(&view, vcx), [3, 1, 2]);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    keys(vcx, 1, true);
+    hook(vcx, 5);
+    assert_eq!(order(&view, vcx), [1, 3, 2], "a replay");
+}
+
+#[gpui::test]
+fn a_merged_pr_settles_its_thread(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    let store = state.store.clone();
+    let merge = |vcx: &mut VisualTestContext, pr: civet_proto::PullRequestState| {
+        vcx.update(|_, cx| {
+            store.update(cx, |s, cx| {
+                s.pull_requests.entry(wt_key("h", "r")).or_default().insert(
+                    "a".into(),
+                    civet_proto::PullRequestInfo {
+                        number: 7,
+                        branch: "a".into(),
+                        title: "Task 1".into(),
+                        url: "https://example.com/7".into(),
+                        state: pr,
+                    },
+                );
+                cx.notify();
+            })
+        });
+        draw(vcx);
+    };
+    let settled = |view: &Entity<Sidebar>, vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            view.read(cx)
+                .thread_groups(cx)
+                .settled
+                .iter()
+                .any(|c| c.pane == PaneId(1))
+        })
+    };
+    // Open: listed. Merged while its agent still works: listed until it
+    // stops; then settled.
+    merge(vcx, civet_proto::PullRequestState::Open);
+    assert!(!settled(&view, vcx));
+    merge(vcx, civet_proto::PullRequestState::Merged);
+    assert!(!settled(&view, vcx), "still working");
+    set_status(&state, vcx, 1, AgentStatus::Done);
+    assert!(settled(&view, vcx));
+    assert!(!drawn(vcx, "thread:h:1"), "Settled is collapsed");
+    // A pin keeps it out.
+    let k = key(&state, vcx, 1);
+    vcx.update(|_, cx| {
+        state
+            .prefs
+            .update(cx, |p, cx| p.update(cx, |v| v.pin_thread(&k, true)))
+    });
+    draw(vcx);
+    assert!(!settled(&view, vcx));
+    assert!(drawn(vcx, "thread:h:1"));
+}
+
+#[gpui::test]
+fn pins_come_from_the_menu_and_move_up_down_or_by_drag(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    // Pin 2, then 3: in that order, above the rest.
+    right_click(vcx, "thread:h:2");
+    click(vcx, "menu:Pin thread");
+    right_click(vcx, "thread:h:3");
+    click(vcx, "menu:Pin thread");
+    assert_eq!(order(&view, vcx), [2, 3, 1]);
+    // Move 3 up.
+    right_click(vcx, "thread:h:3");
+    click(vcx, "menu:Move up");
+    assert_eq!(order(&view, vcx), [3, 2, 1]);
+    // Drag 3 below 2.
+    let from = vcx.debug_bounds(sel("thread:h:3")).unwrap();
+    let to = vcx.debug_bounds(sel("thread:h:2")).unwrap();
+    drag(
+        vcx,
+        from.center(),
+        gpui::point(to.center().x, to.bottom() - px(3.)),
+    );
+    assert_eq!(order(&view, vcx), [2, 3, 1]);
+    let (k2, k3) = (key(&state, vcx, 2), key(&state, vcx, 3));
+    vcx.update(|_, cx| assert_eq!(state.prefs.read(cx).get().pinned_threads, [k2, k3]));
+    // A pin doesn't drag into the threads.
+    assert!(top(vcx, "threads-pinned-rule") < top(vcx, "thread:h:1"));
+    // Unpinned: back by its interactions.
+    right_click(vcx, "thread:h:2");
+    click(vcx, "menu:Unpin thread");
+    assert_eq!(order(&view, vcx), [3, 1, 2]);
+}
+
+/// Drags from `from` to `to` and drops there.
+fn drag(
+    vcx: &mut VisualTestContext,
+    from: gpui::Point<gpui::Pixels>,
+    to: gpui::Point<gpui::Pixels>,
+) {
+    vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    let steps = 6;
+    for i in 1..=steps {
+        let f = i as f32 / steps as f32;
+        let p = gpui::point(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f);
+        vcx.simulate_mouse_move(p, MouseButton::Left, Modifiers::none());
+        draw(vcx);
+    }
+    vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    draw(vcx);
+}
+
+#[gpui::test]
+fn archived_threads_leave_the_list_and_come_back_on_top(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    // Pinned, then archived: out of the list, unpinned, still running.
+    right_click(vcx, "thread:h:2");
+    click(vcx, "menu:Pin thread");
+    right_click(vcx, "thread:h:2");
+    click(vcx, "menu:Archive thread");
+    assert!(!drawn(vcx, "thread:h:2"));
+    assert_eq!(order(&view, vcx), [3, 1]);
+    vcx.update(|_, cx| {
+        let p = state.prefs.read(cx).get();
+        assert!(p.pinned_threads.is_empty());
+        assert_eq!(p.archived_threads.len(), 1);
+        assert!(
+            state.store.read(cx).pane("h", PaneId(2)).is_some(),
+            "not closed"
+        );
+    });
+    // The footer lists it.
+    click(vcx, "threads-footer-archived");
+    assert!(drawn(vcx, "thread:h:2"));
+    assert!(!drawn(vcx, "thread:h:3"));
+    right_click(vcx, "thread:h:2");
+    assert!(!drawn(vcx, "menu:Archive thread"));
+    assert!(!drawn(vcx, "menu:Snooze for 1 hour"));
+    click(vcx, "menu:Restore thread");
+    // Restored: on top of the threads (a restore is an interaction).
+    click(vcx, "threads-view-back");
+    assert_eq!(order(&view, vcx), [2, 3, 1]);
+    assert!(!drawn(vcx, "threads-footer-archived"));
+}
+
+#[gpui::test]
+fn the_footer_views_count_the_filtered_project(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    let (k1, k3) = (key(&state, vcx, 1), key(&state, vcx, 3));
+    vcx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.archive_thread(&k1, true, now_ms());
+                v.snoozed_threads.insert(k3, now_ms() + HOUR);
+            })
+        })
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "threads-footer-archived"));
+    assert!(drawn(vcx, "threads-footer-snoozed"));
+    // Project s has the snoozed one only.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_thread_filter(Some(("h".into(), "s".into())), cx)
+        })
+    });
+    draw(vcx);
+    assert!(!drawn(vcx, "threads-footer-archived"));
+    assert!(drawn(vcx, "threads-footer-snoozed"));
+    assert!(drawn(vcx, "threads-all-away"));
+}
+
+#[gpui::test]
+fn rename_edits_the_title_in_place(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (view, vcx) = open(cx);
+    right_click(vcx, "thread:h:1");
+    click(vcx, "menu:Rename…");
+    assert!(drawn(vcx, "thread:h:1:rename"));
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let input = v.renaming().unwrap().input.clone();
+            input.update(cx, |i, cx| i.set_value("Fix the login flow", window, cx));
+            v.commit_rename(cx);
+        })
+    });
+    draw(vcx);
+    assert!(!drawn(vcx, "thread:h:1:rename"));
+    let title = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            view.read(cx)
+                .thread_groups(cx)
+                .threads
+                .iter()
+                .find(|c| c.pane == PaneId(1))
+                .unwrap()
+                .title
+                .clone()
+        })
+    };
+    assert_eq!(title(vcx), "Fix the login flow");
+    // A rename isn't work: the order holds.
+    assert_eq!(order(&view, vcx), [3, 1, 2]);
+    // Esc keeps the name; an empty one gives back the agent's.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.start_rename(key_of(&state, cx, 1), window, cx);
+            let input = v.renaming().unwrap().input.clone();
+            input.update(cx, |i, cx| i.set_value("nope", window, cx));
+            v.cancel_rename(cx);
+        })
+    });
+    draw(vcx);
+    assert_eq!(title(vcx), "Fix the login flow");
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.start_rename(key_of(&state, cx, 1), window, cx);
+            let input = v.renaming().unwrap().input.clone();
+            input.update(cx, |i, cx| i.set_value("  ", window, cx));
+            v.commit_rename(cx);
+        })
+    });
+    draw(vcx);
+    assert_eq!(title(vcx), "Task 1");
+}
+
+fn key_of(state: &AppState, cx: &App, pane: u64) -> String {
+    let started = state
+        .store
+        .read(cx)
+        .pane("h", PaneId(pane))
+        .map(|p| p.created_at_ms)
+        .expect("the pane");
+    thread_key("h", PaneId(pane), started)
+}
+
+#[gpui::test]
+fn what_is_kept_per_thread_goes_with_its_pane(cx: &mut TestAppContext) {
+    let state = seeded(cx, true);
+    let (_view, vcx) = open(cx);
+    let (k1, k2) = (key(&state, vcx, 1), key(&state, vcx, 2));
+    vcx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| {
+                v.pin_thread(&k1, true);
+                v.rename_thread(&k1, "one");
+                v.stamp_thread(&k1, now_ms());
+                v.archive_thread(&k2, true, now_ms());
+            })
+        })
+    });
+    // Pane 1 goes; 2 stays.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            s.on_daemon_event(
+                civet_client::events::DaemonEventPayload {
+                    host_id: "h".into(),
+                    event: civet_proto::Event::PaneClosed { pane: PaneId(1) },
+                },
+                cx,
+            )
+        })
+    });
+    draw(vcx);
+    vcx.update(|_, cx| {
+        let p = state.prefs.read(cx).get();
+        assert!(p.pinned_threads.is_empty());
+        assert!(p.thread_titles.is_empty());
+        assert!(p.thread_activity.is_empty());
+        assert!(p.archived_threads.contains_key(&k2));
+    });
 }

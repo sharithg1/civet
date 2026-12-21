@@ -96,6 +96,24 @@ pub enum MenuAction {
         key: String,
         kind: ThreadKind,
     },
+    /// "Pin thread" / "Unpin thread" (by `logic::threads::thread_key`).
+    PinThread {
+        key: String,
+        pinned: bool,
+    },
+    /// "Move up" / "Move down" among the pins: in front of `before`
+    /// (None: to the end).
+    MovePin {
+        key: String,
+        before: Option<String>,
+    },
+    /// "Archive thread" / "Restore thread".
+    ArchiveThread {
+        key: String,
+        archived: bool,
+    },
+    /// "Rename…": the card's title turns into a field.
+    RenameThread(String),
     /// Closes a thread's pane (asking first while its agent works).
     DeleteThread {
         host_id: String,
@@ -447,18 +465,84 @@ pub struct ThreadMenuCtx {
     /// Its `logic::threads::thread_key`.
     pub snooze_key: String,
     pub snoozed: bool,
+    pub archived: bool,
+    /// Pinned: where Move up / Move down put it (None: it can't move that
+    /// way); not pinned: None.
+    pub pin: Option<PinMoves>,
     pub kind: ThreadKind,
     pub pr: Option<PullRequestInfo>,
     /// Its own worktree's branch (None: the main checkout or a folder).
     pub branch: Option<String>,
 }
 
-/// A thread card's right-click menu: snooze (or wake), its kind (Ask /
-/// Task), its PR and branch, then delete the thread, or its whole worktree.
+/// Where a pinned thread's Move up / Move down put it: in front of that
+/// pin (None: the end); None when it can't move that way.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PinMoves {
+    pub up: Option<Option<String>>,
+    pub down: Option<Option<String>>,
+}
+
+/// A thread card's right-click menu: rename, pin (and move it among the
+/// pins), snooze (or wake), its kind (Ask / Task), archive (or restore),
+/// its PR and branch, then delete the thread, or its whole worktree.
 pub fn thread_menu(c: &ThreadMenuCtx) -> Vec<MenuEntry> {
     let (h, pane) = (c.host_id.clone(), c.pane);
-    let mut m = Vec::new();
-    if c.snoozed {
+    let key = c.snooze_key.clone();
+    let mut m = vec![item(
+        "Rename…",
+        Some(IconName::Pencil),
+        MenuAction::RenameThread(key.clone()),
+    )];
+    if c.archived {
+        m.push(item(
+            "Restore thread",
+            Some(IconName::ArchiveRestore),
+            MenuAction::ArchiveThread {
+                key: key.clone(),
+                archived: false,
+            },
+        ));
+    } else {
+        m.push(item(
+            if c.pin.is_some() {
+                "Unpin thread"
+            } else {
+                "Pin thread"
+            },
+            Some(if c.pin.is_some() {
+                IconName::PinOff
+            } else {
+                IconName::Pin
+            }),
+            MenuAction::PinThread {
+                key: key.clone(),
+                pinned: c.pin.is_none(),
+            },
+        ));
+        if let Some(moves) = &c.pin {
+            for (label, icon, to) in [
+                ("Move up", IconName::ArrowUp, &moves.up),
+                ("Move down", IconName::ArrowDown, &moves.down),
+            ] {
+                m.push(disabled(
+                    item(
+                        label,
+                        Some(icon),
+                        MenuAction::MovePin {
+                            key: key.clone(),
+                            before: to.clone().flatten(),
+                        },
+                    ),
+                    to.is_none(),
+                ));
+            }
+        }
+    }
+    m.push(MenuEntry::Separator);
+    if c.archived {
+        // Out of the list already: no snoozing.
+    } else if c.snoozed {
         m.push(item(
             "Unsnooze",
             Some(IconName::AlarmClockOff),
@@ -483,7 +567,9 @@ pub fn thread_menu(c: &ThreadMenuCtx) -> Vec<MenuEntry> {
         ThreadKind::Task => ("Mark as Ask", ThreadKind::Ask),
         ThreadKind::Ask => ("Mark as Task", ThreadKind::Task),
     };
-    m.push(MenuEntry::Separator);
+    if !c.archived {
+        m.push(MenuEntry::Separator);
+    }
     m.push(item(
         label,
         Some(match kind {
@@ -495,6 +581,16 @@ pub fn thread_menu(c: &ThreadMenuCtx) -> Vec<MenuEntry> {
             kind,
         },
     ));
+    if !c.archived {
+        m.push(item(
+            "Archive thread",
+            Some(IconName::Archive),
+            MenuAction::ArchiveThread {
+                key: key.clone(),
+                archived: true,
+            },
+        ));
+    }
     if c.pr.is_some() || c.branch.is_some() {
         m.push(MenuEntry::Separator);
     }
@@ -621,6 +717,21 @@ pub fn run(action: &MenuAction, cx: &mut App) {
                 }
             })
         }),
+        MenuAction::PinThread { key, pinned } => state
+            .prefs
+            .update(cx, |p, cx| p.update(cx, |v| v.pin_thread(&key, pinned))),
+        MenuAction::MovePin { key, before } => state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| v.move_thread_pin(&key, before.as_deref()))
+        }),
+        MenuAction::ArchiveThread { key, archived } => {
+            let now = now_ms();
+            state.prefs.update(cx, |p, cx| {
+                p.update(cx, |v| v.archive_thread(&key, archived, now))
+            });
+        }
+        MenuAction::RenameThread(key) => {
+            layout.update(cx, |l, cx| l.set_rename_thread(Some(key), cx))
+        }
         MenuAction::DeleteThread { host_id, pane } => {
             store.update(cx, |s, cx| s.close_panes(&host_id, vec![pane], cx))
         }

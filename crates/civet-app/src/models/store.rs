@@ -388,6 +388,10 @@ pub struct Store {
     /// When this app session saw a pane's agent status change or the pane
     /// exit (ms), by `wsKey(host, pane)`: when an Ask went quiet.
     pub status_at: HashMap<String, u64>,
+    /// The time (`at_ms`, the daemon's) of the last prompt-submit hook
+    /// seen per pane, by `wsKey(host, pane)`: a newer one while the agent
+    /// is already running is another prompt; the same one is a replay.
+    pub prompt_at: HashMap<String, u64>,
     sync: SyncState,
 }
 
@@ -430,6 +434,7 @@ impl Store {
             forwards: HashMap::new(),
             dirty_files: HashSet::new(),
             status_at: HashMap::new(),
+            prompt_at: HashMap::new(),
             sync: SyncState::default(),
         }
     }
@@ -674,9 +679,10 @@ impl Store {
             .unwrap_or(pane.created_at_ms)
     }
 
-    /// Forgets the thread kinds of a host's panes that are gone (a kind
-    /// is keyed by pane and start time, so it never passes to a new pane).
-    pub(super) fn prune_thread_kinds(&mut self, host_id: &str, cx: &mut Context<Self>) {
+    /// Forgets what is kept per thread (kind, activity, pin, archive,
+    /// name) for a host's panes that are gone (keyed by pane and start
+    /// time, so it never passes to a new pane).
+    pub(super) fn prune_thread_prefs(&mut self, host_id: &str, cx: &mut Context<Self>) {
         let prefix = format!("{host_id}\0");
         let live: HashSet<String> = self
             .panes
@@ -686,11 +692,14 @@ impl Store {
             .map(|p| crate::logic::threads::thread_key(host_id, p.id, p.created_at_ms))
             .collect();
         let stale = |k: &String| k.starts_with(&prefix) && !live.contains(k);
-        if !self.prefs.read(cx).get().thread_kinds.keys().any(stale) {
+        let mut v = self.prefs.read(cx).get().clone();
+        if !v.prune_threads(stale) {
             return;
         }
         self.prefs.update(cx, |p, cx| {
-            p.update(cx, |v| v.thread_kinds.retain(|k, _| !stale(k)))
+            p.update(cx, |v| {
+                v.prune_threads(stale);
+            })
         });
     }
 
@@ -810,7 +819,8 @@ impl Store {
             m.remove(&pane);
         }
         self.status_at.remove(&ws_key(host_id, &pane.0.to_string()));
-        self.prune_thread_kinds(host_id, cx);
+        self.prompt_at.remove(&ws_key(host_id, &pane.0.to_string()));
+        self.prune_thread_prefs(host_id, cx);
         let keys: Vec<String> = self
             .workspaces
             .keys()

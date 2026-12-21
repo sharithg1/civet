@@ -164,6 +164,37 @@ impl Store {
         }
     }
 
+    /// Stamps a thread's last meaningful interaction (a prompt submitted,
+    /// a key answering its agent): it moves to the top of the threads
+    /// view. Not a pane that isn't known (yet).
+    pub fn note_thread_interaction(&mut self, host_id: &str, pane: PaneId, cx: &mut Context<Self>) {
+        let Some(p) = self.pane(host_id, pane) else {
+            return;
+        };
+        let key = crate::logic::threads::thread_key(host_id, pane, p.created_at_ms);
+        let now = now_ms();
+        self.prefs
+            .update(cx, |p, cx| p.update(cx, |v| v.stamp_thread(&key, now)));
+    }
+
+    /// Keys sent to a pane: a line submitted (↩), or any key while its
+    /// agent waits on the user (answering a permission prompt), is a
+    /// meaningful interaction with its thread. Typing alone isn't.
+    pub fn note_pane_keys(
+        &mut self,
+        host_id: &str,
+        pane: PaneId,
+        submit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let waiting = self
+            .pane(host_id, pane)
+            .is_some_and(|p| p.status == AgentStatus::NeedsInput && !p.exited);
+        if submit || waiting {
+            self.note_thread_interaction(host_id, pane, cx);
+        }
+    }
+
     /// Pins (or unpins) a project to the top of its host. Pinning shows a
     /// hidden project again.
     pub fn set_repo_pinned(
