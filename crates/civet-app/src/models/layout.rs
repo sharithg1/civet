@@ -55,7 +55,9 @@ pub struct PendingThread {
     pub host_id: String,
     pub repo: String,
     pub title: String,
+    /// Empty: an Ask, or a folder project.
     pub branch: String,
+    pub ask: bool,
     /// A step failed; the composer shows it with Retry.
     pub failed: bool,
 }
@@ -115,9 +117,13 @@ pub struct Layout {
     /// The connect screen (full window without hosts, else a dialog).
     pub show_connect: bool,
     pub new_worktree: Option<NewWorktreeRequest>,
-    /// Experimental threads view: the new-thread composer fills the work
-    /// area, for this project (None: the one it had, else a default).
+    /// Experimental threads view: the new-thread composer shows under the
+    /// workspace, for this project (None: the one it had, else a default).
     pub new_thread: Option<NewWorktreeRequest>,
+    /// The last request was for an Ask (⇧⌘N).
+    pub new_thread_ask: bool,
+    /// Counts the requests: one while the composer shows focuses it.
+    pub new_thread_seq: u64,
     /// The thread the composer is preparing, listed in the sidebar.
     pub pending_thread: Option<PendingThread>,
     pub add_project: Option<AddProjectRequest>,
@@ -151,6 +157,8 @@ impl Layout {
             show_connect: false,
             new_worktree: None,
             new_thread: None,
+            new_thread_ask: false,
+            new_thread_seq: 0,
             pending_thread: None,
             add_project: None,
             add_project_after_connect: false,
@@ -268,10 +276,20 @@ impl Layout {
     }
 
     pub fn set_new_thread(&mut self, req: Option<NewWorktreeRequest>, cx: &mut Context<Self>) {
-        if self.new_thread != req {
-            self.new_thread = req;
-            cx.notify();
+        if req.is_some() {
+            self.new_thread_seq += 1;
+            self.new_thread_ask = false;
+        } else if self.new_thread.is_none() {
+            return;
         }
+        self.new_thread = req;
+        cx.notify();
+    }
+
+    /// The composer, on Ask.
+    pub fn ask_new_thread(&mut self, req: NewWorktreeRequest, cx: &mut Context<Self>) {
+        self.set_new_thread(Some(req), cx);
+        self.new_thread_ask = true;
     }
 
     pub fn set_pending_thread(&mut self, t: Option<PendingThread>, cx: &mut Context<Self>) {

@@ -1,43 +1,55 @@
 //! The experimental threads view's "New thread" (`threadsSidebar` pref): a
-//! task-first composer that fills the work area, in place of the "New
-//! worktree" dialog (which the classic sidebar keeps).
+//! task-first composer docked under the thread in front, which stays in
+//! view and usable (the classic sidebar keeps the "New worktree" dialog).
 //!
-//! A new worktree's branch gets a random name unless one is typed
-//! (`civet_proto::worktree_name`). Under the task, compact pickers: the
-//! agent (Claude / Codex / a plain terminal), the project, the host, and
-//! where it runs: a new worktree (the default; base and branch editable
-//! behind "Edit"), an existing worktree, or the project's main checkout,
-//! only ever when picked (never inferred from a blank task or branch).
-//! "Launch configuration" (collapsed, with a summary) edits the extra
-//! startup commands, the worktree template's setup, and "Save as default
-//! for <project>" (steps and base, `create_steps` / `create_bases`).
-//! ⌘↩ or the arrow starts it through `Store::create_worktree_with_steps`.
+//! What to do goes in the box; where and how is one sentence under it,
+//! "Claude works on civet in a new worktree on This Mac.", whose underlined
+//! words are pickers: the agent (Claude / Codex / a plain terminal), the
+//! project (one entry per project, whatever hosts have it), where it runs
+//! (a new worktree, one of the project's, or its original checkout, only
+//! ever when picked) and the machine. The line under it says exactly which
+//! branch or directory that is. A folder project or a workspace has no
+//! worktrees: the thread runs in its root. A new worktree's branch gets a
+//! random name unless one is typed (`civet_proto::worktree_name`).
 //!
-//! Then the view shows the store's real stages (worktree, setup, each
-//! step) as they start and end, with the thread listed on top of the
-//! sidebar (`Layout::pending_thread`). Ready: the composer closes on the
-//! new worktree's tabs. A failed worktree shows its error with Retry and
-//! Back to composer. The draft stays while the composer is away.
+//! Task / Ask on top: an Ask (⇧⌘N opens the composer on it) is a question,
+//! answered read-only in the original checkout (`Store::start_ask`).
 //!
-//! Files and images can go with the task (`logic::attachments`): the
-//! paperclip picks them, a drop from the Finder adds them, and ⌘V in the
-//! task pastes a screenshot or files copied in the Finder. They show as
-//! chips under the task (× removes one), and upload to the thread's host
-//! as its first progress step; their paths there end the task the agent
-//! gets. A plain terminal takes none (it gets no task).
+//! "Options" edits the branch and its base, the startup commands, the
+//! worktree template's setup, and "Save as default for <project>" (steps
+//! and base, `create_steps` / `create_bases`). ⌘↩ or the button starts it
+//! through `Store::create_worktree_with_steps`; on a disconnected machine
+//! it reconnects first.
 //!
-//! A thread in an existing worktree or the main checkout where another
+//! Then the panel shows the store's real stages as they start and end, with
+//! the thread listed on top of the sidebar (`Layout::pending_thread`).
+//! Ready: the composer closes on the new thread, unless it was hidden
+//! meanwhile (the user is elsewhere: the thread is just listed). A failure
+//! shows its error with Retry and Back, and for a branch that exists
+//! already a retry under the next free name. The draft stays while the
+//! composer is away.
+//!
+//! Files and images can go with the task (`logic::attachments`): Attach
+//! picks them, a drop from the Finder adds them, and ⌘V in the task pastes
+//! a screenshot or files copied in the Finder. They show as chips under the
+//! task (× removes one), and upload to the thread's host as its first
+//! progress step; their paths there end the task the agent gets. A plain
+//! terminal takes none (it gets no task).
+//!
+//! A thread in an existing worktree or the original checkout where another
 //! Task is working or waiting (`sidebar::threads::busy_task`; Asks are
-//! read-only and don't count) waits behind an inline warning until the
-//! user starts it anyway: two agents editing one checkout trip each other.
+//! read-only and don't count) is warned about: ⌘↩ then switches to a new
+//! worktree, and only "Start anyway" shares the checkout.
 
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use civet_client::events::RepoKind;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardEntry, ClipboardItem, Context, Div, Entity, ExternalPaths,
-    FontWeight, PathPromptOptions, SharedString, Subscription, Window, div, px,
+    FocusHandle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, PathPromptOptions, SharedString,
+    Stateful, StyledText, Subscription, Window, div, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -48,25 +60,28 @@ use gpui_component::spinner::Spinner;
 use super::new_worktree_dialog::{
     STEP_KINDS, default_steps, small_check, step_error, switched_cmd,
 };
-use super::sidebar::menus::menu_row;
 use super::sidebar::stubs::{self, TemplateDefaults};
-use super::sidebar::threads::busy_task;
+use super::sidebar::threads::{busy_task, last_thread_in, project_home};
 use crate::app_state::AppState;
 use crate::logic::attachments::{self, Attachment};
 use crate::logic::branch_name::{branch_name_error, free_branch};
 use crate::logic::file_drop::clipboard_image_name;
-use crate::logic::worktree_view::worktree_branch;
+use crate::logic::worktree_view::{short_path, worktree_branch};
 use crate::models::layout::{NewWorktreeRequest, PendingThread};
-use crate::models::prefs::{CreateStep, PrefValues, StepKind, ThreadProject, step_agent};
+use crate::models::prefs::{
+    AgentKind, CreateStep, PrefValues, StepKind, ThreadProject, step_agent,
+};
 use crate::models::store::{
     CreateProgress, CreateStage, CreateWorktree, StageState, Store, is_folder_repo, wt_key,
 };
+use crate::models::templates::has_worktree_templates;
 use crate::theme::{ActivePalette as _, ButtonDisabledExt as _};
 use crate::views::chrome::{
-    IconName, agent_logo, button_icon, icon, icon_button, kbd, project_tile, ring_glyph,
+    IconName, agent_logo, icon, icon_button, kbd, project_tile, ring_glyph,
 };
 
-const PLACEHOLDER: &str = "Describe a task, fix a bug, or explore the codebase…";
+const TASK_HINT: &str = "What should it do?";
+const ASK_HINT: &str = "What do you want to know?";
 
 /// Where the thread runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,18 +90,9 @@ pub enum Destination {
     NewWorktree,
     /// One of the project's worktrees.
     Existing,
-    /// The project directory itself, on its current branch.
+    /// The project directory itself, on its current branch (a folder
+    /// project's or workspace's root).
     Main,
-}
-
-impl Destination {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::NewWorktree => "New worktree",
-            Self::Existing => "Existing worktree",
-            Self::Main => "Main checkout",
-        }
-    }
 }
 
 /// The composer's agent and the steps after it: the first agent step
@@ -128,16 +134,33 @@ pub fn agent_label(kind: StepKind) -> &'static str {
         .map_or("Terminal", |(_, l)| l)
 }
 
-/// "Claude + 1 terminal": the launch configuration's summary.
-pub fn launch_summary(agent: StepKind, commands: &[CreateStep]) -> String {
-    let n = commands
-        .iter()
-        .filter(|c| !c.cmd.trim().is_empty() || step_agent(c.kind).is_some())
-        .count();
-    match n {
-        0 => agent_label(agent).to_owned(),
-        1 => format!("{} + 1 command", agent_label(agent)),
-        n => format!("{} + {n} commands", agent_label(agent)),
+/// What the sentence calls the agent.
+pub fn agent_words(kind: StepKind) -> &'static str {
+    match step_agent(kind) {
+        Some(_) => agent_label(kind),
+        None => "Plain terminal",
+    }
+}
+
+/// What the sentence says the agent does with the project.
+pub fn sentence_verb(ask: bool, agent: StepKind, git: bool) -> &'static str {
+    if ask {
+        "reads"
+    } else if step_agent(agent).is_none() {
+        "opens in"
+    } else if git {
+        "works on"
+    } else {
+        "works in"
+    }
+}
+
+/// "a, b and c".
+pub fn name_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -207,10 +230,29 @@ impl ProgressRow {
     }
 }
 
+fn setup_row() -> ProgressRow {
+    ProgressRow::new(
+        RowKey::Stage(CreateStage::Setup),
+        "Run setup steps".into(),
+        "Starting setup steps".into(),
+        "Setup steps started".into(),
+    )
+}
+
 /// A thread being prepared (or failed).
 #[derive(Debug, Clone)]
 pub struct Provision {
     params: CreateWorktree,
+    /// An Ask, and the agent that answers it.
+    ask: Option<AgentKind>,
+    /// The branch it runs on, as the sidebar lists it (none for an Ask or
+    /// a folder).
+    branch: String,
+    /// The host was away, and with it whether the project has a template:
+    /// the setup is decided once it is back.
+    setup_unknown: bool,
+    /// It failed because the (typed) branch exists already.
+    branch_taken: bool,
     /// The launch steps as first asked for, and the task (a retry runs only
     /// the ones that didn't start).
     all_steps: Vec<CreateStep>,
@@ -263,8 +305,9 @@ pub struct NewThreadView {
     agent: StepKind,
     agent_cmd: String,
     commands: Vec<CmdRow>,
-    branch_open: bool,
-    config_open: bool,
+    /// A question, answered read-only, instead of a task.
+    ask: bool,
+    options_open: bool,
     save: bool,
     run_setup: bool,
     template: Option<TemplateDefaults>,
@@ -277,9 +320,7 @@ pub struct NewThreadView {
     /// The draft's attachments, and the last id given to one.
     attachments: Vec<Attachment>,
     attachment_id: u64,
-    /// Why the project changed with the host (it isn't on the new one),
-    /// until the next pick.
-    host_note: Option<String>,
+    focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -293,48 +334,62 @@ impl std::fmt::Debug for NewThreadView {
     }
 }
 
-/// What the composer says when another host doesn't have the project
-/// that was picked (`old`): the one it switched to (`new`, with its
-/// base), or that the host has none. None when it kept the project (or
-/// there was none to keep).
-pub fn host_switch_note(
-    old: Option<&str>,
-    host: &str,
-    new: Option<&str>,
-    base: &str,
-) -> Option<String> {
-    let old = old?;
-    match new {
-        Some(n) if n == old => None,
-        Some(n) if base.is_empty() => Some(format!("{old} isn't on {host}: switched to {n}.")),
-        Some(n) => Some(format!(
-            "{old} isn't on {host}: switched to {n} (from {base})."
-        )),
-        None => Some(format!(
-            "{old} isn't on {host}, and it has no git projects: add one, or pick another host."
-        )),
+/// A project in the sentence's picker: the same one (name and kind) on
+/// several hosts is one entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectOption {
+    pub name: String,
+    pub kind: RepoKind,
+    pub path: String,
+    /// Where it is: (host, repo), in the hosts' order.
+    pub places: Vec<(String, String)>,
+}
+
+impl ProjectOption {
+    /// Its repo on `host`.
+    pub fn on(&self, host: &str) -> Option<&str> {
+        self.places
+            .iter()
+            .find(|(h, _)| h == host)
+            .map(|(_, r)| r.as_str())
     }
 }
 
-/// The host's projects that can have worktrees: (id, name).
-fn git_repos(store: &Store, host_id: &str) -> Vec<(String, String)> {
-    store
-        .repos
-        .get(host_id)
-        .into_iter()
-        .flatten()
-        .filter(|r| !is_folder_repo(Some(r)))
-        .map(|r| (r.repo.id.0.clone(), r.repo.name.clone()))
-        .collect()
+/// Every host's projects. Two of one name on the same host stay apart.
+pub fn project_options(store: &Store) -> Vec<ProjectOption> {
+    let mut out: Vec<ProjectOption> = Vec::new();
+    for h in &store.host_order {
+        for r in store.repos.get(h).into_iter().flatten() {
+            let place = (h.clone(), r.repo.id.0.clone());
+            match out
+                .iter_mut()
+                .find(|o| o.name == r.repo.name && o.kind == r.kind && o.on(h).is_none())
+            {
+                Some(o) => o.places.push(place),
+                None => out.push(ProjectOption {
+                    name: r.repo.name.clone(),
+                    kind: r.kind,
+                    path: r.repo.path.clone(),
+                    places: vec![place],
+                }),
+            }
+        }
+    }
+    out
 }
 
 impl NewThreadView {
-    pub fn new(req: &NewWorktreeRequest, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        req: &NewWorktreeRequest,
+        ask: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let state = AppState::global(cx).clone();
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .rows(4)
-                .placeholder(PLACEHOLDER)
+                .rows(3)
+                .placeholder(TASK_HINT)
         });
         let branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("Auto-generated"));
         let base_input = cx.new(|cx| InputState::new(window, cx).placeholder("HEAD"));
@@ -402,8 +457,8 @@ impl NewThreadView {
             agent: StepKind::Agent,
             agent_cmd: String::new(),
             commands: Vec::new(),
-            branch_open: false,
-            config_open: false,
+            ask: false,
+            options_open: false,
             save: false,
             run_setup: true,
             template: None,
@@ -413,10 +468,10 @@ impl NewThreadView {
             provision: None,
             attachments: Vec::new(),
             attachment_id: 0,
-            host_note: None,
+            focus: cx.focus_handle(),
             _subs: subs,
         };
-        this.open(req, window, cx);
+        this.open(req, ask, window, cx);
         this
     }
 
@@ -440,6 +495,44 @@ impl NewThreadView {
 
     pub fn agent(&self) -> StepKind {
         self.agent
+    }
+
+    /// A question rather than a task.
+    pub fn is_ask(&self) -> bool {
+        self.ask
+    }
+
+    /// Whether the keys go to the composer (a pane beside it can have
+    /// them while it shows).
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+
+    fn kind(&self, cx: &App) -> RepoKind {
+        self.state
+            .store
+            .read(cx)
+            .repo(&self.host_id, &self.repo)
+            .map_or(RepoKind::Git, |r| r.kind)
+    }
+
+    fn is_git(&self, cx: &App) -> bool {
+        self.kind(cx) == RepoKind::Git
+    }
+
+    fn project_name(&self, cx: &App) -> Option<String> {
+        self.state
+            .store
+            .read(cx)
+            .repo(&self.host_id, &self.repo)
+            .map(|r| r.repo.name.clone())
+    }
+
+    /// The picker's entry for the project picked.
+    fn current_option(&self, cx: &App) -> Option<ProjectOption> {
+        project_options(self.state.store.read(cx))
+            .into_iter()
+            .find(|o| o.on(&self.host_id) == Some(self.repo.as_str()))
     }
 
     pub fn provision(&self) -> Option<&Provision> {
@@ -564,29 +657,30 @@ impl NewThreadView {
     }
 
     /// The existing checkout the thread would run in (None: a new
-    /// worktree).
+    /// worktree). An Ask reads the original one.
     fn target_worktree(&self, cx: &App) -> Option<String> {
+        let home = || project_home(self.state.store.read(cx), &self.host_id, &self.repo);
+        if self.ask {
+            return home();
+        }
         match self.dest {
             Destination::NewWorktree => None,
             Destination::Existing => self.existing.clone(),
-            Destination::Main => self
-                .state
-                .store
-                .read(cx)
-                .worktrees
-                .get(&wt_key(&self.host_id, &self.repo))
-                .and_then(|l| l.iter().find(|w| w.is_main))
-                .map(|w| w.id.0.clone()),
+            Destination::Main => home(),
         }
     }
 
     /// Another Task working in the target checkout: (where, its title).
     pub fn shared_checkout(&self, cx: &App) -> Option<(String, String)> {
+        // An Ask changes nothing; a folder has no worktree to go to instead.
+        if self.ask || !self.is_git(cx) {
+            return None;
+        }
         let wt = self.target_worktree(cx)?;
         let store = self.state.store.read(cx);
         let title = busy_task(store, self.state.prefs.read(cx).get(), &self.host_id, &wt)?;
         let place = match self.dest {
-            Destination::Main => "the main checkout".to_owned(),
+            Destination::Main => "the original checkout".to_owned(),
             _ => store
                 .worktree(&self.host_id, &wt)
                 .map_or(wt.clone(), worktree_branch),
@@ -616,11 +710,12 @@ impl NewThreadView {
         if self.repo.is_empty() || store.repo(&self.host_id, &self.repo).is_none() {
             return Some("Pick a project".into());
         }
-        if !store.is_connected(&self.host_id) {
-            return Some(format!(
-                "{} is not connected",
-                store.host_label(&self.host_id)
-            ));
+        if self.ask {
+            return self
+                .prompt_text(cx)
+                .trim()
+                .is_empty()
+                .then(|| "Type a question".into());
         }
         match self.dest {
             Destination::Existing if self.existing.is_none() => {
@@ -649,24 +744,27 @@ impl NewThreadView {
     // ── Choosing ────────────────────────────────────────────────────────
 
     /// Shows the composer for `req`: its project (a request without one
-    /// keeps the draft's, else the last used, else the host's first).
-    /// While a thread is being prepared, nothing changes.
-    pub fn open(&mut self, req: &NewWorktreeRequest, window: &mut Window, cx: &mut Context<Self>) {
+    /// keeps the draft's, else the last used, else the host's first); `ask`
+    /// turns it to a question. While a thread is being prepared, nothing
+    /// changes: it shows that one.
+    pub fn open(
+        &mut self,
+        req: &NewWorktreeRequest,
+        ask: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.provision.is_some() {
-            return;
+            return self.focus(window, cx);
         }
         let (host_id, repo) = {
             let store = self.state.store.read(cx);
-            let repos = git_repos(store, &req.host_id);
-            let has = |r: &str| repos.iter().any(|(id, _)| id == r);
-            let current_ok = !self.repo.is_empty()
-                && store.is_connected(&self.host_id)
-                && git_repos(store, &self.host_id)
-                    .iter()
-                    .any(|(id, _)| *id == self.repo);
-            match req.repo.as_deref().filter(|r| has(r)) {
+            let known = |h: &str, r: &str| store.repo(h, r).is_some();
+            match req.repo.as_deref().filter(|r| known(&req.host_id, r)) {
                 Some(r) => (req.host_id.clone(), r.to_owned()),
-                None if current_ok => (self.host_id.clone(), self.repo.clone()),
+                None if known(&self.host_id, &self.repo) => {
+                    (self.host_id.clone(), self.repo.clone())
+                }
                 None => {
                     let last = self
                         .state
@@ -675,9 +773,14 @@ impl NewThreadView {
                         .get()
                         .last_thread_project
                         .clone()
-                        .filter(|l| l.host_id == req.host_id && has(&l.repo))
+                        .filter(|l| l.host_id == req.host_id && known(&l.host_id, &l.repo))
                         .map(|l| l.repo);
-                    let first = repos.first().map(|(id, _)| id.clone());
+                    let first = store.repos.get(&req.host_id).and_then(|l| {
+                        l.iter()
+                            .find(|r| !is_folder_repo(Some(r)))
+                            .or(l.first())
+                            .map(|r| r.repo.id.0.clone())
+                    });
                     (req.host_id.clone(), last.or(first).unwrap_or_default())
                 }
             }
@@ -685,26 +788,67 @@ impl NewThreadView {
         if host_id != self.host_id || repo != self.repo {
             self.pick(&host_id, &repo, window, cx);
         }
+        if ask {
+            self.set_ask(true, window, cx);
+        }
         self.focus(window, cx);
     }
 
-    /// Focuses the task field.
+    /// Task or Ask. A plain terminal can't answer: Claude does.
+    pub fn set_ask(&mut self, ask: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask = ask;
+        if ask {
+            self.options_open = false;
+            if step_agent(self.agent).is_none() {
+                self.set_agent(StepKind::Agent, cx);
+            }
+        }
+        let hint = if ask { ASK_HINT } else { TASK_HINT };
+        self.prompt
+            .update(cx, |p, cx| p.set_placeholder(hint, window, cx));
+        cx.notify();
+    }
+
+    /// Hides the composer; the draft (or the thread being prepared) stays.
+    pub fn hide(&mut self, cx: &mut Context<Self>) {
+        self.state
+            .layout
+            .update(cx, |l, cx| l.set_new_thread(None, cx));
+    }
+
+    /// Esc: closes the options, else the composer.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.options_open && self.provision.is_none() {
+            self.options_open = false;
+            self.focus(window, cx);
+            cx.notify();
+        } else {
+            self.hide(cx);
+        }
+    }
+
+    /// Focuses the task field (the panel while it shows progress).
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.provision.is_none() {
             self.prompt.update(cx, |p, cx| p.focus(window, cx));
+        } else {
+            self.focus.focus(window, cx);
         }
     }
 
     /// Another project: its defaults (agent, commands, base), a new
-    /// worktree. A typed task stays.
+    /// worktree (a folder has none: its root). A typed task stays.
     pub fn pick(&mut self, host_id: &str, repo: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.host_note = None;
         self.host_id = host_id.to_owned();
         self.repo = repo.to_owned();
         self.branch_edit = None;
         self.auto_name = civet_proto::worktree_name();
         self.base_edit = None;
-        self.dest = Destination::NewWorktree;
+        self.dest = if self.is_git(cx) {
+            Destination::NewWorktree
+        } else {
+            Destination::Main
+        };
         self.existing = None;
         self.save = false;
         self.run_setup = true;
@@ -737,6 +881,10 @@ impl NewThreadView {
             .into_iter()
             .map(|s| self.cmd_row(s, window, cx))
             .collect();
+        if self.ask && step_agent(self.agent).is_none() {
+            self.set_agent(StepKind::Agent, cx);
+            self.touched_steps = false;
+        }
     }
 
     /// The template lands after the project is picked: its agent and task
@@ -793,40 +941,44 @@ impl NewThreadView {
         CmdRow { step, input }
     }
 
-    /// Another host: its project of the same name, else its first, and
-    /// then a note under the pickers says so (and which base it took).
-    pub fn pick_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let (repo, old, new, host) = {
+    /// The project of `option`: on this machine when it is here, else on a
+    /// connected one that has it.
+    pub fn pick_project(
+        &mut self,
+        option: &ProjectOption,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let place = {
             let store = self.state.store.read(cx);
-            let name = store
-                .repo(&self.host_id, &self.repo)
-                .map(|r| r.repo.name.clone());
-            let repos = git_repos(store, host_id);
-            let (id, new) = repos
+            option
+                .places
                 .iter()
-                .find(|(_, n)| Some(n) == name.as_ref())
-                .or(repos.first())
-                .map(|(id, n)| (id.clone(), Some(n.clone())))
-                .unwrap_or_default();
-            (id, name, new, store.host_label(host_id))
+                .find(|(h, _)| *h == self.host_id)
+                .or_else(|| option.places.iter().find(|(h, _)| store.is_connected(h)))
+                .or(option.places.first())
+                .cloned()
         };
-        self.pick(host_id, &repo, window, cx);
-        self.host_note = host_switch_note(old.as_deref(), &host, new.as_deref(), &self.base(cx));
-        self.focus(window, cx);
+        if let Some((h, r)) = place {
+            self.pick(&h, &r, window, cx);
+        }
     }
 
-    /// The note from the last host switch, if it changed the project.
-    pub fn host_note(&self) -> Option<&str> {
-        self.host_note.as_deref()
+    /// The same project on another machine; one that lacks it isn't
+    /// offered.
+    pub fn pick_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let repo = self
+            .current_option(cx)
+            .and_then(|o| o.on(host_id).map(str::to_owned));
+        if let Some(repo) = repo.filter(|_| host_id != self.host_id) {
+            self.pick(host_id, &repo, window, cx);
+        }
     }
 
     pub fn set_destination(&mut self, dest: Destination, cx: &mut Context<Self>) {
         self.dest = dest;
         if dest == Destination::Existing && self.existing.is_none() {
             self.existing = self.existing_choices(cx).first().map(|(id, _)| id.clone());
-        }
-        if dest != Destination::NewWorktree {
-            self.branch_open = false;
         }
         cx.notify();
     }
@@ -865,7 +1017,7 @@ impl NewThreadView {
         );
         row.input.update(cx, |i, cx| i.focus(window, cx));
         self.commands.push(row);
-        self.config_open = true;
+        self.options_open = true;
         self.touched_steps = true;
         cx.notify();
     }
@@ -883,13 +1035,9 @@ impl NewThreadView {
         cx.notify();
     }
 
-    pub fn toggle_config(&mut self, cx: &mut Context<Self>) {
-        self.config_open = !self.config_open;
-        cx.notify();
-    }
-
-    pub fn toggle_branch_edit(&mut self, cx: &mut Context<Self>) {
-        self.branch_open = !self.branch_open;
+    /// Opens or closes the options.
+    pub fn toggle_options(&mut self, cx: &mut Context<Self>) {
+        self.options_open = !self.options_open;
         cx.notify();
     }
 
@@ -977,20 +1125,34 @@ impl NewThreadView {
 
     // ── Starting ────────────────────────────────────────────────────────
 
-    /// ⌘↩ / the arrow: saves the defaults when asked, lists the thread in
-    /// the sidebar and starts it.
+    /// ⌘↩ / the button: saves the defaults when asked, lists the thread in
+    /// the sidebar and starts it. In a checkout another Task is working in
+    /// it switches to a new worktree instead (to be started from there).
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_provisioning() && self.share_unconfirmed(cx).is_some() {
+            return self.set_destination(Destination::NewWorktree, cx);
+        }
         if self.blocker(cx).is_some() {
             return;
         }
         // Asked again for the next thread.
         self.share_anyway = None;
-        self.host_note = None;
-        let steps = self.steps();
+        let ask = step_agent(self.agent).filter(|_| self.ask);
+        let new = self.dest == Destination::NewWorktree && ask.is_none();
+        let connected = self.state.store.read(cx).is_connected(&self.host_id);
+        let steps = if ask.is_some() {
+            Vec::new()
+        } else {
+            self.steps()
+        };
         let prompt = self.prompt_text(cx);
         let key = wt_key(&self.host_id, &self.repo);
         let base = self.base(cx);
-        let (save, host_id, repo) = (self.save, self.host_id.clone(), self.repo.clone());
+        let (save, host_id, repo) = (
+            self.save && ask.is_none(),
+            self.host_id.clone(),
+            self.repo.clone(),
+        );
         let saved_steps = steps.clone();
         let saved_base = base.clone();
         self.state.prefs.update(cx, |p, cx| {
@@ -1007,11 +1169,13 @@ impl NewThreadView {
             })
         });
 
-        let (branch, auto) = match self.dest {
-            Destination::NewWorktree => self.branch(cx),
-            _ => (String::new(), false),
+        let (branch, auto) = if new {
+            self.branch(cx)
+        } else {
+            (String::new(), false)
         };
         let shown_branch = match self.dest {
+            _ if ask.is_some() || !self.is_git(cx) => String::new(),
             Destination::NewWorktree => branch.clone(),
             Destination::Existing => self
                 .existing_choices(cx)
@@ -1021,7 +1185,8 @@ impl NewThreadView {
                 .unwrap_or_default(),
             Destination::Main => self.main_branch(cx).unwrap_or_default(),
         };
-        let setup = self.dest == Destination::NewWorktree
+        let setup_unknown = new && self.run_setup && self.template.is_none() && !connected;
+        let setup = new
             && self.run_setup
             && self
                 .template
@@ -1035,15 +1200,14 @@ impl NewThreadView {
             host_id: self.host_id.clone(),
             repo: self.repo.clone(),
             branch,
-            base: (self.dest == Destination::NewWorktree && !base.is_empty()).then_some(base),
+            base: (new && !base.is_empty()).then_some(base),
             steps: steps.clone(),
             prompt: prompt.clone(),
             setup,
             auto_branch: auto,
-            reuse: (self.dest == Destination::Existing)
-                .then(|| self.existing.clone())
-                .flatten(),
+            reuse: self.target_worktree(cx),
             progress: Some(progress),
+            composer: true,
         };
 
         let (host_label, project) = {
@@ -1060,7 +1224,7 @@ impl NewThreadView {
         } else {
             Vec::new()
         };
-        let mut rows = self.progress_rows(&host_label, &shown_branch, setup, &steps);
+        let mut rows = self.progress_rows(&host_label, connected, &shown_branch, setup, &steps);
         if !attachments.is_empty() {
             let n = attachments::count_label(&attachments);
             rows.insert(
@@ -1073,14 +1237,24 @@ impl NewThreadView {
                 ),
             );
         }
+        let fallback = if shown_branch.is_empty() {
+            format!("New {} thread", agent_label(self.agent))
+        } else {
+            shown_branch.clone()
+        };
+        self.options_open = false;
         self.provision = Some(Provision {
             params,
+            ask,
+            setup_unknown,
+            branch_taken: false,
             step_map: (0..steps.len()).collect(),
             all_steps: steps,
             prompt: prompt.clone(),
             attachments,
             uploaded: None,
-            title: thread_title(&prompt, &shown_branch),
+            title: thread_title(&prompt, &fallback),
+            branch: shown_branch,
             context: format!("{project} · {host_label}"),
             project,
             rows,
@@ -1093,47 +1267,41 @@ impl NewThreadView {
     fn progress_rows(
         &self,
         host: &str,
+        connected: bool,
         branch: &str,
         setup: bool,
         steps: &[CreateStep],
     ) -> Vec<ProgressRow> {
+        let again = if connected { "C" } else { "Rec" };
         let mut rows = vec![ProgressRow {
-            state: Some(StageState::Done(None)),
+            state: connected.then_some(StageState::Done(None)),
             ..ProgressRow::new(
                 RowKey::Connect,
-                format!("Connect to {host}"),
-                format!("Connecting to {host}"),
+                format!("{again}onnect to {host}"),
+                format!("{again}onnecting to {host}"),
                 format!("Connected to {host}"),
             )
         }];
-        let ws = RowKey::Stage(CreateStage::Workspace);
-        rows.push(match self.dest {
-            Destination::NewWorktree => ProgressRow::new(
-                ws,
-                "Create worktree".into(),
-                format!("Creating worktree {branch}"),
-                "Created worktree".into(),
-            ),
-            Destination::Existing => ProgressRow::new(
-                ws,
-                "Open worktree".into(),
-                "Opening worktree".into(),
-                "Worktree ready".into(),
-            ),
-            Destination::Main => ProgressRow::new(
-                ws,
-                "Open main checkout".into(),
-                "Opening main checkout".into(),
-                "Main checkout ready".into(),
-            ),
-        });
-        if setup {
+        if self.ask {
+            let a = agent_label(self.agent);
             rows.push(ProgressRow::new(
-                RowKey::Stage(CreateStage::Setup),
-                "Run worktree setup".into(),
-                "Starting worktree setup".into(),
-                "Worktree setup started".into(),
+                RowKey::Stage(CreateStage::Step(0)),
+                format!("Start {a}"),
+                format!("Starting {a}"),
+                format!("{a} started"),
             ));
+            return rows;
+        }
+        if self.dest == Destination::NewWorktree {
+            rows.push(ProgressRow::new(
+                RowKey::Stage(CreateStage::Workspace),
+                "Create the worktree".into(),
+                format!("Creating worktree {branch}"),
+                "Created the worktree".into(),
+            ));
+        }
+        if setup {
+            rows.push(setup_row());
         }
         for (i, s) in steps.iter().enumerate() {
             let key = RowKey::Stage(CreateStage::Step(i));
@@ -1161,8 +1329,8 @@ impl NewThreadView {
         if steps.is_empty() {
             rows.push(ProgressRow::new(
                 RowKey::Stage(CreateStage::Shell),
-                "Open a terminal".into(),
-                "Opening a terminal".into(),
+                "Open the terminal".into(),
+                "Opening the terminal".into(),
                 "Terminal open".into(),
             ));
         }
@@ -1179,6 +1347,7 @@ impl NewThreadView {
         }
         p.running = true;
         p.error = None;
+        p.branch_taken = false;
         // A retry keeps what already worked.
         for r in &mut p.rows {
             if !matches!(r.state, Some(StageState::Done(_))) {
@@ -1199,20 +1368,78 @@ impl NewThreadView {
                     }
                     _ => None,
                 })
-                .unwrap_or_else(|| params.branch.clone()),
+                .unwrap_or_else(|| p.branch.clone()),
+            ask: p.ask.is_some(),
             failed: false,
         };
-        // The attachments go up first (again after a failed upload).
-        let upload =
-            (!p.attachments.is_empty() && p.uploaded.is_none()).then(|| p.attachments.clone());
         self.state
             .layout
             .update(cx, |l, cx| l.set_pending_thread(Some(pending), cx));
-        match upload {
-            Some(files) => self.upload(&params.host_id, files, window, cx),
-            None => self.launch(window, cx),
+        if self.state.store.read(cx).is_connected(&params.host_id) {
+            self.connected(window, cx);
+        } else {
+            self.reconnect(params.host_id, window, cx);
         }
         cx.notify();
+    }
+
+    /// The machine is away: back first, then the thread.
+    fn reconnect(&mut self, host_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_row(RowKey::Connect, StageState::Running);
+        let task = self
+            .state
+            .store
+            .update(cx, |s, cx| s.reconnect_host(&host_id, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let (back, label, why) = {
+                    let s = this.state.store.read(cx);
+                    (
+                        s.is_connected(&host_id),
+                        s.host_label(&host_id),
+                        s.hosts.get(&host_id).and_then(|h| h.message.clone()),
+                    )
+                };
+                if back {
+                    return this.connected(window, cx);
+                }
+                let message = match why {
+                    Some(why) => format!("Could not reconnect to {label}: {why}"),
+                    None => format!("Could not reconnect to {label}"),
+                };
+                this.set_row(RowKey::Connect, StageState::Failed(message.clone()));
+                this.failed(message, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The machine is there: the attachments go up first (again after a
+    /// failed upload), then the thread starts.
+    fn connected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_row(RowKey::Connect, StageState::Done(None));
+        let Some(p) = self.provision.as_mut() else {
+            return;
+        };
+        let host_id = p.params.host_id.clone();
+        if std::mem::take(&mut p.setup_unknown)
+            && has_worktree_templates(self.state.store.read(cx).hosts.get(&host_id))
+        {
+            // Without a template the daemon's setup does nothing.
+            p.params.setup = true;
+            let at = p
+                .rows
+                .iter()
+                .position(|r| r.key == RowKey::Stage(CreateStage::Workspace));
+            p.rows.insert(at.map_or(1, |i| i + 1), setup_row());
+        }
+        let upload =
+            (!p.attachments.is_empty() && p.uploaded.is_none()).then(|| p.attachments.clone());
+        match upload {
+            Some(files) => self.upload(&host_id, files, window, cx),
+            None => self.launch(window, cx),
+        }
     }
 
     /// Uploads the attachments to the host, then ends the task with their
@@ -1259,9 +1486,17 @@ impl NewThreadView {
 
     /// Creates (or opens) the workspace and starts the steps.
     fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(params) = self.provision.as_ref().map(|p| p.params.clone()) else {
+        let Some((mut params, ask)) = self.provision.as_ref().map(|p| (p.params.clone(), p.ask))
+        else {
             return;
         };
+        if params.reuse.is_none() && params.branch.is_empty() {
+            // Not listed yet while its host was away.
+            params.reuse = project_home(self.state.store.read(cx), &params.host_id, &params.repo);
+        }
+        if let Some(kind) = ask {
+            return self.launch_ask(&params, kind, window, cx);
+        }
         let task = self
             .state
             .store
@@ -1270,7 +1505,51 @@ impl NewThreadView {
             let r = task.await;
             let _ = this.update_in(cx, |this, window, cx| match r {
                 Ok(()) => this.settle(window, cx),
-                Err(e) => this.failed(e.message, cx),
+                Err(e) => {
+                    let mut message = e.message;
+                    if let Some(p) = this.provision.as_mut() {
+                        p.branch_taken = e.code == "alreadyExists" && !p.params.auto_branch;
+                        if p.branch_taken {
+                            message = format!("{} already exists", p.branch);
+                        }
+                        // The store fails an agent launched with its
+                        // worktree too: without one it never started.
+                        for r in &mut p.rows {
+                            if matches!(r.key, RowKey::Stage(CreateStage::Step(_))) {
+                                r.state = None;
+                            }
+                        }
+                    }
+                    this.failed(message, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Starts an Ask's agent in the original checkout.
+    fn launch_ask(
+        &mut self,
+        params: &CreateWorktree,
+        kind: AgentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let step = RowKey::Stage(CreateStage::Step(0));
+        self.set_row(step, StageState::Running);
+        let worktree = params.reuse.clone().unwrap_or_default();
+        let task = self.state.store.update(cx, |s, cx| {
+            s.start_ask(&params.host_id, &worktree, kind, &params.prompt, cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let r = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match r {
+                Ok(_) => this.finish(window, cx),
+                Err(e) => {
+                    this.set_row(step, StageState::Failed(e.message.clone()));
+                    this.failed(e.message, cx);
+                }
             });
         })
         .detach();
@@ -1285,7 +1564,9 @@ impl NewThreadView {
             CreateStage::Step(j) => CreateStage::Step(p.step_map.get(j).copied().unwrap_or(j)),
             s => s,
         };
-        if let (CreateStage::Workspace, StageState::Done(Some(b))) = (stage, &st) {
+        if let (CreateStage::Workspace, StageState::Done(Some(b))) = (stage, &st)
+            && p.params.reuse.is_none()
+        {
             let b = b.clone();
             self.state.layout.update(cx, |l, cx| {
                 if let Some(mut t) = l.pending_thread.clone() {
@@ -1390,7 +1671,8 @@ impl NewThreadView {
         self.provision = None;
         self.attachments.clear();
         self.touched_prompt = false;
-        self.branch_open = false;
+        self.options_open = false;
+        self.set_ask(false, window, cx);
         let (h, r) = (self.host_id.clone(), self.repo.clone());
         self.pick(&h, &r, window, cx);
         self.state.layout.update(cx, |l, cx| {
@@ -1402,6 +1684,24 @@ impl NewThreadView {
     /// Retry after a failure.
     pub fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start(window, cx);
+    }
+
+    /// The branch exists already: again, under the next free name.
+    pub fn retry_renamed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.provision.as_mut() {
+            p.params.auto_branch = true;
+        }
+        self.start(window, cx);
+    }
+
+    /// A failure as when the branch exists already.
+    #[cfg(test)]
+    pub fn fail_branch_taken(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.provision.as_mut() {
+            p.params.auto_branch = false;
+            p.branch_taken = true;
+        }
+        self.failed("a branch named do-a-thing already exists".into(), cx);
     }
 
     /// Back to the draft after a failure (the sidebar drops the thread).
@@ -1420,70 +1720,149 @@ impl NewThreadView {
 
 // ── Rendering ───────────────────────────────────────────────────────────────
 
-/// A compact picker (`.chip`): an outlined button whose content is given.
-fn chip(id: impl Into<SharedString>, cx: &App) -> Button {
-    let id: SharedString = id.into();
-    let sel = id.to_string();
-    Button::new(id)
-        .outline()
-        .small()
-        .debug_selector(move || sel)
-        .text_color(cx.palette().soft)
+/// What a choice in one of the sentence's pickers sets.
+#[derive(Debug, Clone)]
+enum Pick {
+    Agent(StepKind),
+    Project(ProjectOption),
+    Host(String),
+    NewWorktree,
+    Existing(String),
+    Main,
 }
 
-fn chip_body(lead: Option<AnyElement>, label: impl Into<SharedString>, cx: &App) -> Div {
-    let p = cx.palette();
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .text_size(kit::theme::text::XS)
-        .children(lead)
-        .child(div().max_w(px(220.)).truncate().child(label.into()))
-        .child(icon(IconName::ChevronDown, 12., p.dim))
+/// A choice's glyph.
+#[derive(Debug, Clone)]
+enum Lead {
+    Icon(IconName),
+    Agent(StepKind),
+    Project(String),
 }
 
-/// A two-line menu option: title, description, a check when picked.
-fn option_row(
-    sel: String,
-    glyph: IconName,
-    title: &'static str,
+/// One choice of a picker: a title over a line about it.
+#[derive(Debug, Clone)]
+struct Choice {
+    pick: Pick,
+    lead: Lead,
+    title: String,
     detail: String,
-    checked: bool,
-) -> PopupMenuItem {
+    /// The title is a branch.
+    mono: bool,
+    on: bool,
+    off: bool,
+}
+
+/// How wide a picker is.
+const PICKER_WIDTH: f32 = 330.;
+
+/// A choice's row (`sel`: its debug selector).
+fn choice_row(c: &Choice, sel: String) -> PopupMenuItem {
+    let c = c.clone();
+    let off = c.off;
     PopupMenuItem::element(move |_, cx| {
         let p = cx.palette();
         let sel = sel.clone();
+        let lead = match &c.lead {
+            Lead::Icon(i) => icon(*i, 15., p.quiet).into_any_element(),
+            Lead::Agent(k) => NewThreadView::agent_glyph(*k, 15., cx),
+            Lead::Project(n) => project_tile(n, 12., cx).into_any_element(),
+        };
         div()
             .debug_selector(move || sel)
-            .flex_1()
+            .w(px(PICKER_WIDTH - 24.))
             .py(px(4.))
             .flex()
             .items_start()
             .gap(px(10.))
-            .child(div().pt(px(2.)).child(icon(glyph, 15., p.quiet)))
+            .when(c.off, |d| d.opacity(0.5))
+            .child(div().flex_none().w(px(15.)).pt(px(2.)).child(lead))
             .child(
                 div()
+                    .min_w_0()
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(1.))
                     .child(
                         div()
+                            .truncate()
                             .text_size(kit::theme::text::SM)
-                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(px(19.))
+                            .when(c.mono, |d| {
+                                d.font_family(kit::theme::MONO_FONT)
+                                    .text_size(kit::theme::text::XS)
+                            })
                             .text_color(p.body)
-                            .child(title),
+                            .child(c.title.clone()),
                     )
                     .child(
                         div()
+                            .truncate()
                             .text_size(kit::theme::text::XS)
+                            .line_height(px(17.))
                             .text_color(p.quiet)
-                            .child(detail.clone()),
+                            .child(c.detail.clone()),
                     ),
             )
-            .when(checked, |d| d.child(icon(IconName::Check, 14., p.link)))
+            .when(c.on, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .pt(px(2.))
+                        .child(icon(IconName::Check, 14., p.link)),
+                )
+            })
     })
+    .disabled(off)
+}
+
+/// An underlined text button.
+fn text_link(id: &'static str, label: &'static str, color: Hsla, hover: Hsla) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .flex_none()
+        .text_color(color)
+        .underline()
+        .cursor_pointer()
+        .hover(move |s| s.text_color(hover))
+        .child(label)
+}
+
+/// A notice above the footer: `strong` (a thread, a machine), then `text`.
+fn notice(sel: &'static str, strong: String, text: &str, cx: &App) -> Div {
+    let p = cx.palette();
+    let bold = 0..strong.len();
+    let line = StyledText::new(format!("{strong}{text}")).with_highlights([(
+        bold,
+        HighlightStyle {
+            color: Some(p.body),
+            ..HighlightStyle::default()
+        },
+    )]);
+    div()
+        .debug_selector(move || sel.into())
+        .mt(px(11.))
+        .px(px(16.))
+        .flex()
+        .items_start()
+        .gap(px(9.))
+        .text_size(kit::theme::text::SM)
+        .line_height(px(19.))
+        .text_color(p.quiet)
+        .child(div().flex_none().pt(px(2.)).child(icon(
+            IconName::TriangleAlert,
+            14.,
+            p.status_wait,
+        )))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_wrap()
+                .gap_x(px(4.))
+                .child(div().min_w_0().child(line)),
+        )
 }
 
 impl NewThreadView {
@@ -1555,351 +1934,380 @@ impl NewThreadView {
         )
     }
 
-    fn agent_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.agent;
+    fn apply(&mut self, pick: &Pick, window: &mut Window, cx: &mut Context<Self>) {
+        match pick {
+            Pick::Agent(k) => self.set_agent(*k, cx),
+            Pick::Project(o) => self.pick_project(o, window, cx),
+            Pick::Host(h) => self.pick_host(h, window, cx),
+            Pick::NewWorktree => self.set_destination(Destination::NewWorktree, cx),
+            Pick::Existing(w) => self.set_existing(w, cx),
+            Pick::Main => self.set_destination(Destination::Main, cx),
+        }
+        self.focus(window, cx);
+    }
+
+    /// Underlined words of the sentence that open a picker above them.
+    fn slot(
+        &self,
+        id: &'static str,
+        words: String,
+        heading: &'static str,
+        choices: Vec<Choice>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let p = cx.palette();
         let this = cx.entity().downgrade();
-        chip("nt-agent", cx)
-            .ghost()
-            .child(chip_body(
-                Some(Self::agent_glyph(current, 14., cx)),
-                agent_label(current),
-                cx,
-            ))
-            .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |mut m: PopupMenu, _, _| {
-                m = m.min_w(px(170.)).item(PopupMenuItem::label("Agent"));
-                for &(kind, label) in &STEP_KINDS {
-                    let this = this.clone();
-                    m = m.item(
-                        menu_row(
-                            label,
-                            (kind == current).then_some(IconName::Check),
-                            false,
-                            false,
-                        )
-                        .on_click(move |_, window, cx| {
-                            let _ = this.update(cx, |v, cx| {
-                                v.set_agent(kind, cx);
-                                v.focus(window, cx);
-                            });
-                        }),
-                    );
+        Button::new(id)
+            .text()
+            .debug_selector(move || id.into())
+            .child(
+                div()
+                    .max_w(px(280.))
+                    .truncate()
+                    .border_b_1()
+                    .border_color(p.dim)
+                    .text_size(kit::theme::text::BASE)
+                    .line_height(px(20.))
+                    .text_color(p.body)
+                    .child(words),
+            )
+            .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |m: PopupMenu, _, _| {
+                let mut m = m
+                    .min_w(px(PICKER_WIDTH))
+                    .max_w(px(PICKER_WIDTH))
+                    .max_h(px(420.))
+                    .scrollable(true)
+                    .item(PopupMenuItem::label(heading));
+                for (i, c) in choices.iter().enumerate() {
+                    let (this, pick) = (this.clone(), c.pick.clone());
+                    m = m.item(choice_row(c, format!("{id}:{i}")).on_click(
+                        move |_, window, cx| {
+                            let _ = this.update(cx, |v, cx| v.apply(&pick, window, cx));
+                        },
+                    ));
                 }
                 m
             })
     }
 
-    fn context_row(&self, cx: &mut Context<Self>) -> Div {
-        let p = cx.palette().clone();
+    fn agent_choices(&self) -> Vec<Choice> {
+        STEP_KINDS
+            .iter()
+            .map(|(k, _)| *k)
+            // A question needs an agent.
+            .filter(|k| !self.ask || step_agent(*k).is_some())
+            .map(|k| Choice {
+                pick: Pick::Agent(k),
+                lead: Lead::Agent(k),
+                title: agent_words(k).into(),
+                detail: match step_agent(k) {
+                    Some(AgentKind::Claude) => "Claude Code",
+                    Some(AgentKind::Codex) => "Codex CLI",
+                    None => "No agent, just a shell",
+                }
+                .into(),
+                mono: false,
+                on: k == self.agent,
+                off: false,
+            })
+            .collect()
+    }
+
+    fn project_choices(&self, cx: &App) -> Vec<Choice> {
         let store = self.state.store.read(cx);
-        let repos = git_repos(store, &self.host_id);
-        let name = repos
+        let options = project_options(store);
+        let twins: Vec<bool> = options
             .iter()
-            .find(|(id, _)| *id == self.repo)
-            .map_or_else(|| "Pick a project".to_owned(), |(_, n)| n.clone());
-        let host_label = store.host_label(&self.host_id);
-        // A host without this project says so: picking it switches project.
-        let current_name = repos
-            .iter()
-            .find(|(id, _)| *id == self.repo)
-            .map(|(_, n)| n.clone());
-        let hosts: Vec<(String, String, bool)> = store
+            .map(|o| options.iter().filter(|x| x.name == o.name).count() > 1)
+            .collect();
+        options
+            .into_iter()
+            .zip(twins)
+            .map(|(o, twin)| {
+                let kind = match o.kind {
+                    RepoKind::Git => "Git",
+                    RepoKind::Folder => "Folder",
+                    RepoKind::Workspace => "Workspace",
+                };
+                let hosts: Vec<String> = o
+                    .places
+                    .iter()
+                    .map(|(h, _)| {
+                        let label = store.host_label(h);
+                        if store.is_connected(h) {
+                            label
+                        } else {
+                            format!("{label} (disconnected)")
+                        }
+                    })
+                    .collect();
+                let mut detail = format!("{kind}, on {}", name_list(&hosts));
+                // Two of one name: their directories tell them apart.
+                if twin {
+                    detail = format!("{detail}, {}", short_path(&o.path));
+                }
+                Choice {
+                    on: o.on(&self.host_id) == Some(self.repo.as_str()),
+                    lead: Lead::Project(o.name.clone()),
+                    title: o.name.clone(),
+                    detail,
+                    mono: false,
+                    off: false,
+                    pick: Pick::Project(o),
+                }
+            })
+            .collect()
+    }
+
+    fn host_choices(&self, cx: &App) -> Vec<Choice> {
+        let store = self.state.store.read(cx);
+        let option = self.current_option(cx);
+        store
             .host_order
             .iter()
             .map(|h| {
-                let label = store.host_label(h);
-                let missing = h != &self.host_id
-                    && store.is_connected(h)
-                    && current_name
-                        .as_ref()
-                        .is_some_and(|n| !git_repos(store, h).iter().any(|(_, m)| m == n));
-                let label = match (&current_name, missing) {
-                    (Some(n), true) => format!("{label} · no {n} there"),
-                    _ => label,
+                let here = option.as_ref().is_some_and(|o| o.on(h).is_some());
+                let connected = store.is_connected(h);
+                let detail = match (&option, connected) {
+                    (_, false) => "Disconnected".to_owned(),
+                    (Some(o), true) if !here => format!("{} isn't on this machine", o.name),
+                    _ => "Connected".to_owned(),
                 };
-                (h.clone(), label, store.is_connected(h))
+                Choice {
+                    pick: Pick::Host(h.clone()),
+                    lead: Lead::Icon(IconName::Server),
+                    title: store.host_label(h),
+                    detail,
+                    mono: false,
+                    on: *h == self.host_id,
+                    off: !here,
+                }
             })
-            .collect();
-        let main = self.main_branch(cx).unwrap_or_else(|| "main".into());
-        let existing = self.existing_choices(cx);
-        let this = cx.entity().downgrade();
-
-        let current_repo = self.repo.clone();
-        let host_id = self.host_id.clone();
-        let w = this.clone();
-        let project = chip("nt-project", cx)
-            .child(chip_body(
-                Some(project_tile(&name, 12., cx).into_any_element()),
-                name.clone(),
-                cx,
-            ))
-            .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |mut m: PopupMenu, _, _| {
-                m = m.min_w(px(200.)).item(PopupMenuItem::label("Project"));
-                if repos.is_empty() {
-                    m = m.item(
-                        menu_row("No git projects on this host", None, false, true).disabled(true),
-                    );
-                }
-                for (id, n) in &repos {
-                    let (w, h, id2) = (w.clone(), host_id.clone(), id.clone());
-                    m = m.item(
-                        menu_row(
-                            n.clone(),
-                            (*id == current_repo).then_some(IconName::Check),
-                            false,
-                            false,
-                        )
-                        .on_click(move |_, window, cx| {
-                            let _ = w.update(cx, |v, cx| {
-                                v.pick(&h, &id2, window, cx);
-                                v.focus(window, cx);
-                            });
-                        }),
-                    );
-                }
-                m
-            });
-
-        let current_host = self.host_id.clone();
-        let w = this.clone();
-        let host = chip("nt-host", cx)
-            .child(chip_body(
-                Some(icon(IconName::Server, 13., p.quiet).into_any_element()),
-                host_label,
-                cx,
-            ))
-            .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |mut m: PopupMenu, _, _| {
-                m = m.min_w(px(200.)).item(PopupMenuItem::label("Host"));
-                for (id, label, connected) in &hosts {
-                    let (w, id2) = (w.clone(), id.clone());
-                    let text = if *connected {
-                        label.clone()
-                    } else {
-                        format!("{label} (not connected)")
-                    };
-                    m = m.item(
-                        menu_row(
-                            text,
-                            (*id == current_host).then_some(IconName::Check),
-                            false,
-                            !connected,
-                        )
-                        .disabled(!connected)
-                        .on_click(move |_, window, cx| {
-                            let _ = w.update(cx, |v, cx| v.pick_host(&id2, window, cx));
-                        }),
-                    );
-                }
-                m
-            });
-
-        let dest = self.dest;
-        let w = this.clone();
-        let has_existing = !existing.is_empty();
-        let where_ = chip("nt-dest", cx)
-            .child(chip_body(
-                Some(
-                    icon(
-                        if dest == Destination::NewWorktree {
-                            IconName::GitBranch
-                        } else {
-                            IconName::Folder
-                        },
-                        13.,
-                        p.quiet,
-                    )
-                    .into_any_element(),
-                ),
-                dest.label(),
-                cx,
-            ))
-            .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |mut m: PopupMenu, _, _| {
-                m = m.min_w(px(300.)).item(PopupMenuItem::label("Workspace"));
-                let opts = [
-                    (
-                        Destination::NewWorktree,
-                        IconName::GitBranch,
-                        "Start in an isolated worktree".to_owned(),
-                        true,
-                    ),
-                    (
-                        Destination::Existing,
-                        IconName::Folder,
-                        if has_existing {
-                            "Continue in one of the project's worktrees".to_owned()
-                        } else {
-                            "This project has no other worktrees".to_owned()
-                        },
-                        has_existing,
-                    ),
-                    (
-                        Destination::Main,
-                        IconName::Folder,
-                        format!("Work in the project directory, on {main}"),
-                        true,
-                    ),
-                ];
-                for (d, glyph, detail, enabled) in opts {
-                    let w = w.clone();
-                    m = m.item(
-                        option_row(
-                            format!("nt-dest:{d:?}"),
-                            glyph,
-                            d.label(),
-                            detail,
-                            d == dest,
-                        )
-                        .disabled(!enabled)
-                        .on_click(move |_, window, cx| {
-                            let _ = w.update(cx, |v, cx| {
-                                v.set_destination(d, cx);
-                                v.focus(window, cx);
-                            });
-                        }),
-                    );
-                }
-                m
-            });
-
-        let picked = self.existing.clone();
-        let w = this.clone();
-        let existing_chip = (dest == Destination::Existing).then(|| {
-            let label = existing
-                .iter()
-                .find(|(id, _)| Some(id) == picked.as_ref())
-                .map_or_else(|| "Pick a worktree".to_owned(), |(_, b)| b.clone());
-            chip("nt-existing", cx)
-                .child(chip_body(None, label, cx))
-                .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |mut m: PopupMenu, _, _| {
-                    m = m.min_w(px(220.)).item(PopupMenuItem::label("Worktree"));
-                    for (id, b) in &existing {
-                        let (w, id2) = (w.clone(), id.clone());
-                        m = m.item(
-                            menu_row(
-                                b.clone(),
-                                (Some(id) == picked.as_ref()).then_some(IconName::Check),
-                                false,
-                                false,
-                            )
-                            .on_click(move |_, window, cx| {
-                                let _ = w.update(cx, |v, cx| {
-                                    v.set_existing(&id2, cx);
-                                    v.focus(window, cx);
-                                });
-                            }),
-                        );
-                    }
-                    m
-                })
-        });
-
-        div()
-            .debug_selector(|| "nt-context".into())
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.))
-            .child(project)
-            .child(host)
-            .child(where_)
-            .children(existing_chip)
+            .collect()
     }
 
-    /// The line under the pickers: where it runs and on which branch.
-    fn hint(&self, cx: &mut Context<Self>) -> Div {
-        let p = cx.palette().clone();
-        let line = div()
-            .debug_selector(|| "nt-hint".into())
-            .min_h(px(20.))
+    fn where_choices(&self, cx: &App) -> Vec<Choice> {
+        let store = self.state.store.read(cx);
+        let prefs = self.state.prefs.read(cx).get();
+        let mut out = vec![Choice {
+            pick: Pick::NewWorktree,
+            lead: Lead::Icon(IconName::GitBranch),
+            title: "New worktree".into(),
+            detail: "Start in its own copy, on a new branch".into(),
+            mono: false,
+            on: self.dest == Destination::NewWorktree,
+            off: false,
+        }];
+        for (id, branch) in self.existing_choices(cx) {
+            let detail = match (
+                busy_task(store, prefs, &self.host_id, &id),
+                last_thread_in(store, &self.host_id, &id),
+            ) {
+                (Some(t), _) => format!("In use by {t}"),
+                (None, Some(t)) => format!("Last used by {t}"),
+                (None, None) => "No threads in it".to_owned(),
+            };
+            out.push(Choice {
+                on: self.dest == Destination::Existing && self.existing.as_ref() == Some(&id),
+                pick: Pick::Existing(id),
+                lead: Lead::Icon(IconName::GitBranch),
+                title: branch,
+                detail,
+                mono: true,
+                off: false,
+            });
+        }
+        out.push(Choice {
+            pick: Pick::Main,
+            lead: Lead::Icon(IconName::Folder),
+            title: "Original checkout".into(),
+            detail: format!(
+                "Work in the project directory, on {}",
+                self.main_branch(cx).unwrap_or_else(|| "its branch".into())
+            ),
+            mono: false,
+            on: self.dest == Destination::Main,
+            off: false,
+        });
+        out
+    }
+
+    /// The branch of the existing worktree picked.
+    fn existing_branch(&self, cx: &App) -> Option<String> {
+        self.existing_choices(cx)
+            .into_iter()
+            .find(|(id, _)| Some(id) == self.existing.as_ref())
+            .map(|(_, b)| b)
+    }
+
+    /// The sentence as plain text.
+    pub fn sentence(&self, cx: &App) -> String {
+        let (agent, project, place, host) = self.sentence_words(cx);
+        let verb = sentence_verb(self.ask, self.agent, self.is_git(cx));
+        let place = place.map(|w| format!(" in {w}")).unwrap_or_default();
+        let tail = if self.ask {
+            " and changes nothing."
+        } else {
+            "."
+        };
+        format!("{agent} {verb} {project}{place} on {host}{tail}")
+    }
+
+    /// Its pickers' words: agent, project, where (git tasks), machine.
+    fn sentence_words(&self, cx: &App) -> (String, String, Option<String>, String) {
+        let place = (!self.ask && self.is_git(cx)).then(|| match self.dest {
+            Destination::NewWorktree => "a new worktree".to_owned(),
+            Destination::Existing => self
+                .existing_branch(cx)
+                .unwrap_or_else(|| "a worktree".into()),
+            Destination::Main => "the original checkout".to_owned(),
+        });
+        (
+            agent_words(self.agent).to_owned(),
+            self.project_name(cx)
+                .unwrap_or_else(|| "a project".to_owned()),
+            place,
+            self.state.store.read(cx).host_label(&self.host_id),
+        )
+    }
+
+    fn render_sentence(&self, cx: &mut Context<Self>) -> Div {
+        let quiet = cx.palette().quiet;
+        let (agent, project, place, host) = self.sentence_words(cx);
+        let verb = sentence_verb(self.ask, self.agent, self.is_git(cx));
+        let agents = self.agent_choices();
+        let projects = self.project_choices(cx);
+        let hosts = self.host_choices(cx);
+        let places = self.where_choices(cx);
+        let host = div()
+            .flex()
+            .items_center()
+            .child(self.slot("nt-host", host, "Machine", hosts, cx))
+            .when(!self.ask, |d| d.child("."));
+        div()
+            .debug_selector(|| "nt-sentence".into())
+            .px(px(16.))
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.))
-            .text_size(kit::theme::text::XS)
-            .text_color(p.quiet);
-        let mono = |s: String, c| {
-            div()
-                .font_family(kit::theme::MONO_FONT)
-                .text_size(kit::theme::text::XXS)
-                .text_color(c)
-                .child(s)
+            .gap_x(px(4.))
+            .text_size(kit::theme::text::BASE)
+            .line_height(px(26.))
+            .text_color(quiet)
+            .child(self.slot("nt-agent", agent, "Agent", agents, cx))
+            .child(verb)
+            .child(self.slot("nt-project", project, "Project", projects, cx))
+            .when_some(place, |d, w| {
+                d.child("in")
+                    .child(self.slot("nt-dest", w, "Runs in", places, cx))
+            })
+            .child("on")
+            .child(host)
+            .when(self.ask, |d| d.child("and changes nothing."))
+    }
+
+    /// Exactly where that is: the branch or the directory.
+    pub fn place_line(&self, cx: &App) -> String {
+        let store = self.state.store.read(cx);
+        let repo = store.repo(&self.host_id, &self.repo);
+        let path = repo.map(|r| short_path(&r.repo.path)).unwrap_or_default();
+        let roots: Vec<String> = repo
+            .and_then(|r| r.roots.as_ref())
+            .into_iter()
+            .flatten()
+            .map(|r| r.name.clone())
+            .collect();
+        let across = if roots.is_empty() {
+            path.clone()
+        } else {
+            name_list(&roots)
         };
-        match self.dest {
-            Destination::NewWorktree => {
-                let (name, auto) = self.branch(cx);
-                let base = self.base(cx);
-                let open = self.branch_open;
-                let (dim, body) = (p.dim, p.body);
-                line.child(icon(IconName::GitBranch, 13., p.dim))
-                    .child(format!(
-                        "From {}",
-                        if base.is_empty() { "HEAD" } else { &base }
-                    ))
-                    .child("·")
-                    .child(mono(name, p.soft))
-                    .when(auto, |d| {
-                        d.child(div().text_color(p.dim).child("auto-named"))
-                    })
-                    .child(
-                        div()
-                            .id("nt-branch-edit")
-                            .debug_selector(|| "nt-branch-edit".into())
-                            .text_color(dim)
-                            .underline()
-                            .cursor_pointer()
-                            .hover(move |s| s.text_color(body))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_branch_edit(cx)))
-                            .child(if open { "Done" } else { "Edit" }),
-                    )
+        let head = self.main_branch(cx).unwrap_or_default();
+        match (self.kind(cx), self.ask) {
+            (RepoKind::Git, true) => {
+                format!("Original checkout, on {head}. Read-only, no worktree.")
             }
-            Destination::Existing => {
-                let b = self
-                    .existing_choices(cx)
-                    .into_iter()
-                    .find(|(id, _)| Some(id) == self.existing.as_ref())
-                    .map(|(_, b)| b);
-                line.child(icon(IconName::Folder, 13., p.dim))
-                    .child("Reuses the worktree")
-                    .children(b.map(|b| mono(b, p.soft)))
-                    .child("· its open tabs stay")
+            (RepoKind::Folder, true) => format!("{path}. Read-only."),
+            (RepoKind::Workspace, true) => format!("Read-only, across {across}."),
+            (RepoKind::Folder, false) => {
+                format!("Works directly in {path}. Folders have no branches.")
             }
-            Destination::Main => {
-                let b = self.main_branch(cx).unwrap_or_default();
-                line.child(icon(IconName::TriangleAlert, 13., p.status_wait))
-                    .child("Works directly in the project directory, on")
-                    .child(mono(b, p.status_wait))
-                    .child("· no new worktree")
-            }
+            (RepoKind::Workspace, false) => format!("Works across {across}, in their own files."),
+            (RepoKind::Git, false) => match self.dest {
+                Destination::NewWorktree => {
+                    let base = self.base(cx);
+                    let base = if base.is_empty() { "HEAD" } else { &base };
+                    format!("From {base} · {}", self.branch(cx).0)
+                }
+                Destination::Existing => format!(
+                    "Branch {}, in a worktree you already have",
+                    self.existing_branch(cx).unwrap_or_default()
+                ),
+                Destination::Main => {
+                    format!("Original checkout, on {head}. Changes those files directly.")
+                }
+            },
         }
     }
 
-    /// "A thread is already working in …" with Start anyway.
-    fn share_warning(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (place, title) = self.share_unconfirmed(cx)?;
+    fn render_place(&self, cx: &mut Context<Self>) -> Div {
         let p = cx.palette().clone();
-        let (wait, body) = (p.status_wait, p.body);
-        Some(
-            div()
-                .debug_selector(|| "nt-shared".into())
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.))
-                .text_size(kit::theme::text::XS)
-                .text_color(p.quiet)
-                .child(icon(IconName::TriangleAlert, 13., wait))
-                .child(format!("A thread is already working in {place}:"))
-                .child(div().text_color(p.soft).child(title))
-                .child(
+        let new = self.has_new_branch(cx);
+        let glyph = if self.ask {
+            IconName::MessageCircleQuestionMark
+        } else if self.is_git(cx) && self.dest != Destination::Main {
+            IconName::GitBranch
+        } else {
+            IconName::Folder
+        };
+        let line = self.place_line(cx);
+        let line = div()
+            .debug_selector(|| "nt-hint".into())
+            .px(px(16.))
+            .pt(px(5.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .text_size(kit::theme::text::SM)
+            .line_height(px(18.))
+            .text_color(p.quiet)
+            .child(icon(glyph, 13., p.quiet))
+            .map(|d| match line.split_once(" · ").filter(|_| new) {
+                Some((from, branch)) => d.child(format!("{from} ·")).child(
                     div()
-                        .id("nt-share-anyway")
-                        .debug_selector(|| "nt-share-anyway".into())
-                        .text_color(wait)
-                        .underline()
-                        .cursor_pointer()
-                        .hover(move |s| s.text_color(body))
-                        .on_click(cx.listener(|this, _, w, cx| this.start_anyway(w, cx)))
-                        .child("Start anyway"),
+                        .min_w_0()
+                        .truncate()
+                        .font_family(kit::theme::MONO_FONT)
+                        .text_size(kit::theme::text::XS)
+                        .text_color(p.soft)
+                        .child(branch.to_owned()),
                 ),
+                None => d.child(div().min_w_0().child(line)),
+            });
+        line.when(new, |d| {
+            d.child(
+                text_link("nt-branch-edit", "Edit", p.quiet, p.body)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_options(cx))),
+            )
+        })
+    }
+
+    /// The thread gets a branch of its own.
+    fn has_new_branch(&self, cx: &App) -> bool {
+        !self.ask && self.dest == Destination::NewWorktree && self.is_git(cx)
+    }
+
+    /// "<Thread> is already working here…" with Start anyway.
+    fn share_warning(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (_, title) = self.share_unconfirmed(cx)?;
+        let (wait, body) = (cx.palette().status_wait, cx.palette().body);
+        let text = " is already working here, and two agents can overwrite each other.";
+        Some(
+            notice("nt-shared", title, text, cx).child(
+                text_link("nt-share-anyway", "Start anyway", wait, body)
+                    .on_click(cx.listener(|this, _, w, cx| this.start_anyway(w, cx))),
+            ),
         )
     }
 
@@ -1929,97 +2337,9 @@ impl NewThreadView {
             )
     }
 
-    fn branch_fields(&self, cx: &App) -> Div {
-        let p = cx.palette();
-        div()
-            .debug_selector(|| "nt-branch-fields".into())
-            .p(px(10.))
-            .flex()
-            .gap(px(10.))
-            .rounded(kit::theme::radius::LG)
-            .border_1()
-            .border_color(p.border)
-            .child(self.field("Base branch", &self.base_input, cx))
-            .child(self.field("Branch name (optional)", &self.branch_input, cx))
-    }
-
-    fn launch_config(&self, cx: &mut Context<Self>) -> Div {
+    fn render_options(&self, cx: &mut Context<Self>) -> Div {
         let p = cx.palette().clone();
-        let open = self.config_open;
-        let (hover, body) = (p.hover, p.body);
-        let commands = self.commands();
-        let toggle = div()
-            .id("nt-config")
-            .debug_selector(|| "nt-config".into())
-            .h(px(32.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(4.))
-            .rounded(kit::theme::radius::MD)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .text_size(kit::theme::text::SM)
-            .text_color(p.soft)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_config(cx)))
-            .child(icon(IconName::Settings, 14., p.quiet))
-            .child("Launch configuration")
-            .child(div().flex_1())
-            .child(
-                div()
-                    .debug_selector(|| "nt-config-summary".into())
-                    .text_size(kit::theme::text::XS)
-                    .text_color(p.quiet)
-                    .child(launch_summary(self.agent, &commands)),
-            )
-            .child(icon(
-                if open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                },
-                14.,
-                p.dim,
-            ));
-        let section = div()
-            .mt(px(16.))
-            .pt(px(8.))
-            .border_t_1()
-            .border_color(p.border_subtle)
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(toggle);
-        if !open {
-            return section;
-        }
-        let label = |t: &'static str| {
-            div()
-                .text_size(kit::theme::text::XXS)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.quiet)
-                .child(t)
-        };
-        let current = self.agent;
-        let seg = STEP_KINDS.iter().map(|&(k, l)| {
-            let on = k == current;
-            div()
-                .id(SharedString::from(format!("nt-agent-seg:{l}")))
-                .debug_selector(move || format!("nt-agent-seg:{l}"))
-                .flex_1()
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .rounded(px(5.))
-                .text_size(kit::theme::text::XS)
-                .cursor_pointer()
-                .when(on, |d| d.bg(p.field).text_color(p.body))
-                .when(!on, |d| d.text_color(p.quiet))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_agent(k, cx)))
-                .child(l)
-        });
+        let body = p.body;
         let (muted, destructive) = (p.muted, p.destructive);
         let rows = self.commands.iter().enumerate().map(|(i, row)| {
             let lead = match step_agent(row.step.kind) {
@@ -2078,168 +2398,237 @@ impl NewThreadView {
             .on_click(cx.listener(|this, _, w, cx| this.add_command(w, cx)))
             .child(icon(IconName::Plus, 12., p.quiet))
             .child("Add command");
+        let new = self.has_new_branch(cx);
         let setup = self
             .template
             .as_ref()
             .map(|t| t.summary.clone())
-            .filter(|s| !s.is_empty() && self.dest == Destination::NewWorktree);
+            .filter(|s| !s.is_empty() && new);
         let run_setup = self.run_setup;
         let save = self.save;
         let name = self
-            .state
-            .store
-            .read(cx)
-            .repo(&self.host_id, &self.repo)
-            .map_or_else(|| "this project".to_owned(), |r| r.repo.name.clone());
+            .project_name(cx)
+            .unwrap_or_else(|| "this project".to_owned());
         let check_line = |id: &'static str, checked: bool, text: String| {
             div()
                 .id(id)
                 .debug_selector(move || id.into())
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .text_size(kit::theme::text::XS)
+                .gap(px(9.))
+                .text_size(kit::theme::text::SM)
                 .text_color(p.quiet)
                 .cursor_pointer()
                 .child(small_check(checked, cx))
                 .child(div().min_w_0().truncate().child(text))
         };
-        section.child(
-            div()
-                .debug_selector(|| "nt-config-body".into())
-                .p(px(12.))
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .rounded(kit::theme::radius::LG)
-                .border_1()
-                .border_color(p.border)
-                .bg(p.card)
-                .child(
+        div()
+            .debug_selector(|| "nt-options-body".into())
+            .mt(px(12.))
+            .mx(px(12.))
+            .px(px(14.))
+            .py(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(11.))
+            .rounded(kit::theme::radius::LG)
+            .border_1()
+            .border_color(p.border)
+            .bg(p.background)
+            .when(new, |d| {
+                d.child(
                     div()
+                        .debug_selector(|| "nt-branch-fields".into())
                         .flex()
-                        .flex_col()
-                        .gap(px(5.))
-                        .child(label("Agent"))
+                        .gap(px(10.))
+                        .child(self.field("Branch name", &self.branch_input, cx))
                         .child(
-                            div()
-                                .flex()
-                                .gap(px(3.))
-                                .p(px(3.))
-                                .rounded(kit::theme::radius::MD)
-                                .bg(p.muted)
-                                .children(seg),
+                            self.field("Start from", &self.base_input, cx)
+                                .flex_none()
+                                .w(px(200.)),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(label("Additional startup commands (each in its own tab)"))
-                        .children(rows)
-                        .child(div().flex().child(add)),
-                )
-                .children(setup.map(|s| {
-                    check_line(
-                        "nt-setup",
-                        run_setup,
-                        format!("Run the worktree setup: {s}"),
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(kit::theme::text::XS)
+                            .text_color(p.quiet)
+                            .child("Startup commands, each in its own tab"),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .children(rows)
+                    .child(div().flex().child(add)),
+            )
+            .children(setup.map(|s| {
+                check_line("nt-setup", run_setup, format!("Run setup: {s}")).on_click(cx.listener(
+                    |this, _, _, cx| {
                         this.run_setup = !this.run_setup;
                         cx.notify();
-                    }))
+                    },
+                ))
+            }))
+            .child(
+                check_line("nt-save", save, format!("Save as default for {name}"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_save(!save, cx))),
+            )
+    }
+
+    /// What the button does now.
+    pub fn start_label(&self, cx: &App) -> &'static str {
+        if self.share_unconfirmed(cx).is_some() {
+            "New worktree instead"
+        } else if !self.state.store.read(cx).is_connected(&self.host_id) {
+            "Connect and start"
+        } else if self.ask {
+            "Ask"
+        } else if step_agent(self.agent).is_some() && self.prompt_text(cx).trim().is_empty() {
+            "Start empty"
+        } else {
+            "Start"
+        }
+    }
+
+    /// Task | Ask, and Esc.
+    fn render_top(&self, cx: &mut Context<Self>) -> Div {
+        let p = cx.palette().clone();
+        let seg = [("nt-task", "Task", false), ("nt-ask", "Ask", true)].map(|(id, label, ask)| {
+            let on = self.ask == ask;
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .h(px(24.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_color(if on { p.body } else { p.quiet })
+                .when(on, |d| d.bg(p.border_strong))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_ask(ask, window, cx);
+                    this.focus(window, cx);
                 }))
-                .child(
-                    check_line("nt-save", save, format!("Save as default for {name}"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_save(!save, cx))),
-                ),
-        )
+                .child(label)
+        });
+        let hover = p.hover_strong;
+        div()
+            .pt(px(10.))
+            .pl(px(12.))
+            .pr(px(10.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(kit::theme::text::SM)
+            .child(
+                div()
+                    .flex()
+                    .p(px(2.))
+                    .rounded(px(7.))
+                    .bg(p.muted)
+                    .children(seg),
+            )
+            .child(
+                div()
+                    .id("nt-close")
+                    .debug_selector(|| "nt-close".into())
+                    .h(px(24.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_color(p.quiet)
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(|this, _, _, cx| this.hide(cx)))
+                    .child("esc"),
+            )
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> Div {
+        let p = cx.palette().clone();
+        // The warning's button goes to a new worktree: never stuck.
+        let blocker = self
+            .blocker(cx)
+            .filter(|_| self.share_unconfirmed(cx).is_none());
+        let can = blocker.is_none();
+        let tool = |id: &'static str, glyph: IconName, label: &'static str, on: bool| {
+            let hover = p.hover_strong;
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .h(px(30.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .rounded(kit::theme::radius::MD)
+                .cursor_pointer()
+                .text_color(p.quiet)
+                .when(on, |d| d.bg(p.hover_strong))
+                .hover(move |s| s.bg(hover))
+                .child(icon(glyph, 14., p.quiet))
+                .child(label)
+        };
+        div()
+            .pt(px(10.))
+            .pb(px(10.))
+            .pl(px(8.))
+            .pr(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .text_size(kit::theme::text::SM)
+            .when(self.takes_attachments(), |d| {
+                d.child(
+                    tool("nt-attach", IconName::Paperclip, "Attach", false)
+                        .tooltip(crate::views::chrome::tooltip(
+                            "Attach files or images (or drop, or paste them)",
+                        ))
+                        .on_click(cx.listener(|this, _, w, cx| this.pick_files(w, cx))),
+                )
+            })
+            // An Ask has nothing to set up.
+            .when(!self.ask, |d| {
+                d.child(
+                    tool(
+                        "nt-options",
+                        IconName::SlidersHorizontal,
+                        "Options",
+                        self.options_open,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_options(cx))),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(kbd("⌘↩", cx))
+                    .child(
+                        Button::new("nt-start")
+                            .debug_selector(|| "nt-start".into())
+                            .primary_disabled(!can, cx)
+                            .h(px(30.))
+                            .px(px(12.))
+                            .label(self.start_label(cx))
+                            .when_some(blocker, |b, why| b.tooltip(why))
+                            .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
+                    ),
+            )
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> Div {
         let p = cx.palette().clone();
-        let blocker = self.blocker(cx);
-        let can = blocker.is_none();
-        let tip = blocker
-            .clone()
-            .unwrap_or_else(|| "Start thread (⌘↩)".into());
-        let start = Button::new("nt-start")
-            .debug_selector(|| "nt-start".into())
-            .primary_disabled(!can, cx)
-            .icon(button_icon(IconName::ArrowUp))
-            .w(px(32.))
-            .h(px(32.))
-            .tooltip(tip)
-            .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)));
-        let takes = self.takes_attachments();
         let this = cx.entity().downgrade();
         let ring = p.ring;
-        let card = div()
-            .debug_selector(|| "nt-card".into())
-            .rounded(kit::theme::radius::XL)
-            .border_1()
-            .border_color(p.border_strong)
-            .bg(p.card)
-            // Files dropped from the Finder go with the task.
-            .when(takes, |d| {
-                d.drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(ring))
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                        let paths = paths.paths().iter().map(|p| p.display().to_string());
-                        this.attach_files(paths.collect(), cx);
-                    }))
-            })
-            .child(
-                div().px(px(14.)).pt(px(12.)).child(
-                    Textarea::new(&self.prompt)
-                        .appearance(false)
-                        .text_size(kit::theme::text::BASE)
-                        .line_height(px(22.))
-                        .on_paste(move |item, _, cx| {
-                            this.update(cx, |v, cx| v.paste(item, cx)).unwrap_or(false)
-                        }),
-                ),
-            )
-            .children(self.attachment_chips(cx))
-            .child(
-                div()
-                    .px(px(10.))
-                    .pb(px(10.))
-                    .pt(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .when(takes, |d| {
-                                d.child(
-                                    icon_button(
-                                        "nt-attach",
-                                        IconName::Paperclip,
-                                        14.,
-                                        "Attach files or images (or drop, or paste them)",
-                                        cx,
-                                    )
-                                    .debug_selector(|| "nt-attach".into())
-                                    .on_click(cx.listener(|this, _, w, cx| this.pick_files(w, cx))),
-                                )
-                            })
-                            .child(self.agent_picker(cx)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(kbd("⌘↩", cx))
-                            .child(start),
-                    ),
-            );
-        let name_error = (self.dest == Destination::NewWorktree)
+        let name_error = self
+            .has_new_branch(cx)
             .then(|| {
                 self.branch_edit
                     .as_deref()
@@ -2249,60 +2638,60 @@ impl NewThreadView {
                     .map(str::to_owned)
             })
             .flatten();
-        let step_err = step_error(&self.steps());
+        let step_err = step_error(&self.steps()).filter(|_| !self.ask);
+        let store = self.state.store.read(cx);
+        let away = (store.repo(&self.host_id, &self.repo).is_some()
+            && !store.is_connected(&self.host_id))
+        .then(|| store.host_label(&self.host_id));
         div()
             .debug_selector(|| "nt-composer".into())
             .flex()
             .flex_col()
+            // Files dropped from the Finder go with the task.
+            .when(self.takes_attachments(), |d| {
+                d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(ring.opacity(0.08)))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        let paths = paths.paths().iter().map(|p| p.display().to_string());
+                        this.attach_files(paths.collect(), cx);
+                    }))
+            })
+            .child(self.render_top(cx))
             .child(
-                div()
-                    .mb(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(24.))
-                            .line_height(px(30.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.body)
-                            .child("What are we working on?"),
-                    )
-                    .child(
-                        div()
-                            .text_size(kit::theme::text::SM)
-                            .text_color(p.quiet)
-                            .child("Start a new thread: an agent in its own workspace."),
-                    ),
+                // The textarea pads its text by 10.
+                div().px(px(6.)).pt(px(5.)).pb(px(2.)).child(
+                    Textarea::new(&self.prompt)
+                        .appearance(false)
+                        .text_size(kit::theme::text::BASE)
+                        .line_height(px(21.))
+                        .on_paste(move |item, _, cx| {
+                            this.update(cx, |v, cx| v.paste(item, cx)).unwrap_or(false)
+                        }),
+                ),
             )
-            .child(card)
-            .child(div().mt(px(12.)).child(self.context_row(cx)))
-            .children(self.host_note.clone().map(|note| {
-                div()
-                    .debug_selector(|| "nt-host-note".into())
-                    .mt(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(kit::theme::text::XS)
-                    .text_color(p.quiet)
-                    .child(icon(IconName::ArrowRightLeft, 12., p.quiet))
-                    .child(note)
+            .children(self.attachment_chips(cx).map(|c| c.pb(px(8.))))
+            .child(self.render_sentence(cx))
+            .child(self.render_place(cx))
+            .when(self.options_open && !self.ask, |d| {
+                d.child(self.render_options(cx))
+            })
+            .children(self.share_warning(cx))
+            .children(away.map(|host| {
+                notice(
+                    "nt-offline",
+                    host,
+                    " is disconnected. Civet reconnects first, then starts the thread.",
+                    cx,
+                )
             }))
-            .child(div().mt(px(10.)).child(self.hint(cx)))
-            .when(
-                self.branch_open && self.dest == Destination::NewWorktree,
-                |d| d.child(div().mt(px(8.)).child(self.branch_fields(cx))),
-            )
-            .children(self.share_warning(cx).map(|w| div().mt(px(8.)).child(w)))
             .children([name_error, step_err].into_iter().flatten().map(|e| {
                 div()
-                    .mt(px(6.))
+                    .mt(px(8.))
+                    .px(px(16.))
                     .text_size(kit::theme::text::XS)
                     .text_color(p.status_err_text)
                     .child(e)
             }))
-            .child(self.launch_config(cx))
+            .child(self.render_footer(cx))
     }
 
     fn render_progress(&self, prov: &Provision, cx: &mut Context<Self>) -> Div {
@@ -2325,10 +2714,6 @@ impl NewThreadView {
             };
             let detail = match &r.state {
                 Some(StageState::Done(Some(b))) => Some(b.clone()),
-                _ => None,
-            };
-            let err = match &r.state {
-                Some(StageState::Failed(e)) => Some(e.clone()),
                 _ => None,
             };
             let state = match &r.state {
@@ -2373,85 +2758,117 @@ impl NewThreadView {
                                 .child(b)
                         })),
                 )
-                .children(err.map(|e| {
-                    div()
-                        .pl(px(26.))
-                        .text_size(kit::theme::text::XS)
-                        .text_color(p.status_err_text)
-                        .child(e)
-                }))
         });
-        let subtitle = if prov.running {
-            "Preparing the workspace… its tabs open here when it's ready; you can keep working meanwhile."
-        } else if prov.error.is_some() {
-            "The thread couldn't start."
-        } else {
-            "Ready."
+        let no_worktree = prov.rows.iter().any(|r| {
+            r.key == RowKey::Stage(CreateStage::Workspace)
+                && matches!(r.state, Some(StageState::Failed(_)))
+        });
+        let button = |id: &'static str, label: &'static str| {
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .map(crate::views::dialogs::md_button)
+                .label(label)
         };
         div()
             .debug_selector(|| "nt-progress".into())
+            .p(px(16.))
             .flex()
             .flex_col()
+            .gap(px(13.))
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .text_size(kit::theme::text::XS)
-                    .text_color(p.quiet)
-                    .child(project_tile(&prov.project, 12., cx))
-                    .child(prov.context.clone()),
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .text_size(kit::theme::text::SM)
+                            .text_color(p.quiet)
+                            .child(project_tile(&prov.project, 12., cx))
+                            .child(prov.context.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .line_height(px(23.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.body)
+                            .child(prov.title.clone()),
+                    ),
             )
-            .child(
-                div()
-                    .mt(px(14.))
-                    .text_size(px(22.))
-                    .line_height(px(28.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.body)
-                    .child(prov.title.clone()),
-            )
-            .child(
-                div()
-                    .mt(px(4.))
-                    .mb(px(24.))
-                    .text_size(kit::theme::text::SM)
-                    .text_color(p.quiet)
-                    .child(subtitle),
-            )
-            .child(div().flex().flex_col().gap(px(14.)).children(rows))
+            .child(div().flex().flex_col().gap(px(9.)).children(rows))
             .children(prov.error.clone().map(|e| {
+                let what = if no_worktree {
+                    "Couldn't create the worktree."
+                } else {
+                    "Couldn't start the thread."
+                };
+                let e = e.trim_end_matches('.');
+                let line = StyledText::new(format!("{what} {e}. Your task is kept."))
+                    .with_highlights([(
+                        0..what.len(),
+                        HighlightStyle {
+                            color: Some(p.status_err_text),
+                            ..HighlightStyle::default()
+                        },
+                    )]);
                 div()
                     .debug_selector(|| "nt-error".into())
-                    .mt(px(20.))
-                    .text_size(kit::theme::text::XS)
-                    .text_color(p.status_err_text)
-                    .child(e)
+                    .text_size(kit::theme::text::SM)
+                    .line_height(px(19.))
+                    .text_color(p.quiet)
+                    .child(line)
             }))
             .when(!prov.running, |d| {
                 d.child(
                     div()
-                        .mt(px(20.))
                         .flex()
+                        .flex_wrap()
                         .gap(px(8.))
+                        .when(prov.branch_taken, |d| {
+                            d.child(
+                                button("nt-rename", "Add “-2” and retry")
+                                    .primary()
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.retry_renamed(w, cx)),
+                                    ),
+                            )
+                        })
                         .child(
-                            Button::new("nt-retry")
-                                .debug_selector(|| "nt-retry".into())
-                                .map(crate::views::dialogs::md_button)
-                                .primary()
-                                .icon(button_icon(IconName::RotateCw))
-                                .label("Retry")
+                            button("nt-retry", "Retry")
+                                .map(|b| {
+                                    if prov.branch_taken {
+                                        b.outline()
+                                    } else {
+                                        b.primary()
+                                    }
+                                })
                                 .on_click(cx.listener(|this, _, w, cx| this.retry(w, cx))),
                         )
                         .child(
-                            Button::new("nt-back")
-                                .debug_selector(|| "nt-back".into())
-                                .map(crate::views::dialogs::md_button)
+                            button("nt-back", "Back").outline().on_click(
+                                cx.listener(|this, _, w, cx| this.back_to_composer(w, cx)),
+                            ),
+                        ),
+                )
+            })
+            .when(prov.running, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(16.))
+                        .text_size(kit::theme::text::SM)
+                        .text_color(p.quiet)
+                        .child("Opens here when it's ready. You can keep working meanwhile.")
+                        .child(
+                            button("nt-hide", "Hide")
                                 .outline()
-                                .label("Back to composer")
-                                .on_click(
-                                    cx.listener(|this, _, w, cx| this.back_to_composer(w, cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, _, cx| this.hide(cx))),
                         ),
                 )
             })
@@ -2459,28 +2876,41 @@ impl NewThreadView {
 }
 
 impl Render for NewThreadView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
         let body = match self.provision.clone() {
             Some(prov) => self.render_progress(&prov, cx),
             None => self.render_composer(cx),
         };
+        // Under the workspace, which keeps the rest of the height: a short
+        // window scrolls the panel rather than losing the thread.
         div()
-            .id("new-thread")
             .debug_selector(|| "new-thread".into())
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .bg(p.background)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.escape(window, cx);
+                }
+            }))
+            .flex_none()
+            .max_h(window.viewport_size().height * 0.7)
             .flex()
             .flex_col()
-            .items_center()
-            .px(px(40.))
-            .pb(px(48.))
-            // A fixed top, so opening the launch configuration or the
-            // branch fields grows the view downwards instead of moving it.
-            .child(div().flex_none().h(px(120.)))
-            .child(div().w_full().max_w(px(600.)).child(body))
+            .px(px(14.))
+            .pt(px(4.))
+            .pb(px(14.))
+            .bg(p.term.background)
+            .child(
+                div()
+                    .id("nt-panel")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .rounded(kit::theme::radius::XL)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .bg(p.card)
+                    .child(body),
+            )
     }
 }

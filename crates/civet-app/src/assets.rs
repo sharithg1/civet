@@ -52,7 +52,7 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     Layers,
     ListEnd,
     Lock,
-    // The threads view's Ask marker and Quick Ask.
+    // The threads view's Ask marker.
     MessageCircleQuestionMark,
     // kit's colour theme picker (its header).
     Palette,
@@ -66,6 +66,8 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     // The file tab's Save button.
     Save,
     Send,
+    // The new-thread composer's Options.
+    SlidersHorizontal,
     Server,
     SquarePen,
     Terminal,

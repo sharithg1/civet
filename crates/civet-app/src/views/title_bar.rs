@@ -518,12 +518,9 @@ impl Render for TitleBar {
             layout.right_panel_open,
             layout.stats_open,
         );
-        // The threads view's new-thread composer fills the work area: no
-        // worktree's tabs or actions above it, and no inspector to open.
-        let composing = layout.new_thread.is_some() && state.prefs.read(cx).get().threads_sidebar;
         let store = state.store.read(cx);
         let p = cx.palette();
-        let active = store.active.clone().filter(|_| !composing);
+        let active = store.active.clone();
         let inset = kit::chrome::traffic_lights_inset(window);
         let row = div()
             .id("title-bar")
@@ -551,17 +548,6 @@ impl Render for TitleBar {
                     .and_then(|a| Self::worktree_title(store, a, cx)),
             )
             .children(active.as_ref().map(|a| self.tabs(store, a, stats_open, cx)))
-            .when(composing, |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "title-new-thread".into())
-                        .px(px(4.))
-                        .text_size(kit::theme::text::SM)
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(p.body)
-                        .child("New thread"),
-                )
-            })
             .child(div().min_w(px(16.)).flex_1().h_full())
             .children(super::stats::stats_indicator(window, cx))
             .children(
@@ -569,9 +555,7 @@ impl Render for TitleBar {
                     .as_ref()
                     .and_then(|a| Self::worktree_actions(store, a, cx)),
             )
-            .when(!right_open && !composing, |d| {
-                d.child(right_panel_toggle(false, cx))
-            })
+            .when(!right_open, |d| d.child(right_panel_toggle(false, cx)))
     }
 }
 
