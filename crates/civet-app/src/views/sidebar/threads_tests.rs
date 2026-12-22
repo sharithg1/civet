@@ -932,6 +932,19 @@ fn a_started_ask_is_listed_as_an_ask_and_shown(cx: &mut TestAppContext) {
         let s = state.store.read(cx);
         assert_eq!(s.focused_pane(), Some(("h".to_owned(), PaneId(7))));
     });
+    // Hidden meanwhile: listed, but the tab in front stays.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            let p = agent(8, "smain", AgentStatus::Running, 0).info;
+            s.adopt_ask("h", "smain", p, false, cx)
+        })
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "thread:h:8:ask"));
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        assert_eq!(s.focused_pane(), Some(("h".to_owned(), PaneId(7))));
+    });
 }
 
 /// Whether thread `pane`'s card is the selected one.

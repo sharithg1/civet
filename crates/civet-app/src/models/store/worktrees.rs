@@ -529,6 +529,16 @@ impl Store {
         })
     }
 
+    /// Whether a finished run may switch `worktree` to its tab: hidden (not
+    /// `show`), never in the worktree the user is in, whose tab would
+    /// change under them.
+    fn may_activate(&self, host_id: &str, worktree: &str, show: bool) -> bool {
+        show || self
+            .active
+            .as_ref()
+            .is_none_or(|a| a.host_id != host_id || a.worktree != worktree)
+    }
+
     /// An Ask's pane is up: listed as an Ask, and with `show` selected (as
     /// a new thread is).
     pub fn adopt_ask(
@@ -549,7 +559,8 @@ impl Store {
         if show {
             self.select_worktree(host_id, worktree, cx);
         }
-        self.open_pane_in_tab(host_id, worktree, id, true, cx);
+        let activate = self.may_activate(host_id, worktree, show);
+        self.open_pane_in_tab(host_id, worktree, id, activate, cx);
         id
     }
 
@@ -942,7 +953,9 @@ impl Store {
 
             this.update(cx, |s, cx| {
                 let wt_id = worktree.id.0.clone();
-                if !p.composer || s.layout.read(cx).new_thread.is_some() {
+                let show = !p.composer || s.layout.read(cx).new_thread.is_some();
+                let activate = s.may_activate(&host_id, &wt_id, show);
+                if show {
                     s.select_worktree(&host_id, &wt_id, cx);
                 }
                 // The Setup tab comes first, left of the agents it prepares.
@@ -964,7 +977,7 @@ impl Store {
                     .flatten()
                     .or(all.first().copied());
                 if let Some(focus) = focus {
-                    s.open_pane_in_tab(&host_id, &wt_id, focus, true, cx);
+                    s.open_pane_in_tab(&host_id, &wt_id, focus, activate, cx);
                 }
                 let mut done: Vec<String> = steps
                     .iter()

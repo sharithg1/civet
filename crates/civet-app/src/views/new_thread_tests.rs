@@ -963,6 +963,33 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
             .expect("its worktree");
         assert_eq!(s.panes_of_worktree("local", &w.id.0).len(), 1);
     });
+
+    // Hidden, in the very worktree the user is in: its tab stays in front.
+    let here = before.expect("a worktree is selected").worktree;
+    let front = vcx.update(|_, cx| state.store.read(cx).focused_pane());
+    assert!(front.is_some());
+    click(vcx, "threads-new");
+    vcx.simulate_input("Right here");
+    vcx.update(|window, cx| {
+        c.update(cx, |c, cx| {
+            c.set_existing(&here, cx);
+            if c.shared_checkout(cx).is_some() {
+                c.start_anyway(window, cx);
+            } else {
+                c.submit(window, cx);
+            }
+            assert!(c.is_provisioning());
+            c.hide(cx);
+        })
+    });
+    wait_for(vcx, "the hidden thread here", |cx| {
+        cx.update(|_, cx| state.layout.read(cx).pending_thread.is_none())
+    });
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        assert_eq!(s.panes_of_worktree("local", &here).len(), 2);
+        assert_eq!(s.focused_pane(), front);
+    });
     drop(rt);
 }
 
