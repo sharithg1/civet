@@ -324,6 +324,29 @@ async fn a_skip_has_no_exceptions() {
 }
 
 #[tokio::test]
+async fn exclude_files_also_protect_what_comes_later() {
+    let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let p = repo(dir.path()).await;
+    let global = home.path().join("ignore");
+    std::fs::write(&global, "*.global\n").unwrap();
+    git_out(
+        &p,
+        &["config", "core.excludesFile", global.to_str().unwrap()],
+    )
+    .await
+    .unwrap();
+    std::fs::write(dir.path().join(".git/info/exclude"), "*.local\n").unwrap();
+    // None of these exist yet. As in git, a later one wins.
+    let got = ignore_paths(&p, &[]).await.unwrap();
+    let at = |want: &str| {
+        got.iter()
+            .position(|g| g == want)
+            .unwrap_or_else(|| panic!("{want} in {got:?}"))
+    };
+    assert!(at("*.global") < at("*.local") && at("*.local") < at("*.log"));
+}
+
+#[tokio::test]
 async fn checking_writes_nothing_to_the_repository() {
     let (dir, trees) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let p = repo(dir.path()).await;

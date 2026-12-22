@@ -361,6 +361,33 @@ fn escape_glob(path: &str) -> String {
     out
 }
 
+/// The ignore files outside the checkout's own: `core.excludesFile` (or its
+/// default) and `.git/info/exclude`.
+async fn exclude_files(checkout: &str) -> Res<Vec<PathBuf>> {
+    // Unset is an error.
+    let user = git_out(
+        checkout,
+        &["config", "--type=path", "--get", "core.excludesFile"],
+    )
+    .await
+    .map(|p| PathBuf::from(p.trim_end_matches('\n')))
+    .ok()
+    .or_else(|| {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+            .map(|d| d.join("git/ignore"))
+    });
+    let repo = git_out(checkout, &["rev-parse", "--git-path", "info/exclude"]).await?;
+    let root = Path::new(checkout);
+    Ok(user
+        .into_iter()
+        .chain([PathBuf::from(repo.trim_end_matches('\n'))])
+        .map(|p| root.join(p))
+        .collect())
+}
+
 /// The submodules and other repositories inside the checkout. Git records
 /// only their commit, so edits in them would go unseen: a sync leaves them
 /// alone.
@@ -401,6 +428,13 @@ pub async fn ignore_paths(checkout: &str, skip: &[String]) -> Res<Vec<String>> {
         ],
     )
     .await?;
+    // Lowest first, as in git: the user's own, the repository's, then the
+    // checkout's files.
+    for f in exclude_files(checkout).await? {
+        if let Ok(text) = tokio::fs::read_to_string(f).await {
+            out.extend(gitignore_patterns("", &text));
+        }
+    }
     let mut files: Vec<&str> = files.split('\0').filter(|f| !f.is_empty()).collect();
     // Parents first: a deeper file's patterns win, as in git.
     files.sort_by_key(|f| (f.matches('/').count(), *f));
