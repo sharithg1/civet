@@ -207,6 +207,44 @@ fn lsof_output_by_process() {
 }
 
 #[tokio::test]
+async fn submodules_and_nested_repositories_are_left_alone() {
+    let (dir, lib) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let trees = tempfile::tempdir().unwrap();
+    let p = repo(dir.path()).await;
+    let lib = repo(lib.path()).await;
+    let add = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        &lib,
+        "vendor/lib",
+    ];
+    git_out(&p, &add).await.unwrap();
+    git_out(&p, &["commit", "-q", "-m", "lib"]).await.unwrap();
+    git_out(
+        &p,
+        &[
+            "clone",
+            "-q",
+            &lib,
+            dir.path().join("tool").to_str().unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+    std::fs::write(dir.path().join("vendor/lib/src/a.txt"), "mine\n").unwrap();
+    let got = ignore_paths(&p, &[]).await.unwrap();
+    for want in ["/vendor/lib", "/tool"] {
+        assert!(got.iter().any(|g| g == want), "{want} in {got:?}");
+    }
+    // Not synced, so nothing there is about to be overwritten.
+    let edits = unsynced(&p, None, trees.path(), &[]).await.unwrap();
+    assert_eq!(names(&edits), []);
+}
+
+#[tokio::test]
 async fn checking_writes_nothing_to_the_repository() {
     let (dir, trees) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let p = repo(dir.path()).await;

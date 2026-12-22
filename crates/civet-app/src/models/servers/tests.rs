@@ -16,6 +16,8 @@ use crate::models::store::tests::{app, host_event, repo, wt};
 pub(crate) struct FakeOps {
     /// The only ports a started server opens (empty: any).
     pub opens: RefCell<Vec<u16>>,
+    /// Ports the user already forwards.
+    pub forwarded: RefCell<Vec<u16>>,
     /// Ports ssh holds on This Mac.
     pub tunnels: RefCell<Vec<u16>>,
     /// Ports the ssh host `h` forwards.
@@ -68,8 +70,9 @@ impl ServerOps for FakeOps {
         self.call("kill", format!("{host} {}", pane.0), ())
     }
 
-    fn forward(&self, host: &str, port: u16) -> SourceFuture<()> {
-        self.call("forward", format!("{host} {port}"), ())
+    fn forward(&self, host: &str, port: u16) -> SourceFuture<bool> {
+        let created = !self.forwarded.borrow().contains(&port);
+        self.call("forward", format!("{host} {port}"), created)
     }
 
     fn stop_forward(&self, host: &str, port: u16) {
@@ -114,10 +117,6 @@ impl ServerOps for FakeOps {
 
     fn sync_stop(&self, checkout: &str) -> SourceFuture<()> {
         self.call("unsync", checkout.into(), ())
-    }
-
-    fn sync_resume(&self, checkout: &str) -> SourceFuture<()> {
-        self.call("resume", checkout.into(), ())
     }
 
     fn sync_status(&self, _: &str) -> SourceFuture<SyncStatus> {
@@ -620,6 +619,75 @@ fn a_lost_machine_leaves_the_ui_up_with_old_code(cx: &mut TestAppContext) {
     host(&state, "h", HostState::Connected, cx);
     settle(cx);
     assert_eq!(ops.take(), ["kill h 101"]);
+}
+
+#[gpui::test]
+fn reconnecting_a_stopped_sync_looks_for_edits_first(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (state, ops) = seeded(cx);
+    run(&state, "a", RunMode::Start, cx);
+    ops.take();
+    *ops.status.borrow_mut() = Some(SyncStatus::Stopped("Paused".into()));
+    for _ in 0..5 {
+        settle(cx);
+    }
+    assert!(matches!(view(&state, "a", cx).phase, Phase::Down { .. }));
+    let recorded = |log: Vec<String>| log.iter().filter(|c| *c == "snapshot /mac").count();
+    assert_eq!(recorded(ops.take()), 1);
+
+    // Edited since; a machine that drops now doesn't make that "synced".
+    let edit = UnsyncedFile {
+        path: "src/a.ts".into(),
+        change: "modified",
+    };
+    *ops.edits.borrow_mut() = vec![edit.clone()];
+    host(&state, "h", HostState::Reconnecting, cx);
+    host(&state, "h", HostState::Connected, cx);
+    settle(cx);
+    assert_eq!(recorded(ops.take()), 0);
+
+    state.servers.update(cx, |s, cx| s.reconnect(cx));
+    settle(cx);
+    assert_eq!(
+        view(&state, "a", cx).phase,
+        Phase::Dirty { files: vec![edit] }
+    );
+    assert!(!ops.take().iter().any(|c| c.starts_with("sync ")));
+    run(&state, "a", RunMode::Stash, cx);
+    assert!(ops.take().iter().any(|c| c.starts_with("sync ")));
+    assert_eq!(view(&state, "a", cx).phase, Phase::Here);
+}
+
+#[gpui::test]
+fn the_users_own_forward_stays(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (state, ops) = seeded(cx);
+    *ops.forwarded.borrow_mut() = vec![8000];
+    run(&state, "a", RunMode::Start, cx);
+    assert_eq!(view(&state, "a", cx).phase, Phase::Here);
+    state.servers.update(cx, |s, cx| s.stop(cx));
+    settle(cx);
+    assert!(!ops.take().iter().any(|c| c.starts_with("unforward")));
+}
+
+#[gpui::test]
+fn a_leftover_that_could_not_be_stopped_is_tried_again(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (state, ops) = seeded(cx);
+    run(&state, "a", RunMode::Start, cx);
+    host(&state, "h", HostState::Reconnecting, cx);
+    state.servers.update(cx, |s, cx| s.stop(cx));
+    settle(cx);
+    ops.broken.borrow_mut().insert("kill");
+    host(&state, "h", HostState::Connected, cx);
+    settle(cx);
+    assert!(ops.take().contains(&"kill h 101".to_owned()));
+    ops.broken.borrow_mut().clear();
+    host(&state, "h", HostState::Reconnecting, cx);
+    host(&state, "h", HostState::Connected, cx);
+    settle(cx);
+    assert!(ops.take().contains(&"kill h 101".to_owned()));
+    cx.read(|cx| assert!(state.prefs.read(cx).get().server_leftovers.is_empty()));
 }
 
 #[gpui::test]

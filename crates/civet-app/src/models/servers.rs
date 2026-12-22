@@ -58,8 +58,9 @@ const SYNC_POLL: Duration = Duration::from_secs(4);
 pub trait ServerOps {
     fn spawn(&self, host: &str, req: SpawnPaneRequest) -> SourceFuture<PaneInfo>;
     fn kill(&self, host: &str, pane: PaneId) -> SourceFuture<()>;
-    /// Forwards `port` of the host to the same one here.
-    fn forward(&self, host: &str, port: u16) -> SourceFuture<()>;
+    /// Forwards `port` of the host to the same one here. False: it was
+    /// already (the user's own forward, say).
+    fn forward(&self, host: &str, port: u16) -> SourceFuture<bool>;
     fn stop_forward(&self, host: &str, port: u16);
     /// Something listens on `port` here.
     fn port_open(&self, port: u16) -> SourceFuture<bool>;
@@ -69,7 +70,6 @@ pub trait ServerOps {
     fn listeners(&self, dir: &str) -> SourceFuture<Listeners>;
     fn sync_start(&self, req: SyncRequest) -> SourceFuture<()>;
     fn sync_stop(&self, checkout: &str) -> SourceFuture<()>;
-    fn sync_resume(&self, checkout: &str) -> SourceFuture<()>;
     fn sync_status(&self, checkout: &str) -> SourceFuture<SyncStatus>;
     /// `trees`: where Civet keeps the trees.
     fn snapshot(&self, checkout: &str, trees: PathBuf) -> SourceFuture<String>;
@@ -101,13 +101,13 @@ impl ServerOps for Client {
         }))
     }
 
-    fn forward(&self, host: &str, port: u16) -> SourceFuture<()> {
+    fn forward(&self, host: &str, port: u16) -> SourceFuture<bool> {
         let h = host.to_owned();
-        Box::pin(
-            self.call(
-                move |m| async move { m.forward_port(&h, port, Some(port)).await.map(|_| ()) },
-            ),
-        )
+        Box::pin(self.call(move |m| async move {
+            let there = m.list_forwards(&h)?.iter().any(|f| f.remote_port == port);
+            m.forward_port(&h, port, Some(port)).await?;
+            Ok(!there)
+        }))
     }
 
     fn stop_forward(&self, host: &str, port: u16) {
@@ -138,11 +138,6 @@ impl ServerOps for Client {
     fn sync_stop(&self, checkout: &str) -> SourceFuture<()> {
         let c = checkout.to_owned();
         Box::pin(self.call(move |_| async move { Mutagen::find()?.stop(&c).await }))
-    }
-
-    fn sync_resume(&self, checkout: &str) -> SourceFuture<()> {
-        let c = checkout.to_owned();
-        Box::pin(self.call(move |_| async move { Mutagen::find()?.resume(&c).await }))
     }
 
     fn sync_status(&self, checkout: &str) -> SourceFuture<SyncStatus> {
@@ -1107,30 +1102,14 @@ impl Servers {
                 .detach();
             return;
         }
-        // Gone, not only stopped: the whole run again, which first looks
-        // for edits made since.
-        if self.sync == Some(SyncStatus::Missing) {
+        // The whole run again, not only the sync resumed: it first looks for
+        // edits made since the sync stopped.
+        if l.checkout.is_some() {
             let target = WorktreeRef {
                 host_id: l.host_id,
                 worktree: l.worktree,
             };
-            return self.run(target, RunMode::Start, cx);
-        }
-        if let Some(c) = l.checkout {
-            let resume = self.ops.sync_resume(&c);
-            self.sync = Some(SyncStatus::Syncing);
-            cx.spawn(async move |this, cx| {
-                let r = resume.await;
-                let _ = this.update(cx, |s, cx| {
-                    if let Err(e) = r {
-                        s.toaster
-                            .error(cx, "Could not reconnect the sync", &e.message);
-                    }
-                    s.watch_sync(cx);
-                });
-            })
-            .detach();
-            cx.notify();
+            self.run(target, RunMode::Start, cx);
         }
     }
 
@@ -1281,8 +1260,13 @@ impl Servers {
             }
             self.watch_sync(cx);
         } else if prev == Some(HostState::Connected) {
+            // Files are recorded when the sync first stops: later ones may
+            // have the user's edits.
+            let first = self.sync_ok() && self.down_since.is_none();
             self.down_since = Some(now_ms());
-            self.remember_files(&l, cx);
+            if first {
+                self.remember_files(&l, cx);
+            }
         }
         cx.notify();
     }
@@ -1351,6 +1335,7 @@ impl Servers {
         let was_ok = self.sync.is_some() && self.sync_ok();
         self.sync = Some(status);
         if was_ok
+            && self.down_since.is_none()
             && !self.sync_ok()
             && let Some(l) = self.live(cx).cloned()
         {
@@ -1450,9 +1435,15 @@ impl Servers {
             .update(cx, |p, cx| p.update(cx, |v| v.server_leftovers = later));
         for p in kill {
             let call = self.ops.kill(&p.host_id, p.pane);
-            cx.spawn(async move |_, _| {
+            cx.spawn(async move |this, cx| {
                 if let Err(e) = call.await {
                     tracing::warn!(host = p.host_id, error = %e, "servers: stopping a leftover");
+                    // Tried again when the store next changes.
+                    let _ = this.update(cx, |s, cx| {
+                        s.prefs.update(cx, |prefs, cx| {
+                            prefs.update(cx, |v| v.server_leftovers.push(p))
+                        })
+                    });
                 }
             })
             .detach();
@@ -1956,24 +1947,16 @@ async fn forward(
     let call = this
         .update(cx, |m, _| m.ops.forward(host_id, port))
         .map_err(gone)?;
-    if let Err(e) = call.await {
-        // The user's own forward of it, to the same port, does.
-        let there = this
-            .update(cx, |m, cx| {
-                m.store.read(cx).forwards.get(host_id).is_some_and(|f| {
-                    f.iter()
-                        .any(|f| f.remote_port == port && f.local_port == port)
-                })
-            })
-            .map_err(gone)?;
-        if there {
-            return Ok(());
-        }
-        return Err(Halt::Failed(format!(
+    let created = call.await.map_err(|e| {
+        Halt::Failed(format!(
             "Could not forward the {}'s port {port} to This Mac: {}",
             kind.label(),
             e.message
-        )));
+        ))
+    })?;
+    // The user's own stays when the server stops.
+    if !created {
+        return Ok(());
     }
     this.update(cx, |m, cx| {
         m.edit_live(

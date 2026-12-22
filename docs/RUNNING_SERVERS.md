@@ -12,15 +12,17 @@ Set the commands up in Settings → Projects → Servers…, then use the title
 bar's Run pill or ⌥R. Switching to another thread moves the backend and the
 sync; the UI keeps running and reloads. A server on another machine is
 forwarded to the same port here. The port in the settings is the one Civet
-waits for; when a server opens another one, the panel offers to use that. The servers and the sync outlive the app;
-Stop ends them, as does removing the worktree or turning the threads view off.
+waits for; when a server opens another one, the panel offers to use that.
+The servers and the sync outlive the app; Stop ends them, as does removing
+the worktree or turning the threads view off.
 
 ## What a sync does to the original checkout
 
 It makes the checkout a mirror of the worktree (`one-way-replica`): files that
 aren't in the worktree are deleted there, and edits made there are undone.
-Left alone: `.git`, linked worktrees inside it, whatever git ignores there,
-and the project's Skip list.
+Left alone: `.git`, submodules and other repositories and linked worktrees
+inside it, whatever git ignores there, and the project's Skip list. A thread's
+changes in a submodule therefore don't reach the UI.
 
 Before a sync starts, Civet compares the checkout with what the last sync left
 in it (else with its commit). Anything else is your edit: it names the files

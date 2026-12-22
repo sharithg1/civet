@@ -361,10 +361,30 @@ fn escape_glob(path: &str) -> String {
     out
 }
 
+/// The submodules and other repositories inside the checkout. Git records
+/// only their commit, so edits in them would go unseen: a sync leaves them
+/// alone.
+async fn nested_repos(checkout: &str) -> Res<Vec<String>> {
+    let staged = git_out(checkout, &["ls-files", "-z", "--stage"]).await?;
+    let others = git_out(
+        checkout,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )
+    .await?;
+    let submodules = staged
+        .split('\0')
+        .filter(|l| l.starts_with("160000 "))
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(_, path)| path);
+    // Git doesn't look into a repository that isn't a submodule.
+    let others = others.split('\0').filter_map(|p| p.strip_suffix('/'));
+    Ok(submodules.chain(others).map(str::to_owned).collect())
+}
+
 /// Everything a session into `checkout` must not touch, later patterns
 /// winning: what git ignores there (the ignore files, so files made later
 /// are covered, and the paths ignored now, whatever ignores them), then
-/// `skip`, linked worktrees inside it, and `.git`.
+/// `skip`, repositories and linked worktrees inside it, and `.git`.
 pub async fn ignore_paths(checkout: &str, skip: &[String]) -> Res<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     let root = Path::new(checkout);
@@ -412,6 +432,8 @@ pub async fn ignore_paths(checkout: &str, skip: &[String]) -> Res<Vec<String>> {
     let real = tokio::fs::canonicalize(root)
         .await
         .unwrap_or_else(|_| root.to_owned());
+    let nested = nested_repos(checkout).await?;
+    out.extend(nested.iter().map(|p| format!("/{}", escape_glob(p))));
     let worktrees = git_out(checkout, &["worktree", "list", "--porcelain"]).await?;
     for path in worktrees
         .lines()
@@ -622,13 +644,6 @@ impl Mutagen {
         }
     }
 
-    /// Connects a disconnected or paused session again.
-    pub async fn resume(&self, checkout: &str) -> Res<()> {
-        let label = format!("--label-selector={}", selector(checkout));
-        self.sync(&["resume", &label], COMMAND).await?;
-        Ok(())
-    }
-
     pub async fn status(&self, checkout: &str) -> Res<SyncStatus> {
         let list = self.sessions(Some(checkout)).await?;
         Ok(list.first().map_or(SyncStatus::Missing, |s| {
@@ -816,6 +831,7 @@ pub async fn unsynced(
 ) -> Res<Vec<UnsyncedFile>> {
     let scratch = Scratch::new()?;
     let objects = scratch.objects();
+    let nested = nested_repos(checkout).await?;
     let now = write_tree(checkout, &scratch, &objects).await?;
     let git_here = || {
         let mut c = git(checkout);
@@ -848,7 +864,7 @@ pub async fn unsynced(
     let mut parts = out.split('\0');
     let mut files = Vec::new();
     while let (Some(st), Some(path)) = (parts.next(), parts.next()) {
-        if skipped(path, skip) {
+        if skipped(path, skip) || nested.iter().any(|n| n == path) {
             continue;
         }
         if st == "M" {
