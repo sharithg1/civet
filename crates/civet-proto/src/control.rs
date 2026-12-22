@@ -865,6 +865,52 @@ impl CommandSpec {
             args: args.into_iter().map(Into::into).collect(),
         }
     }
+
+    /// Adds an agent's first prompt, so that no flag before it takes it as
+    /// its value: `claude --rc "Fix it"` names the session "Fix it" and
+    /// starts without a prompt (`--add-dir` and Codex's `-i` do the same).
+    ///
+    /// * `claude`, `codex`: after `--`.
+    /// * Claude Code by path: before the flags. The daemon appends its
+    ///   `--settings` to that argv, which must not land after a `--`.
+    /// * Another program (a wrapper, `npx`): last, as its flags are its own.
+    pub fn push_prompt(&mut self, prompt: impl Into<String>) {
+        let prompt = prompt.into();
+        let base = self.program.rsplit('/').next().unwrap_or_default();
+        if self.program == "claude" || base == "codex" {
+            if !self.args.iter().any(|a| a == "--") {
+                self.args.push("--".to_owned());
+            }
+            self.args.push(prompt);
+        } else if base.eq_ignore_ascii_case("claude") {
+            self.args.insert(0, prompt);
+        } else {
+            self.args.push(prompt);
+        }
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::CommandSpec;
+
+    #[test]
+    fn a_prompt_is_never_a_flags_value() {
+        let args = |program: &str, args: &[&str]| {
+            let mut c = CommandSpec::new(program, args.iter().copied());
+            c.push_prompt("- fix it");
+            c.args
+        };
+        assert_eq!(args("claude", &["--rc"]), ["--rc", "--", "- fix it"]);
+        assert_eq!(args("claude", &[]), ["--", "- fix it"]);
+        assert_eq!(args("claude", &["--rc", "--"]), ["--rc", "--", "- fix it"]);
+        assert_eq!(
+            args("/x/codex", &["-i", "a"]),
+            ["-i", "a", "--", "- fix it"]
+        );
+        assert_eq!(args("/x/claude", &["--rc"]), ["- fix it", "--rc"]);
+        assert_eq!(args("my-agent", &["--flag"]), ["--flag", "- fix it"]);
+    }
 }
 
 /// Parameters for [`Request::SpawnPane`].
@@ -1033,7 +1079,8 @@ pub enum Request {
         /// `branch` must already exist (or is created from HEAD if missing).
         base: Option<String>,
         /// Target directory; None = daemon's default layout
-        /// (`<repo-parent>/<repo-name>-worktrees/<branch>`).
+        /// (`<state dir>/worktrees/<repo-name>/<branch>`; older daemons:
+        /// `<repo-parent>/<repo-name>-worktrees/<branch>`).
         path: Option<String>,
     },
     /// `git worktree remove`. -> [`Response::Ok`]

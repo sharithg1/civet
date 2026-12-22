@@ -62,6 +62,7 @@ pub mod hello;
 pub mod ids;
 pub mod keys;
 pub mod messages;
+pub mod names;
 pub mod ports;
 pub mod prompts;
 pub mod stats;
@@ -94,6 +95,7 @@ pub use hello::{ClientHello, HelloReject, HelloReply, RejectReason, ServerHello}
 pub use ids::{ClientId, PaneId, RepoId, RequestId, WorktreeId};
 pub use keys::{CertFingerprint, ResumeToken, SessionKey};
 pub use messages::{ClientMessage, ServerMessage, StreamOpen};
+pub use names::worktree_name;
 pub use ports::{ForwardReply, ListeningPort, MAX_PORT_COMMAND_CHARS, PortsUpdate};
 pub use prompts::{MAX_PROMPT_BYTES, MAX_QUEUED_PROMPTS, PromptTrigger, QueuedPrompt};
 pub use stats::{

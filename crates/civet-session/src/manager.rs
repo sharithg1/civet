@@ -39,6 +39,8 @@ const HOOK_POLL_TICKS: u32 = 5;
 const REPOS_FILE: &str = "repos.json";
 /// Files trashed from the Files tab (see [`crate::fileops`]).
 const TRASH_DIR: &str = "trash";
+/// Under the state dir: new worktrees, by repo ([`SessionManager::worktrees_dir`]).
+const WORKTREES_DIR: &str = "worktrees";
 
 /// A registered repository (or folder project) as persisted in
 /// `repos.json`.
@@ -883,7 +885,8 @@ impl SessionManager {
     }
 
     /// `git worktree add [-b branch] -- <path> [base]`. Default path:
-    /// `<parent of main worktree>/<repo name>-worktrees/<branch, '/' -> '-'>`.
+    /// `<state dir>/worktrees/<repo name>/<branch, '/' -> '-'>` (see
+    /// [`Self::worktrees_dir`]).
     /// With `base` (must resolve to a commit: `git rev-parse --verify
     /// --end-of-options <base>^{commit}`, else InvalidArgument): create
     /// `branch` from it (the new branch does not track `base`); an existing
@@ -915,11 +918,7 @@ impl SessionManager {
                     main.parent().unwrap_or(&main).join(p)
                 }
             }
-            None => main
-                .parent()
-                .unwrap_or(&main)
-                .join(format!("{}-worktrees", r.name))
-                .join(branch_dir_name(branch)),
+            None => self.worktrees_dir(&r).await.join(branch_dir_name(branch)),
         };
         if target.exists() {
             let empty_dir =
@@ -1006,6 +1005,24 @@ impl SessionManager {
             repo: RepoId(r.id.clone()),
         });
         Ok(wt)
+    }
+
+    /// Where a repo's new worktrees go: `<state dir>/worktrees/<repo name>`,
+    /// the name with a hash of the repo's path when another project has the
+    /// same one. Existing worktrees stay where git has them.
+    async fn worktrees_dir(&self, r: &StoredRepo) -> PathBuf {
+        let mut name = branch_dir_name(&r.name);
+        let shared = self
+            .inner
+            .repos
+            .lock()
+            .await
+            .iter()
+            .any(|o| o.id != r.id && branch_dir_name(&o.name).eq_ignore_ascii_case(&name));
+        if shared {
+            name = format!("{name}-{}", crate::git::short_hash(&r.path));
+        }
+        self.inner.config.state_dir.join(WORKTREES_DIR).join(name)
     }
 
     /// True if local `branch` points at `sha` and no worktree has it checked

@@ -699,33 +699,62 @@ impl Sidebar {
 
     /// Where a new thread starts (the button and ⌥N while this view is
     /// on): the filtered project, else the selected worktree's, else the
-    /// first connected host (pick a project there). A folder project or a
-    /// workspace has no worktrees to add: the thread is an agent tab in its
-    /// root, never another project.
+    /// last thread's, else the first connected host (pick a project there).
+    /// A folder project or a workspace has no worktrees to add: filtered to
+    /// one, the thread is an agent tab in its root, never another project.
+    /// Under All projects one that is only selected is passed over for the
+    /// composer, unless there is no git project to compose for.
     pub fn new_thread_target(&self, cx: &App) -> Option<NewThread> {
         let store = self.state.store.read(cx);
         let in_project = |host_id: &str, repo: &str| project_thread_target(store, host_id, repo);
         if let Some((h, r)) = &self.thread_filter(cx) {
             return in_project(h, r);
         }
+        let is_git = |host_id: &str, repo: &str| {
+            let r = store.repo(host_id, repo);
+            r.is_some() && !is_folder_repo(r) && !is_workspace_repo(r)
+        };
+        // The selected folder project or workspace.
+        let mut folder = None;
         if let Some(a) = &store.active
             && store.is_connected(&a.host_id)
         {
-            return match store.worktree(&a.host_id, &a.worktree) {
-                Some(w) => in_project(&a.host_id, &w.repo.0),
-                None => Some(NewThread::Worktree(NewWorktreeRequest {
-                    host_id: a.host_id.clone(),
-                    repo: None,
-                })),
-            };
+            match store.worktree(&a.host_id, &a.worktree) {
+                Some(w) => {
+                    let r = store.repo(&a.host_id, &w.repo.0);
+                    if !is_folder_repo(r) && !is_workspace_repo(r) {
+                        return in_project(&a.host_id, &w.repo.0);
+                    }
+                    folder = Some((a.host_id.clone(), w.repo.0.clone()));
+                }
+                None => {
+                    return Some(NewThread::Worktree(NewWorktreeRequest {
+                        host_id: a.host_id.clone(),
+                        repo: None,
+                    }));
+                }
+            }
         }
         // The project the last thread started in, else a connected host
         // (the composer picks its first project).
         if let Some(last) = &self.state.prefs.read(cx).get().last_thread_project
             && store.is_connected(&last.host_id)
-            && store.repo(&last.host_id, &last.repo).is_some()
+            && is_git(&last.host_id, &last.repo)
         {
             return in_project(&last.host_id, &last.repo);
+        }
+        if let Some((host_id, repo)) = folder {
+            // Its own host's first git project, else another host's.
+            let git = std::iter::once(host_id.clone())
+                .chain(self.host_ids(cx))
+                .filter(|h| store.is_connected(h))
+                .find_map(|h| {
+                    let repos = store.sorted_repos(&h, cx);
+                    let r = repos.iter().find(|r| is_git(&h, &r.repo.id.0))?;
+                    Some((h, r.repo.id.0.clone()))
+                });
+            let (h, r) = git.unwrap_or((host_id, repo));
+            return in_project(&h, &r);
         }
         self.host_ids(cx)
             .into_iter()

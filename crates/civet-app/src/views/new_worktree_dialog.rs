@@ -1,6 +1,6 @@
 //! NewWorktreeDialog.tsx: "New worktree". Project chips, then the task for
-//! the first agent, which names the branch (`logic::branch_name`'s slug,
-//! suffixed past the project's taken names); a preview line where the
+//! the first agent, on a branch with a random name
+//! (`civet_proto::worktree_name`); a preview line where the
 //! branch and base can be edited (no task and no branch: the steps run in
 //! the project's main checkout, which the line under it says); ordered
 //! on-create steps (Claude / Codex / Terminal, each in its own tab) and
@@ -22,7 +22,7 @@ use super::dialogs::{scrim, surface, title};
 use super::sidebar::stubs::{self, TemplateDefaults};
 use crate::actions::Dismiss;
 use crate::app_state::AppState;
-use crate::logic::branch_name::{branch_name_error, branch_slug, free_branch};
+use crate::logic::branch_name::{branch_name_error, free_branch};
 use crate::logic::shell_words::split_shell_words;
 use crate::logic::worktree_view::worktree_branch;
 use crate::models::layout::NewWorktreeRequest;
@@ -100,14 +100,16 @@ pub fn step_error(steps: &[CreateStep]) -> Option<String> {
     })
 }
 
-/// The branch the dialog will create: (name, stem). `edit` None follows the
-/// task (only what is typed after a template's prompt names it).
+/// The branch the dialog will create: (name, whether there is a task).
+/// `edit` None: `auto` (past taken names) once there is a task, more than
+/// a template's prompt; else empty, the main checkout.
 pub fn branch_for(
     prompt: &str,
     template_prompt: &str,
     edit: Option<&str>,
+    auto: &str,
     taken: &HashSet<String>,
-) -> (String, String) {
+) -> (String, bool) {
     let t = template_prompt.trim();
     let start = prompt.trim_start();
     let brief = if !t.is_empty() && start.starts_with(t) {
@@ -115,13 +117,13 @@ pub fn branch_for(
     } else {
         prompt
     };
-    let stem = branch_slug(brief);
+    let task = !brief.trim().is_empty();
     let name = match edit {
         Some(e) => e.to_owned(),
-        None if stem.is_empty() => String::new(),
-        None => free_branch(&stem, taken),
+        None if task => free_branch(auto, taken),
+        None => String::new(),
     };
-    (name, stem)
+    (name, task)
 }
 
 /// One step's row.
@@ -138,8 +140,10 @@ pub struct NewWorktreeDialog {
     prompt: Entity<TextareaState>,
     branch: Entity<InputState>,
     base: Entity<InputState>,
-    /// None: the branch follows the task.
+    /// None: `auto_name` once there is a task.
     branch_edit: Option<String>,
+    /// The random name this worktree gets unless one is typed.
+    auto_name: String,
     /// None: the repo's default branch.
     base_edit: Option<String>,
     steps: Vec<StepRow>,
@@ -175,7 +179,7 @@ impl NewWorktreeDialog {
             .filter(|r| repos.contains(r))
             .or_else(|| repos.first().cloned())
             .unwrap_or_default();
-        const FIRST_PLACEHOLDER: &str = "What should Claude do? Names the branch, too";
+        const FIRST_PLACEHOLDER: &str = "What should Claude do?";
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(3)
@@ -237,6 +241,7 @@ impl NewWorktreeDialog {
             branch,
             base,
             branch_edit: None,
+            auto_name: civet_proto::worktree_name(),
             base_edit: None,
             steps: Vec::new(),
             save: false,
@@ -406,18 +411,29 @@ impl NewWorktreeDialog {
             .collect()
     }
 
-    /// (name, stem) for the current task and edits.
-    pub fn branch(&self, cx: &App) -> (String, String) {
+    /// (name, whether there is a task) for the current task and edits.
+    pub fn branch(&self, cx: &App) -> (String, bool) {
         let prompt = self.prompt.read(cx).value().to_string();
         let tp = self
             .template
             .as_ref()
             .and_then(|t| t.prompt.clone())
             .unwrap_or_default();
-        branch_for(&prompt, &tp, self.branch_edit.as_deref(), &self.taken(cx))
+        branch_for(
+            &prompt,
+            &tp,
+            self.branch_edit.as_deref(),
+            &self.auto_name,
+            &self.taken(cx),
+        )
     }
 
-    /// The branch field follows the task while not edited.
+    /// The random name this worktree gets unless one is typed.
+    pub fn auto_name(&self) -> &str {
+        &self.auto_name
+    }
+
+    /// The branch field shows the generated name while not edited.
     fn sync_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.branch_edit.is_none() {
             let (name, _) = self.branch(cx);
@@ -429,7 +445,7 @@ impl NewWorktreeDialog {
         cx.notify();
     }
 
-    /// ↺: name the branch from the task again.
+    /// ↺: back to the generated branch name.
     pub fn reset_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.branch_edit = None;
         self.sync_branch(window, cx);
@@ -493,9 +509,9 @@ impl NewWorktreeDialog {
     fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let first_agent = self.steps().iter().find_map(|s| step_agent(s.kind));
         let placeholder = match first_agent {
-            Some(AgentKind::Codex) => "What should Codex do? Names the branch, too",
-            Some(_) => "What should Claude do? Names the branch, too",
-            None => "What is it for? Names the branch",
+            Some(AgentKind::Codex) => "What should Codex do?",
+            Some(_) => "What should Claude do?",
+            None => "What is it for?",
         };
         if self.placeholder != placeholder {
             self.placeholder = placeholder.to_owned();
@@ -663,7 +679,7 @@ impl Render for NewWorktreeDialog {
             .get(&wt_key(&self.host_id, &self.repo))
             .and_then(|l| l.iter().find(|w| w.is_main))
             .map(worktree_branch);
-        let (name, stem) = self.branch(cx);
+        let (name, task) = self.branch(cx);
         let auto = self.branch_edit.is_none();
         let name_error = (!name.is_empty())
             .then(|| branch_name_error(&name))
@@ -726,7 +742,7 @@ impl Render for NewWorktreeDialog {
                     .id("nw-branch")
                     .text_color(p.quiet)
                     .tooltip(crate::views::chrome::tooltip(if auto {
-                        "Branch, named from the task; type to change it"
+                        "Branch, with a generated name; type to change it"
                     } else {
                         "Branch"
                     }))
@@ -736,7 +752,7 @@ impl Render for NewWorktreeDialog {
                         cx,
                     )),
             )
-            .when(!auto && !stem.is_empty(), |d| {
+            .when(!auto && task, |d| {
                 let (dim, body) = (p.dim, p.body);
                 d.child(
                     div()
@@ -750,7 +766,7 @@ impl Render for NewWorktreeDialog {
                         .cursor_pointer()
                         .hover(move |s| s.text_color(body))
                         .tooltip(crate::views::chrome::tooltip(
-                            "Name the branch from the task again",
+                            "Use the generated name again",
                         ))
                         .on_click(cx.listener(|this, _, w, cx| this.reset_branch(w, cx)))
                         .child("↺"),

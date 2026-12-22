@@ -2,7 +2,8 @@
 //! task-first composer that fills the work area, in place of the "New
 //! worktree" dialog (which the classic sidebar keeps).
 //!
-//! The task (optional) names the branch. Under it, compact pickers: the
+//! A new worktree's branch gets a random name unless one is typed
+//! (`civet_proto::worktree_name`). Under the task, compact pickers: the
 //! agent (Claude / Codex / a plain terminal), the project, the host, and
 //! where it runs: a new worktree (the default; base and branch editable
 //! behind "Edit"), an existing worktree, or the project's main checkout,
@@ -45,7 +46,7 @@ use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::spinner::Spinner;
 
 use super::new_worktree_dialog::{
-    STEP_KINDS, branch_for, default_steps, small_check, step_error, switched_cmd,
+    STEP_KINDS, default_steps, small_check, step_error, switched_cmd,
 };
 use super::sidebar::menus::menu_row;
 use super::sidebar::stubs::{self, TemplateDefaults};
@@ -66,9 +67,6 @@ use crate::views::chrome::{
 };
 
 const PLACEHOLDER: &str = "Describe a task, fix a bug, or explore the codebase…";
-
-/// The branch a task-less thread starts on (suffixed past taken names).
-pub const BLANK_BRANCH: &str = "new-thread";
 
 /// Where the thread runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,21 +155,13 @@ pub fn thread_title(prompt: &str, fallback: &str) -> String {
     t
 }
 
-/// A new worktree's branch: (name, auto). Typed wins; else named from the
-/// task (past the template's prompt); else [`BLANK_BRANCH`]: never empty,
-/// so a blank task never lands in the main checkout.
-pub fn new_branch(
-    prompt: &str,
-    template_prompt: &str,
-    edit: Option<&str>,
-    taken: &HashSet<String>,
-) -> (String, bool) {
-    let edit = edit.map(str::trim).filter(|e| !e.is_empty());
-    let (name, _) = branch_for(prompt, template_prompt, edit, taken);
-    if name.trim().is_empty() {
-        (free_branch(BLANK_BRANCH, taken), true)
-    } else {
-        (name.trim().to_owned(), edit.is_none())
+/// A new worktree's branch: (name, auto). Typed wins; else the generated
+/// `auto`, past taken names: never empty, so a thread never lands in the
+/// main checkout unasked.
+pub fn new_branch(edit: Option<&str>, auto: &str, taken: &HashSet<String>) -> (String, bool) {
+    match edit.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(e) => (e.to_owned(), false),
+        None => (free_branch(auto, taken), true),
     }
 }
 
@@ -261,8 +251,10 @@ pub struct NewThreadView {
     prompt: Entity<TextareaState>,
     branch_input: Entity<InputState>,
     base_input: Entity<InputState>,
-    /// Typed in the branch field; None or blank: named from the task.
+    /// Typed in the branch field; None or blank: `auto_name`.
     branch_edit: Option<String>,
+    /// The random name the next new worktree gets unless one is typed.
+    auto_name: String,
     /// Typed in the base field; None: the saved or default base.
     base_edit: Option<String>,
     dest: Destination,
@@ -403,6 +395,7 @@ impl NewThreadView {
             branch_input,
             base_input,
             branch_edit: None,
+            auto_name: civet_proto::worktree_name(),
             base_edit: None,
             dest: Destination::NewWorktree,
             existing: None,
@@ -512,11 +505,15 @@ impl NewThreadView {
     /// The new worktree's branch: (name, auto).
     pub fn branch(&self, cx: &App) -> (String, bool) {
         new_branch(
-            &self.prompt_text(cx),
-            &self.template_prompt(),
             self.branch_edit.as_deref(),
+            &self.auto_name,
             &self.taken(cx),
         )
+    }
+
+    /// The random name the next new worktree gets unless one is typed.
+    pub fn auto_name(&self) -> &str {
+        &self.auto_name
     }
 
     /// The base: typed, else saved for the project, else its default
@@ -705,6 +702,7 @@ impl NewThreadView {
         self.host_id = host_id.to_owned();
         self.repo = repo.to_owned();
         self.branch_edit = None;
+        self.auto_name = civet_proto::worktree_name();
         self.base_edit = None;
         self.dest = Destination::NewWorktree;
         self.existing = None;

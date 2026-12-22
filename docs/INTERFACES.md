@@ -1198,7 +1198,8 @@ impl SessionManager {
     /// deleted) entries.
     pub async fn list_worktrees(&self, repo: &RepoId) -> Result<Vec<WorktreeInfo>, SessionError>;
     /// `git worktree add [-b branch] <path> [base]`. Default path:
-    /// `<parent of main worktree>/<repo name>-worktrees/<branch, '/' -> '-'>`.
+    /// `<state dir>/worktrees/<repo name>/<branch, '/' -> '-'>` (`<repo name>-<hash>`
+    /// when another project has that name).
     /// If `base` is None and `branch` exists: check it out; if it does not
     /// exist: create it from HEAD. With `base`, an existing `branch` is
     /// checked out only if it points at `base` and no worktree has it, else
@@ -1488,7 +1489,7 @@ civetd install-skills [--claude] [--codex]
   reads `<state>/daemon.json` and connects to `<state>/civetd.sock` (never
   starts a daemon); finds the git checkout of `--from` (default cwd), `ListRepos`
   / `AddRepo` its main worktree, `CreateWorktree` from `--base` (default
-  its `HEAD`) on `--branch` or a slug of the title (suffix `-2`… on
+  its `HEAD`) on `--branch` or a random two-word name (another on
   `AlreadyExists`), optionally applies the uncommitted changes
   (`--carry-changes`; `RemoveWorktree` if that fails), `SetupWorktree`
   (the repo's worktree template; skipped with `--no-setup`, a failure only
@@ -2097,6 +2098,7 @@ Remote/host side (`~/.civet`, or `$CIVET_STATE_DIR`):
 | `repos.json` | registered projects `[{ "id", "name", "path", "kind" }]` (`kind` `"git"` or `"folder"`; missing in older files = `"git"`) |
 | `workspaces.json` | floating workspaces `[{ "id", "name", "path", "roots": [{ "path", "name" }] }]`; apart from `repos.json` so a daemon that predates them still reads its projects |
 | `workspaces/<slug>/` | a floating workspace's directory: one symlink per root, plus whatever its sessions write there |
+| `worktrees/<repo>/<branch>/` | the git worktrees Civet creates (`/` in the branch as `-`), unless a path is given; ones made by older daemons stay in `<repo>-worktrees/` next to the repo |
 | `status/<pane>.status` | per-pane hook file (`CIVET_STATUS_FILE`) |
 | `activity/<hash>.json` | agent activity timeline of one worktree (`{ worktree, nextId, turns }`; hash = first 8 bytes of SHA-256 of the worktree id, hex); written on every turn change; files untouched for 30 days and all but the newest 200 are deleted at daemon start; a turn still open is closed as `unknown` when read back |
 | `trash/<id>/` | files deleted from the desktop's Files tab (`item` + `meta.json`), restorable with `FileOp::Restore`; purged after 3 days / beyond 200 entries |

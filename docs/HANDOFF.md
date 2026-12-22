@@ -51,8 +51,8 @@ civet handoff --prompt "…"            # or --prompt-file - (stdin)
 * **repo / base**: the git checkout of the current directory (`--from`); the
   new branch starts at its `HEAD` (`--base` overrides). The repo is
   registered with the daemon if it was not yet.
-* **branch**: `--branch`, else a slug of the title (`fix-the-flaky-test`),
-  with `-2`, `-3`… appended while that branch or worktree directory exists.
+* **branch**: `--branch`, else a random two-word name (`brisk-otter`),
+  another while that branch or worktree directory exists.
   An explicit `--branch` that exists is an error.
 * **title**: `--title`, else the brief's first line (Markdown `#` stripped,
   60 characters max). It names the pane in the sidebar.
@@ -73,7 +73,7 @@ civet handoff --prompt "…"            # or --prompt-file - (stdin)
   the brief. `--no-setup` skips all of it; template problems are printed to
   stderr and listed in `warnings`.
 * Output: one JSON line, e.g.
-  `{"repo":"…","worktree":"/src/proj-worktrees/fix-the-flaky-test","branch":"fix-the-flaky-test","base":"3f2c…","pane":12,"title":"Fix the flaky test","agent":"claude","carriedChanges":false,"setupPane":11,"port":41010,"copied":[".env"],"warnings":[]}`.
+  `{"repo":"…","worktree":"/home/me/.civet/worktrees/proj/brisk-otter","branch":"brisk-otter","base":"3f2c…","pane":12,"title":"Fix the flaky test","agent":"claude","carriedChanges":false,"setupPane":11,"port":41010,"copied":[".env"],"warnings":[]}`.
 
 Errors (exit 1, message on stderr):
 

@@ -234,25 +234,16 @@ fn step_helpers_follow_the_ts() {
 }
 
 #[test]
-fn the_branch_follows_the_task_past_taken_names() {
-    let taken = ["fix-it".to_owned()].into_iter().collect();
-    assert_eq!(
-        branch_for("Fix it", "", None, &taken),
-        ("fix-it-2".into(), "fix-it".into())
-    );
-    assert_eq!(
-        branch_for("", "", None, &taken),
-        (String::new(), String::new())
-    );
-    assert_eq!(
-        branch_for("Fix it", "", Some("mine"), &taken),
-        ("mine".into(), "fix-it".into())
-    );
-    // A template's prefilled prompt doesn't name the branch.
-    assert_eq!(
-        branch_for("Review the PR: add docs", "Review the PR:", None, &taken).0,
-        "add-docs"
-    );
+fn a_task_gets_a_generated_branch_past_taken_names() {
+    let taken = ["calm-fox".to_owned()].into_iter().collect();
+    let branch = |prompt, template, edit| branch_for(prompt, template, edit, "calm-fox", &taken);
+    assert_eq!(branch("Fix it", "", None), ("calm-fox-2".into(), true));
+    assert_eq!(branch(" ", "", None), (String::new(), false));
+    assert_eq!(branch("Fix it", "", Some("mine")), ("mine".into(), true));
+    // A template's prefilled prompt is not a task yet.
+    let t = "Review the PR:";
+    assert_eq!(branch(t, t, None), (String::new(), false));
+    assert_eq!(branch("Review the PR: 日本語", t, None).0, "calm-fox-2");
 }
 
 fn open_new_worktree<'a>(
@@ -290,7 +281,7 @@ fn open_new_worktree<'a>(
 }
 
 #[gpui::test]
-fn new_worktree_names_the_branch_from_the_task(cx: &mut TestAppContext) {
+fn new_worktree_generates_the_branch_once_there_is_a_task(cx: &mut TestAppContext) {
     let (_state, _root, d, vcx) = open_new_worktree(cx, Some("r"));
     assert!(vcx.debug_bounds("new-worktree-dialog").is_some());
     vcx.update(|_, cx| {
@@ -300,20 +291,21 @@ fn new_worktree_names_the_branch_from_the_task(cx: &mut TestAppContext) {
         assert_eq!(d.branch(cx).0, "");
         assert_eq!(d.steps().len(), 1);
     });
-    // The task field has focus: typing names the branch.
+    // The task field has focus: with a task, a new worktree.
+    let auto = vcx.update(|_, cx| d.read(cx).auto_name().to_owned());
     vcx.simulate_input("Fix the flaky test");
     draw(vcx);
     vcx.update(|_, cx| {
         let d = d.read(cx);
-        assert_eq!(d.branch(cx).0, "fix-the-flaky-test");
-        assert_eq!(d.branch_input().read(cx).value(), "fix-the-flaky-test");
+        assert_eq!(d.branch(cx).0, auto);
+        assert_eq!(d.branch_input().read(cx).value(), auto.as_str());
         assert!(d.can_submit(cx));
     });
-    // A taken name gets a suffix.
+    // Another task keeps the name.
     vcx.simulate_keystrokes("cmd-a");
     vcx.simulate_input("feat/sidebar");
     draw(vcx);
-    vcx.update(|_, cx| assert_eq!(d.read(cx).branch(cx).0, "feat-sidebar"));
+    vcx.update(|_, cx| assert_eq!(d.read(cx).branch(cx).0, auto));
     // Picking another project resets it.
     click(vcx, "nw-chip:s");
     vcx.update(|_, cx| {
@@ -344,9 +336,9 @@ fn new_worktree_validates_the_typed_branch(cx: &mut TestAppContext) {
     vcx.simulate_input("ok/name");
     draw(vcx);
     vcx.update(|_, cx| assert!(d.read(cx).can_submit(cx)));
-    // ↺ names it from the task again.
+    // ↺ goes back to the generated name.
     click(vcx, "nw-branch-reset");
-    vcx.update(|_, cx| assert_eq!(d.read(cx).branch(cx).0, "some-task"));
+    vcx.update(|_, cx| assert_eq!(d.read(cx).branch(cx).0, d.read(cx).auto_name()));
 }
 
 #[gpui::test]
@@ -373,17 +365,11 @@ fn new_worktree_edits_its_steps(cx: &mut TestAppContext) {
         })
     };
     assert_eq!(kinds(vcx), [(StepKind::Agent, "claude".into())]);
-    assert_eq!(
-        placeholder(vcx),
-        "What should Claude do? Names the branch, too"
-    );
+    assert_eq!(placeholder(vcx), "What should Claude do?");
     click(vcx, "nw-step-kind:0:Codex");
     assert_eq!(kinds(vcx), [(StepKind::Codex, "codex".into())]);
     // The task field names the first agent.
-    assert_eq!(
-        placeholder(vcx),
-        "What should Codex do? Names the branch, too"
-    );
+    assert_eq!(placeholder(vcx), "What should Codex do?");
     click(vcx, "nw-add-step");
     assert_eq!(
         kinds(vcx),
@@ -394,7 +380,7 @@ fn new_worktree_edits_its_steps(cx: &mut TestAppContext) {
     );
     click(vcx, "nw-step-remove:0");
     assert_eq!(kinds(vcx), [(StepKind::Terminal, String::new())]);
-    assert_eq!(placeholder(vcx), "What is it for? Names the branch");
+    assert_eq!(placeholder(vcx), "What is it for?");
     // "Save as default" saves the steps on create.
     click(vcx, "nw-save");
     vcx.simulate_input("x");
@@ -918,7 +904,7 @@ fn live_add_a_project_and_create_a_worktree_from_the_dialogs(cx: &mut TestAppCon
     });
     vcx.simulate_input("Add the widget");
     draw(vcx);
-    vcx.update(|_, cx| assert_eq!(nw.read(cx).branch(cx).0, "add-the-widget"));
+    let auto = vcx.update(|_, cx| nw.read(cx).branch(cx).0);
     vcx.simulate_keystrokes("enter");
     wait_for(vcx, "the new worktree", |cx| {
         cx.update(|_, cx| {
@@ -928,7 +914,7 @@ fn live_add_a_project_and_create_a_worktree_from_the_dialogs(cx: &mut TestAppCon
                     .read(cx)
                     .worktrees_of("local")
                     .iter()
-                    .any(|w| w.branch.as_deref() == Some("add-the-widget"))
+                    .any(|w| w.branch.as_deref() == Some(auto.as_str()))
         })
     });
     let new_id = vcx.update(|_, cx| {
@@ -936,7 +922,7 @@ fn live_add_a_project_and_create_a_worktree_from_the_dialogs(cx: &mut TestAppCon
         let w = s
             .worktrees_of("local")
             .into_iter()
-            .find(|w| w.branch.as_deref() == Some("add-the-widget"))
+            .find(|w| w.branch.as_deref() == Some(auto.as_str()))
             .unwrap()
             .id
             .0
