@@ -801,6 +801,11 @@ impl Sidebar {
                         .child(icon(IconName::Pin, 12., p.dim)),
                 )
             })
+            .children(crate::views::servers::live_mark(
+                &c.host_id,
+                &c.worktree,
+                cx,
+            ))
             .when_some(settled, |d, r| {
                 d.child(div().debug_selector({
                     let s = format!("{}:settled:{r:?}", c.selector());

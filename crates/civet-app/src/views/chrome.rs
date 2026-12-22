@@ -107,6 +107,8 @@ pub struct TabView {
     pub preview: bool,
     /// A browser tab (the WKWebView prototype).
     pub browser: bool,
+    /// The live thread's Backend or UI: its pane, on its host.
+    pub server: Option<(String, civet_proto::PaneId)>,
     pub pane_count: usize,
     pub what: PaneWhat,
 }
@@ -132,6 +134,7 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
         },
         File(&'a crate::models::store::FileTab),
         Browser(&'a crate::models::store::BrowserTab),
+        Server(&'a crate::models::store::ServerTab),
     }
     let tabs = store
         .workspaces
@@ -158,6 +161,7 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
                 },
                 Tab::File(f) => Group::File(f),
                 Tab::Browser(b) => Group::Browser(b),
+                Tab::Server(s) => Group::Server(s),
             })
             .collect()
     };
@@ -165,7 +169,7 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
         .iter()
         .filter_map(|g| match g {
             Group::Panes { ids, .. } => Some(ids.iter().map(|id| pane(*id)).collect()),
-            Group::File(_) | Group::Browser(_) => None,
+            Group::File(_) | Group::Browser(_) | Group::Server(_) => None,
         })
         .collect();
     let mut labels = tab_labels(&pane_lists).into_iter();
@@ -191,6 +195,7 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
                     diff: f.diff.is_some(),
                     preview: f.preview,
                     browser: false,
+                    server: None,
                     pane_count: 0,
                     what: PaneWhat { text, mono: true },
                 }
@@ -204,10 +209,27 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
                 diff: false,
                 preview: false,
                 browser: true,
+                server: None,
                 pane_count: 0,
                 what: PaneWhat {
                     text: b.current_url().to_owned(),
                     mono: true,
+                },
+            },
+            Group::Server(s) => TabView {
+                id: Some(s.id),
+                label: s.kind.label().to_owned(),
+                agent: None,
+                focused: None,
+                file: None,
+                diff: false,
+                preview: false,
+                browser: false,
+                server: Some((s.host_id.clone(), s.pane)),
+                pane_count: 0,
+                what: PaneWhat {
+                    text: "server log".to_owned(),
+                    mono: false,
                 },
             },
             Group::Panes { id, ids, focused } => {
@@ -227,6 +249,7 @@ pub fn worktree_tabs(store: &Store, host_id: &str, worktree: &str) -> Vec<TabVie
                     diff: false,
                     preview: false,
                     browser: false,
+                    server: None,
                     pane_count: ids.len(),
                     what,
                 }

@@ -19,7 +19,7 @@ use crate::views::sidebar::menus::menu_row;
 use gpui_component::{Disableable as _, Icon, Sizable as _};
 
 use super::chrome::{
-    self, IconName, TabView, WindowDrag, agent_tab_icon, file_icon, has_agent_logo, icon,
+    self, DotKind, IconName, TabView, WindowDrag, agent_tab_icon, file_icon, has_agent_logo, icon,
     right_panel_toggle, sidebar_toggle, status_dot, worktree_tabs,
 };
 use crate::actions::{SplitDown, SplitRight};
@@ -87,6 +87,7 @@ impl TitleBar {
                 // The host stats indicator (Phase 6).
                 cx.observe(&s.stats, |_, _, cx| cx.notify()),
                 cx.observe(&s.prefs, |_, _, cx| cx.notify()),
+                cx.observe(&s.servers, |_, _, cx| cx.notify()),
             ],
         }
     }
@@ -173,6 +174,18 @@ impl TitleBar {
         cx: &App,
     ) -> AnyElement {
         let p = cx.palette();
+        if let Some((host, pane)) = &t.server {
+            let ok = store.is_connected(host) && store.pane(host, *pane).is_some_and(|p| !p.exited);
+            let dot = if ok { DotKind::Ok } else { DotKind::Err };
+            return div()
+                .flex_none()
+                .size(px(14.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(status_dot(dot, 6., cx))
+                .into_any_element();
+        }
         if let Some(agent) = &t.agent {
             let dot = pane_dot(store.pane(host, agent.id), connected);
             if has_agent_logo(agent.agent.as_deref()) {
@@ -552,6 +565,11 @@ impl Render for TitleBar {
             )
             .children(active.as_ref().map(|a| self.tabs(store, a, stats_open, cx)))
             .child(div().min_w(px(16.)).flex_1().h_full())
+            .children(
+                active
+                    .as_ref()
+                    .and_then(|a| super::servers::servers_pill(a, cx)),
+            )
             .children(super::stats::stats_indicator(window, cx))
             .children(
                 active

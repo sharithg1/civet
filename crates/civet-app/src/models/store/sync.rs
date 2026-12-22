@@ -21,7 +21,7 @@ use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui::{Context, Task};
 
-use super::{Pane, Store, is_folder_repo, on_host, ws_key, wt_key};
+use super::{Pane, Store, Tab, is_folder_repo, on_host, ws_key, wt_key};
 
 /// How often a repo's pull requests are re-listed at most.
 pub const PR_REFRESH: Duration = Duration::from_secs(60);
@@ -385,6 +385,14 @@ impl Store {
         for pane in stale {
             self.remove_pane_everywhere(host_id, pane, cx);
         }
+        let gone: Vec<PaneId> = self
+            .workspaces
+            .values()
+            .flat_map(|w| w.tabs.iter().filter_map(Tab::as_server))
+            .filter(|t| t.host_id == host_id && self.pane(host_id, t.pane).is_none())
+            .map(|t| t.pane)
+            .collect();
+        self.drop_server_tabs(|t| t.host_id == host_id && gone.contains(&t.pane), cx);
         self.prune_thread_prefs(host_id, cx);
         cx.notify();
     }

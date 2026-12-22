@@ -747,7 +747,7 @@ fn tab_paths(state: &AppState, cx: &TestAppContext) -> Vec<String> {
                     .iter()
                     .map(|t| match t {
                         Tab::File(f) => f.path.clone(),
-                        Tab::Panes(_) | Tab::Browser(_) => "?".into(),
+                        Tab::Panes(_) | Tab::Browser(_) | Tab::Server(_) => "?".into(),
                     })
                     .collect()
             })

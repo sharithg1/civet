@@ -8,10 +8,11 @@ use civet_proto::{AgentStatus, KillSignal, PaneId, PaneInfo, SpawnPaneRequest, W
 use gpui::{Context, Task};
 
 use super::{
-    BrowserTab, DEFAULT_SPAWN_SIZE, DiffTarget, FileTab, PaneTab, Store, Tab, TabId, Workspace,
-    gone, is_workspace_repo, on_host, surviving_active, ws_key, wt_key,
+    BrowserTab, DEFAULT_SPAWN_SIZE, DiffTarget, FileTab, PaneTab, ServerTab, Store, Tab, TabId,
+    Workspace, gone, is_workspace_repo, on_host, surviving_active, ws_key, wt_key,
 };
 use crate::logic::pane_tree::{SplitDirection, leaf, split_leaf};
+use crate::logic::servers::ServerKind;
 use crate::logic::working_set::Section;
 use crate::logic::worktree_view::now_ms;
 use crate::models::layout::{ConfirmRequest, WorktreeRef};
@@ -79,13 +80,14 @@ impl Store {
         });
         cx.notify();
 
-        // Browser tabs restored at launch don't count: the panes still
+        // Browser tabs restored at launch, and the live thread's servers,
+        // don't count: the panes still
         // need their tabs.
-        if self
-            .workspaces
-            .get(&key)
-            .is_none_or(|w| w.tabs.iter().all(|t| t.as_browser().is_some()))
-        {
+        if self.workspaces.get(&key).is_none_or(|w| {
+            w.tabs
+                .iter()
+                .all(|t| matches!(t, Tab::Browser(_) | Tab::Server(_)))
+        }) {
             let panes: Vec<PaneId> = self
                 .panes_of_worktree(host_id, worktree)
                 .iter()
@@ -96,7 +98,8 @@ impl Store {
             }
             // Restored browser tabs go after the pane tabs.
             if let Some(w) = self.workspaces.get_mut(&key) {
-                w.tabs.sort_by_key(|t| t.as_browser().is_some());
+                w.tabs
+                    .sort_by_key(|t| matches!(t, Tab::Browser(_) | Tab::Server(_)));
             }
             let first = self.workspaces.get(&key).and_then(|w| {
                 w.tabs
@@ -438,6 +441,80 @@ impl Store {
         let (host, worktree) = super::split_key(&key);
         let (host, worktree) = (host.to_owned(), worktree.to_owned());
         self.open_browser_tab(&host, &worktree, url, cx)
+    }
+
+    /// The tab of the live thread's Backend or UI, showing `pane` of
+    /// `pane_host`: the one it has (a restarted server's new pane), else a
+    /// new one at the end.
+    pub fn show_server_tab(
+        &mut self,
+        key: &str,
+        kind: ServerKind,
+        pane_host: &str,
+        pane: PaneId,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.closed_servers
+            .retain(|(h, p)| !(h == pane_host && *p == pane));
+        let new = self.next_tab_id();
+        self.update_workspace(
+            key,
+            |w| {
+                let have = w.tabs.iter_mut().find_map(|t| match t {
+                    Tab::Server(s) if s.kind == kind => Some(s),
+                    _ => None,
+                });
+                let id = match have {
+                    Some(s) => {
+                        s.host_id = pane_host.to_owned();
+                        s.pane = pane;
+                        s.id
+                    }
+                    None => {
+                        w.tabs.push(Tab::Server(ServerTab {
+                            id: new,
+                            kind,
+                            host_id: pane_host.to_owned(),
+                            pane,
+                        }));
+                        new
+                    }
+                };
+                if activate {
+                    w.active_tab = Some(id);
+                }
+            },
+            cx,
+        );
+        if activate {
+            self.layout.update(cx, |l, cx| l.set_stats_open(false, cx));
+        }
+    }
+
+    /// Closes the server tabs `gone` picks, in every worktree.
+    pub fn drop_server_tabs(&mut self, gone: impl Fn(&ServerTab) -> bool, cx: &mut Context<Self>) {
+        let keys: Vec<String> = self
+            .workspaces
+            .iter()
+            .filter(|(_, w)| w.tabs.iter().filter_map(Tab::as_server).any(&gone))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            self.update_workspace(
+                &key,
+                |w| {
+                    let before = std::mem::take(&mut w.tabs);
+                    w.tabs = before
+                        .iter()
+                        .filter(|t| !t.as_server().is_some_and(&gone))
+                        .cloned()
+                        .collect();
+                    w.active_tab = surviving_active(&before, &w.tabs, w.active_tab);
+                },
+                cx,
+            );
+        }
     }
 
     /// The wsKey of the workspace holding browser tab `tab`.
@@ -794,7 +871,7 @@ impl Store {
                 };
                 self.layout.update(cx, |l, cx| l.set_confirm(Some(req), cx));
             }
-            Tab::File(_) | Tab::Browser(_) => self.close_tab_now(key, tab, cx),
+            Tab::File(_) | Tab::Browser(_) | Tab::Server(_) => self.close_tab_now(key, tab, cx),
         }
     }
 
@@ -876,6 +953,13 @@ impl Store {
 
     /// Closes a tab without asking (a pane tab's panes stay).
     fn close_tab_now(&mut self, key: &str, tab: TabId, cx: &mut Context<Self>) {
+        let server = self
+            .workspaces
+            .get(key)
+            .and_then(|w| w.tab(tab))
+            .and_then(Tab::as_server)
+            .map(|s| (s.host_id.clone(), s.pane));
+        self.closed_servers.extend(server);
         self.update_workspace(
             key,
             |w| {
@@ -900,7 +984,7 @@ impl Store {
                 let p = pt.focused;
                 self.close_panes(&a.host_id, vec![p], cx);
             }
-            Tab::File(_) | Tab::Browser(_) => {
+            Tab::File(_) | Tab::Browser(_) | Tab::Server(_) => {
                 let id = tab.id();
                 self.close_tab(&key, id, cx);
             }

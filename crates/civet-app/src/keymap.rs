@@ -87,6 +87,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("alt-e", ToggleRightPanel, ws),
         KeyBinding::new("alt-n", NewWorktree, ws),
         KeyBinding::new("cmd-shift-n", QuickAsk, ws),
+        KeyBinding::new("alt-r", RunServers, ws),
         KeyBinding::new("alt-t", OptionTerminal, ws),
         KeyBinding::new("alt-c", NewClaudeTab, ws),
         KeyBinding::new("alt-x", NewCodexTab, ws),

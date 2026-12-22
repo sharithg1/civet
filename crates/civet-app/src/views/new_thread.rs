@@ -67,7 +67,7 @@ use crate::logic::attachments::{self, Attachment};
 use crate::logic::branch_name::{branch_name_error, free_branch};
 use crate::logic::file_drop::clipboard_image_name;
 use crate::logic::worktree_view::{short_path, worktree_branch};
-use crate::models::layout::{NewWorktreeRequest, PendingThread};
+use crate::models::layout::{NewWorktreeRequest, PendingThread, WorktreeRef};
 use crate::models::prefs::{
     AgentKind, CreateStep, PrefValues, StepKind, ThreadProject, step_agent,
 };
@@ -310,6 +310,8 @@ pub struct NewThreadView {
     options_open: bool,
     save: bool,
     run_setup: bool,
+    /// Run the thread's servers once it is ready.
+    run_servers: bool,
     template: Option<TemplateDefaults>,
     touched_steps: bool,
     touched_prompt: bool,
@@ -461,6 +463,7 @@ impl NewThreadView {
             options_open: false,
             save: false,
             run_setup: true,
+            run_servers: false,
             template: None,
             touched_steps: false,
             touched_prompt: false,
@@ -695,6 +698,42 @@ impl NewThreadView {
             .then_some(shared)
     }
 
+    /// The live thread whose files sync into the target checkout (its
+    /// title), while that waits for "Start anyway".
+    pub fn synced_checkout(&self, cx: &App) -> Option<String> {
+        // An Ask only reads.
+        if self.ask {
+            return None;
+        }
+        let wt = self.target_worktree(cx)?;
+        if self.share_anyway.as_ref() == Some(&wt) {
+            return None;
+        }
+        self.state
+            .servers
+            .read(cx)
+            .syncing_into(&self.host_id, &wt, cx)
+    }
+
+    /// A warning about the checkout waits for "Start anyway".
+    fn checkout_unconfirmed(&self, cx: &App) -> bool {
+        self.synced_checkout(cx).is_some() || self.share_unconfirmed(cx).is_some()
+    }
+
+    /// "Run servers when it's ready", if the project has any.
+    fn servers_option(&self, cx: &App) -> Option<String> {
+        let servers = self.state.servers.read(cx);
+        if !servers.config(&self.host_id, &self.repo, cx).is_set() {
+            return None;
+        }
+        Some(match servers.live_title(cx) {
+            Some(t) => {
+                format!("Run servers when it's ready. Your UI switches here from {t}.")
+            }
+            None => "Run servers when it's ready.".to_owned(),
+        })
+    }
+
     /// "Start anyway": shares the checkout and starts.
     pub fn start_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.share_anyway = self.target_worktree(cx);
@@ -736,6 +775,9 @@ impl NewThreadView {
         }
         if let Some(e) = step_error(&self.steps()) {
             return Some(e);
+        }
+        if let Some(title) = self.synced_checkout(cx) {
+            return Some(format!("{title} is syncing into this checkout"));
         }
         self.share_unconfirmed(cx)
             .map(|(place, _)| format!("A thread is already working in {place}"))
@@ -852,6 +894,12 @@ impl NewThreadView {
         self.existing = None;
         self.save = false;
         self.run_setup = true;
+        self.run_servers = self
+            .state
+            .servers
+            .read(cx)
+            .config(host_id, repo, cx)
+            .run_when_ready;
         self.template = if repo.is_empty() {
             None
         } else {
@@ -1129,7 +1177,7 @@ impl NewThreadView {
     /// the sidebar and starts it. In a checkout another Task is working in
     /// it switches to a new worktree instead (to be started from there).
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_provisioning() && self.share_unconfirmed(cx).is_some() {
+        if !self.is_provisioning() && self.checkout_unconfirmed(cx) {
             return self.set_destination(Destination::NewWorktree, cx);
         }
         if self.blocker(cx).is_some() {
@@ -1668,6 +1716,13 @@ impl NewThreadView {
     /// Ready: the store opened the worktree's tabs; a fresh draft for next
     /// time, and the composer closes.
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let run = (self.run_servers && !self.ask && self.servers_option(cx).is_some())
+            .then(|| self.created_workspace(cx))
+            .flatten()
+            .map(|worktree| WorktreeRef {
+                host_id: self.host_id.clone(),
+                worktree,
+            });
         self.provision = None;
         self.attachments.clear();
         self.touched_prompt = false;
@@ -1679,6 +1734,11 @@ impl NewThreadView {
             l.set_pending_thread(None, cx);
             l.set_new_thread(None, cx);
         });
+        if let Some(target) = run {
+            self.state
+                .servers
+                .update(cx, |s, cx| s.run_new_thread(target, cx));
+        }
     }
 
     /// Retry after a failure.
@@ -2298,14 +2358,21 @@ impl NewThreadView {
         !self.ask && self.dest == Destination::NewWorktree && self.is_git(cx)
     }
 
-    /// "<Thread> is already working here…" with Start anyway.
+    /// "<Thread> is already working here…" (or syncs its files here) with
+    /// Start anyway.
     fn share_warning(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (_, title) = self.share_unconfirmed(cx)?;
+        let (sel, link, title, text) = if let Some(title) = self.synced_checkout(cx) {
+            let text = " is syncing into this checkout, so its files would overwrite this work.";
+            ("nt-synced", "nt-sync-anyway", title, text)
+        } else {
+            let (_, title) = self.share_unconfirmed(cx)?;
+            let text = " is already working here, and two agents can overwrite each other.";
+            ("nt-shared", "nt-share-anyway", title, text)
+        };
         let (wait, body) = (cx.palette().status_wait, cx.palette().body);
-        let text = " is already working here, and two agents can overwrite each other.";
         Some(
-            notice("nt-shared", title, text, cx).child(
-                text_link("nt-share-anyway", "Start anyway", wait, body)
+            notice(sel, title, text, cx).child(
+                text_link(link, "Start anyway", wait, body)
                     .on_click(cx.listener(|this, _, w, cx| this.start_anyway(w, cx))),
             ),
         )
@@ -2471,6 +2538,14 @@ impl NewThreadView {
                     },
                 ))
             }))
+            .children(self.servers_option(cx).map(|t| {
+                check_line("nt-servers", self.run_servers, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.run_servers = !this.run_servers;
+                        cx.notify();
+                    },
+                ))
+            }))
             .child(
                 check_line("nt-save", save, format!("Save as default for {name}"))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_save(!save, cx))),
@@ -2479,7 +2554,7 @@ impl NewThreadView {
 
     /// What the button does now.
     pub fn start_label(&self, cx: &App) -> &'static str {
-        if self.share_unconfirmed(cx).is_some() {
+        if self.checkout_unconfirmed(cx) {
             "New worktree instead"
         } else if !self.state.store.read(cx).is_connected(&self.host_id) {
             "Connect and start"
@@ -2551,9 +2626,7 @@ impl NewThreadView {
     fn render_footer(&self, cx: &mut Context<Self>) -> Div {
         let p = cx.palette().clone();
         // The warning's button goes to a new worktree: never stuck.
-        let blocker = self
-            .blocker(cx)
-            .filter(|_| self.share_unconfirmed(cx).is_none());
+        let blocker = self.blocker(cx).filter(|_| !self.checkout_unconfirmed(cx));
         let can = blocker.is_none();
         let tool = |id: &'static str, glyph: IconName, label: &'static str, on: bool| {
             let hover = p.hover_strong;

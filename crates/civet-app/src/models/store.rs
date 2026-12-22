@@ -61,6 +61,7 @@ use super::toasts::Toaster;
 use crate::client::Client;
 use crate::logic::agent_status::aggregate_status;
 use crate::logic::pane_tree::{NodePath, PaneNode};
+use crate::logic::servers::ServerKind;
 pub use crate::logic::worktree_view::Pane;
 
 /// Size used for spawns before the pane is measured (it resizes on mount).
@@ -179,11 +180,23 @@ impl BrowserTab {
     }
 }
 
+/// The live thread's Backend or UI (`models::servers`): its pane belongs to
+/// no worktree and may be on another host than the tab's worktree. Closing
+/// the tab leaves the server running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerTab {
+    pub id: TabId,
+    pub kind: ServerKind,
+    pub host_id: String,
+    pub pane: PaneId,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tab {
     Panes(PaneTab),
     File(FileTab),
     Browser(BrowserTab),
+    Server(ServerTab),
 }
 
 impl Tab {
@@ -192,14 +205,16 @@ impl Tab {
             Tab::Panes(t) => t.id,
             Tab::File(t) => t.id,
             Tab::Browser(t) => t.id,
+            Tab::Server(t) => t.id,
         }
     }
 
-    /// `tabPanes`: the panes of a tab (none for a file or browser tab).
+    /// `tabPanes`: the worktree's panes in a tab (none for a file or
+    /// browser tab, nor a server's, which isn't the worktree's).
     pub fn panes(&self) -> Vec<PaneId> {
         match self {
             Tab::Panes(t) => t.root.leaves(),
-            Tab::File(_) | Tab::Browser(_) => Vec::new(),
+            Tab::File(_) | Tab::Browser(_) | Tab::Server(_) => Vec::new(),
         }
     }
 
@@ -220,6 +235,13 @@ impl Tab {
     pub fn as_browser(&self) -> Option<&BrowserTab> {
         match self {
             Tab::Browser(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn as_server(&self) -> Option<&ServerTab> {
+        match self {
+            Tab::Server(t) => Some(t),
             _ => None,
         }
     }
@@ -373,6 +395,9 @@ pub struct Store {
     pub remove_refused: HashMap<String, String>,
     /// wsKeys, most recently selected first (at most 50).
     pub mru: Vec<String>,
+    /// The servers whose tab the user closed (pane host, pane): it isn't
+    /// opened again by itself.
+    pub closed_servers: Vec<(String, PaneId)>,
     /// wsKey → when it was last left / selected (ms).
     pub seen: HashMap<String, u64>,
     /// host → `running>available` upgrade postponed ("Later").
@@ -428,6 +453,7 @@ impl Store {
             removing: HashSet::new(),
             remove_refused: HashMap::new(),
             mru: Vec::new(),
+            closed_servers: Vec::new(),
             seen: HashMap::new(),
             dismissed_upgrades: HashMap::new(),
             ports: HashMap::new(),
@@ -821,6 +847,7 @@ impl Store {
         self.status_at.remove(&ws_key(host_id, &pane.0.to_string()));
         self.prompt_at.remove(&ws_key(host_id, &pane.0.to_string()));
         self.prune_thread_prefs(host_id, cx);
+        self.drop_server_tabs(|t| t.host_id == host_id && t.pane == pane, cx);
         let keys: Vec<String> = self
             .workspaces
             .keys()
@@ -838,7 +865,7 @@ impl Store {
             let mut tabs = Vec::new();
             for t in &before {
                 match t {
-                    Tab::File(_) | Tab::Browser(_) => tabs.push(t.clone()),
+                    Tab::File(_) | Tab::Browser(_) | Tab::Server(_) => tabs.push(t.clone()),
                     Tab::Panes(pt) => {
                         let Some(root) = crate::logic::pane_tree::remove_leaf(&pt.root, pane)
                         else {

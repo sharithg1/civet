@@ -33,6 +33,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 
 use super::chrome::{IconName, WindowDrag, host_meta, host_state_dot, icon, titled, tooltip};
+use super::servers_editor::ServersEditor;
 use super::worktree_template_editor::WorktreeTemplateEditor;
 use crate::actions::{Dismiss, FocusSettingsSearch};
 use crate::app_state::AppState;
@@ -263,6 +264,9 @@ const SECTIONS: [Section; 6] = [
     },
 ];
 
+/// On the Keyboard page with the threads view on.
+const SERVERS_KEY: (&str, &str) = ("⌥R", "Run this thread's servers, or show them");
+
 /// The Keyboard page (`KEYS`).
 pub const KEYS: [(&str, &str); 18] = [
     ("⌘K", "Switch worktree"),
@@ -384,7 +388,7 @@ fn settings_button(
 /// A choice's trigger (`SelectTrigger`: gap-1 px-2, a faint border, no
 /// fill, the value in text-sm, a 14 px chevron at 50 %). 36 px tall: the
 /// TS asks for `h-7`, but select.tsx's `data-[size=default]:h-9` wins.
-fn select_trigger(id: SharedString, label: String, p: &Palette) -> Button {
+pub(crate) fn select_trigger(id: SharedString, label: String, p: &Palette) -> Button {
     Button::new(id)
         .outline()
         .h(px(36.))
@@ -459,6 +463,8 @@ pub struct SettingsView {
     saved_timer: Option<Task<()>>,
     /// The project whose Worktree setup is open (`host:repo`), its editor.
     setup: Option<(String, Entity<WorktreeTemplateEditor>)>,
+    /// The project whose servers are open (`host:repo`), their editor.
+    servers: Option<(String, Entity<ServersEditor>)>,
     drag: WindowDrag,
     nav_drag: WindowDrag,
     _subs: Vec<Subscription>,
@@ -535,6 +541,7 @@ impl SettingsView {
             saved: false,
             saved_timer: None,
             setup: None,
+            servers: None,
             drag: WindowDrag::new(),
             nav_drag: WindowDrag::new(),
             _subs: subs,
@@ -726,6 +733,41 @@ impl SettingsView {
             self.setup = Some((key, editor));
         }
         cx.notify();
+    }
+
+    /// Opens or closes a project's servers (threads view).
+    pub fn toggle_servers(
+        &mut self,
+        host_id: &str,
+        repo: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("{host_id}:{repo}");
+        if self.servers.as_ref().is_some_and(|(k, _)| *k == key) {
+            self.servers = None;
+        } else {
+            let editor = cx.new(|cx| ServersEditor::new(host_id, repo, window, cx));
+            self.servers = Some((key, editor));
+        }
+        cx.notify();
+    }
+
+    /// The open servers editor (tests).
+    pub fn servers_editor(&self) -> Option<&Entity<ServersEditor>> {
+        self.servers.as_ref().map(|(_, e)| e)
+    }
+
+    /// The title bar's "Server settings" names the project to open.
+    fn open_asked_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let servers = AppState::global(cx).servers.clone();
+        if servers.read(cx).to_edit.is_none() {
+            return;
+        }
+        if let Some((h, r)) = servers.update(cx, |s, _| s.to_edit.take()) {
+            self.servers = None;
+            self.toggle_servers(&h, &r, window, cx);
+        }
     }
 
     // ── Rendering ───────────────────────────────────────────────────────
@@ -1277,6 +1319,7 @@ impl SettingsView {
                 .collect()
         };
         let open = self.setup.as_ref().map(|(k, _)| k.clone());
+        let threads = state.prefs.read(cx).get().threads_sidebar;
         let rows: Vec<AnyElement> = list
             .into_iter()
             .map(|r| {
@@ -1301,6 +1344,12 @@ impl SettingsView {
                 );
                 let (h1, r1) = (r.host_id.clone(), r.repo.repo.id.0.clone());
                 let (h2, r2) = (r.host_id.clone(), r.repo.repo.id.0.clone());
+                let (h3, r3) = (r.host_id.clone(), r.repo.repo.id.0.clone());
+                let servers = self
+                    .servers
+                    .as_ref()
+                    .filter(|(k, _)| threads && *k == key)
+                    .map(|(_, e)| e.clone());
                 let store = state.store.clone();
                 let editor = if is_open && r.templates {
                     self.setup.as_ref().map(|(_, e)| e.clone())
@@ -1366,6 +1415,21 @@ impl SettingsView {
                                 .child(r.steps.clone().unwrap_or_else(|| "default steps".into()))
                                 .into_any_element()
                             })
+                            .when(threads && !folder, |d| {
+                                d.child(
+                                    settings_button(
+                                        format!("project-servers-{key}"),
+                                        "Servers…",
+                                        false,
+                                        &p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.toggle_servers(&h3, &r3, window, cx)
+                                        },
+                                    )),
+                                )
+                            })
                             .when(r.templates, |d| {
                                 d.child(
                                     settings_button(
@@ -1398,15 +1462,18 @@ impl SettingsView {
                             ),
                     )
                     .children(editor)
+                    .children(servers)
                     .into_any_element()
             })
             .collect();
         Self::section(PROJECTS_TITLE, rows, &p).into_any_element()
     }
 
-    fn render_keyboard(&self, p: &Palette) -> AnyElement {
+    fn render_keyboard(&self, p: &Palette, cx: &App) -> AnyElement {
+        let threads = AppState::global(cx).prefs.read(cx).get().threads_sidebar;
         let rows = KEYS
             .iter()
+            .chain(threads.then_some(&SERVERS_KEY))
             .map(|(keys, label)| {
                 div()
                     .flex()
@@ -1441,6 +1508,7 @@ impl Focusable for SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.open_asked_servers(window, cx);
         let p = cx.palette().clone();
         let page = Self::page(cx);
         let searching = !self.query(cx).is_empty();
@@ -1456,7 +1524,7 @@ impl Render for SettingsView {
             match page {
                 SettingsPage::Hosts => vec![self.render_hosts(cx)],
                 SettingsPage::Projects => vec![self.render_projects(cx)],
-                _ => vec![self.render_keyboard(&p)],
+                _ => vec![self.render_keyboard(&p, cx)],
             }
         };
         div()
