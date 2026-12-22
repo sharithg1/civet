@@ -31,6 +31,7 @@ use crate::models::ports::Ports;
 use crate::models::prefs::Prefs;
 use crate::models::prompts::Prompts;
 use crate::models::saved_hosts::SavedHosts;
+use crate::models::servers::Servers;
 use crate::models::stats::Stats;
 use crate::models::store::Store;
 use crate::models::templates::Templates;
@@ -57,6 +58,8 @@ pub struct AppState {
     pub files: Entity<Files>,
     /// Phase 5a: ports and forwards (`models::ports`).
     pub ports: Entity<Ports>,
+    /// The live thread's servers (`models::servers`).
+    pub servers: Entity<Servers>,
     // Phase 6: prompts, agent usage, host stats, worktree templates.
     pub prompts: Entity<Prompts>,
     pub usage: Entity<Usage>,
@@ -119,6 +122,17 @@ impl AppState {
             toaster.clone(),
             cx,
         );
+        let servers = cx.new(|cx| {
+            Servers::new(
+                std::rc::Rc::new(client.clone()),
+                store.clone(),
+                prefs.clone(),
+                saved_hosts.clone(),
+                toaster.clone(),
+                state_dir.join(DESKTOP_DIR).join("servers"),
+                cx,
+            )
+        });
         let prompts = cx.new(|cx| Prompts::new(store.clone(), client.clone(), toaster.clone(), cx));
         let usage = cx.new(|cx| {
             Usage::new(
@@ -151,6 +165,7 @@ impl AppState {
             floating: cx.new(|_| Floating::default()),
             files,
             ports,
+            servers,
             prompts,
             usage,
             stats,

@@ -129,7 +129,11 @@ impl WorkspaceView {
 
     /// The focus handle of the focused pane of the active tab.
     pub fn focused_pane_handle(&self, cx: &App) -> Option<FocusHandle> {
-        let (h, p) = self.store.read(cx).focused_pane()?;
+        let store = self.store.read(cx);
+        let (h, p) = store.focused_pane().or_else(|| {
+            let s = store.active_workspace()?.active()?.as_server()?;
+            Some((s.host_id.clone(), s.pane))
+        })?;
         Some(self.panes.get(&(h, p))?.read(cx).focus_handle(cx))
     }
 
@@ -156,13 +160,22 @@ impl WorkspaceView {
             .get(&ws_key(&host, &active.worktree))
             .and_then(|w| w.active())
             .filter(|_| !stats);
-        let Some(Tab::Panes(t)) = tab else {
-            self.sync_panes(&[], None, &host, connected, window, cx);
-            // The panes are dropped; coming back mounts new views to focus.
-            self.focused = None;
-            return;
+        let (host, connected, leaves, focused) = match tab {
+            Some(Tab::Panes(t)) => (host, connected, t.root.leaves(), t.focused),
+            // Its pane may be on another host than the worktree.
+            Some(Tab::Server(t)) => (
+                t.host_id.clone(),
+                store.is_connected(&t.host_id),
+                vec![t.pane],
+                t.pane,
+            ),
+            _ => {
+                self.sync_panes(&[], None, &host, connected, window, cx);
+                // The panes are dropped; coming back mounts new views to focus.
+                self.focused = None;
+                return;
+            }
         };
-        let (leaves, focused) = (t.root.leaves(), t.focused);
         self.sync_panes(&leaves, Some(focused), &host, connected, window, cx);
         let want = (host, focused);
         if self.focused.as_ref() != Some(&want)
@@ -389,6 +402,15 @@ impl WorkspaceView {
         true
     }
 
+    /// The tab showing is a server's, with this pane.
+    fn server_shown(&self, host: &str, pane: PaneId, cx: &App) -> bool {
+        self.store
+            .read(cx)
+            .active_workspace()
+            .and_then(|w| w.active()?.as_server())
+            .is_some_and(|s| s.host_id == host && s.pane == pane)
+    }
+
     /// What a pane asks of the workspace (`TerminalEvent`).
     fn on_pane_event(
         &mut self,
@@ -487,6 +509,10 @@ impl WorkspaceView {
                     s.focus_pane(host, pane, cx);
                     s.split_focused(dir, cx).detach();
                 });
+            }
+            TerminalEvent::ClosePane if self.server_shown(host, pane, cx) => {
+                // Only the tab: Stop, in the servers panel, ends the server.
+                self.store.update(cx, |s, cx| s.close_focused(cx));
             }
             TerminalEvent::ClosePane => {
                 self.store
@@ -640,6 +666,14 @@ impl WorkspaceView {
                         })
                         .into_any_element()
                 }
+                None => div().into_any_element(),
+            },
+            Some(Tab::Server(s)) => match self.panes.get(&(s.host_id.clone(), s.pane)) {
+                Some(v) => div()
+                    .debug_selector(move || format!("server-log:{}", s.kind.label()))
+                    .size_full()
+                    .child(v.clone())
+                    .into_any_element(),
                 None => div().into_any_element(),
             },
             None => {

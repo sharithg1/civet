@@ -405,6 +405,10 @@ impl RootView {
             layout.update(cx, |l, cx| l.set_switcher_open(false, cx));
         } else if settings && !self.overlay(cx) {
             layout.update(cx, |l, cx| l.set_settings(None, cx));
+        } else if self.state.servers.read(cx).panel_open && !self.overlay(cx) {
+            self.state
+                .servers
+                .update(cx, |s, cx| s.set_panel_open(false, cx));
         } else {
             cx.propagate();
         }
@@ -761,6 +765,13 @@ impl Render for RootView {
                 this.state
                     .layout
                     .update(cx, |l, cx| l.ask_new_thread(target, cx));
+            }))
+            .on_action(cx.listener(|this, _: &RunServers, _, cx| {
+                this.option(cx, |this, cx| {
+                    // The composer hides the thread and its pill.
+                    this.composer_shown.is_none()
+                        && this.state.servers.update(cx, |s, cx| s.shortcut(cx))
+                })
             }))
             .on_action(cx.listener(|this, _: &OptionTerminal, _, cx| {
                 this.option(cx, |this, cx| {

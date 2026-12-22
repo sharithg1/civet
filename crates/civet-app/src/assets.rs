@@ -65,6 +65,9 @@ gpui_component_assets::icon_assets!(pub LucideIcons, [
     RotateCw,
     // The file tab's Save button.
     Save,
+    // The threads view's running servers: Run, and the live thread.
+    Play,
+    Radio,
     Send,
     // The new-thread composer's Options.
     SlidersHorizontal,

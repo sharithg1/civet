@@ -31,6 +31,8 @@ pub mod ports_tab;
 pub mod remove_worktree_dialog;
 pub mod right_panel;
 pub mod root;
+pub mod servers;
+pub mod servers_editor;
 pub mod sidebar;
 pub mod split_layout;
 pub mod status_bar;
@@ -56,6 +58,8 @@ mod browser_tests;
 mod files_tests;
 #[cfg(test)]
 mod phase6_tests;
+#[cfg(test)]
+mod servers_tests;
 #[cfg(test)]
 mod tests;
 

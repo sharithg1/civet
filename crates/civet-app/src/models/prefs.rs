@@ -20,6 +20,7 @@ use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::logic::servers::{LiveServers, ServerConfig, ServerPane};
 use crate::logic::threads::ThreadKind;
 use crate::logic::worktree_view::ClearedLabel;
 
@@ -234,6 +235,20 @@ pub struct PrefValues {
     /// Threads the user renamed: their names, by thread key.
     #[serde(default)]
     pub thread_titles: BTreeMap<String, String>,
+    /// What Run starts for a project's threads, by `wtKey(host, repo)`
+    /// (`models::servers`).
+    #[serde(default)]
+    pub servers: BTreeMap<String, ServerConfig>,
+    /// The live thread and what runs for it.
+    #[serde(default)]
+    pub live_servers: Option<LiveServers>,
+    /// Servers stopped while their host was away: killed when it is back.
+    #[serde(default)]
+    pub server_leftovers: Vec<ServerPane>,
+    /// The files the last sync left in a checkout on This Mac (its path),
+    /// as a git tree: anything else there is the user's edit.
+    #[serde(default)]
+    pub synced_trees: BTreeMap<String, String>,
     /// Dev builds sharing the installed app's daemons: whether the
     /// installed app's thread metadata was copied in once
     /// (`models::shared_prefs::import_once`); it is never copied again.
@@ -294,6 +309,10 @@ impl Default for PrefValues {
             pinned_threads: Vec::new(),
             archived_threads: BTreeMap::new(),
             thread_titles: BTreeMap::new(),
+            servers: BTreeMap::new(),
+            live_servers: None,
+            server_leftovers: Vec::new(),
+            synced_trees: BTreeMap::new(),
             imported_shared_thread_meta: false,
             theme: kit::theme::DEFAULT_THEME.into(),
             extra: Map::new(),
@@ -421,6 +440,10 @@ impl PrefValues {
             pinned_threads: self.pinned_threads.clone(),
             archived_threads: self.archived_threads.clone(),
             thread_titles: self.thread_titles.clone(),
+            servers: self.servers.clone(),
+            live_servers: self.live_servers.clone(),
+            server_leftovers: self.server_leftovers.clone(),
+            synced_trees: self.synced_trees.clone(),
             imported_shared_thread_meta: self.imported_shared_thread_meta,
             archived_worktrees: self.archived_worktrees.clone(),
             cleared_labels: self.cleared_labels.clone(),

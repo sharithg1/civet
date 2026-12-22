@@ -202,6 +202,7 @@ impl Sidebar {
             cx.observe(&state.store, |_, _, cx| cx.notify()),
             cx.observe(&state.prefs, |_, _, cx| cx.notify()),
             cx.observe(&state.layout, |_, _, cx| cx.notify()),
+            cx.observe(&state.servers, |_, _, cx| cx.notify()),
         ];
         Self {
             state,
@@ -1071,6 +1072,8 @@ impl Render for Sidebar {
                     .children(sections),
             )
         };
-        body.children(self.selection_bar(cx)).child(self.footer(cx))
+        body.children(self.selection_bar(cx))
+            .children(crate::views::servers::live_row(cx))
+            .child(self.footer(cx))
     }
 }

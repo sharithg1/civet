@@ -57,6 +57,9 @@ actions!(
         /// ⇧⌘N (threads view): the new-thread composer on Ask, a question
         /// about the current project for a read-only agent.
         QuickAsk,
+        /// ⌥R (threads view): run the thread's servers, or switch them to
+        /// it; else show or hide their panel.
+        RunServers,
         /// ⌥T: a terminal tab (connected only).
         OptionTerminal,
         /// ⌥C: a Claude Code tab.

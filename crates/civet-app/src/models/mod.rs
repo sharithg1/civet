@@ -11,6 +11,7 @@
 //! - [`files`] / [`fileops`]: the Files tab's tree, previews and file ops
 //!   (`files.ts`, `fileops.ts`).
 //! - [`ports`]: listening ports and forwards (`ports.ts`).
+//! - [`servers`]: the live thread's backend, sync and UI (threads view).
 //! - [`updates`]: in-app updates (`kit::updater`; see `crate::updater`).
 //! - [`prompts`], [`usage`], [`stats`], [`templates`]: broadcast / queued
 //!   prompts, agent usage, host stats, worktree templates (Phase 6).
@@ -32,6 +33,7 @@ pub mod local_storage;
 pub mod ports;
 pub mod prefs;
 pub mod saved_hosts;
+pub mod servers;
 pub mod shared_prefs;
 pub mod store;
 pub mod toasts;

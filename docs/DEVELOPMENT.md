@@ -23,6 +23,8 @@ packet, not a new TCP + SSH + WebSocket handshake.
   state sync, reconnect cases, scrollback, prediction, failure modes.
 * [docs/INTERFACES.md](INTERFACES.md): the binding contract between
   the crates (wire types, APIs, constants, on-disk layout, env vars).
+* [docs/RUNNING_SERVERS.md](RUNNING_SERVERS.md): a thread's backend, sync and
+  UI (experimental threads view)
 * [docs/WORKTREE_TEMPLATES.md](WORKTREE_TEMPLATES.md): per-project setup
   for new worktrees (setup script, copied files, `CIVET_PORT`, default agent
   and prompt; Settings or `.civet/worktree.toml`).

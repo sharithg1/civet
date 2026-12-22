@@ -16,6 +16,7 @@ pub mod pane_tree;
 pub mod project_picker;
 pub mod prompts;
 pub mod reorder;
+pub mod servers;
 pub mod shell_words;
 pub mod stats;
 pub mod switcher;
