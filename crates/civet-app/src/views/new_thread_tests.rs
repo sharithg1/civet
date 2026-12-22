@@ -251,11 +251,31 @@ fn new_thread_docks_under_the_workspace_and_keeps_its_draft(cx: &mut TestAppCont
     click(vcx, "thread:h:1");
     assert!(drawn(vcx, "new-thread"));
     assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
-    vcx.update(|window, cx| {
-        let h = root.read(cx).workspace().read(cx).focused_pane_handle(cx);
-        window.focus(&h.expect("a pane"), cx);
-        assert!(!c.read(cx).has_focus(window, cx));
+    let on_pane = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| {
+            let h = root.read(cx).workspace().read(cx).focused_pane_handle(cx);
+            assert!(!c.read(cx).has_focus(window, cx));
+            h.expect("a pane").is_focused(window)
+        })
+    };
+    assert!(on_pane(vcx));
+
+    // Also from the card or the tab of the thread already in front.
+    let tab = vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        s.workspaces[&crate::models::store::ws_key("h", "a")]
+            .active()
+            .expect("a tab")
+            .id()
     });
+    let tab: &'static str = Box::leak(format!("title-tab-{tab}").into_boxed_str());
+    for front in ["thread:h:1", tab] {
+        click(vcx, "threads-new");
+        vcx.update(|window, cx| assert!(c.read(cx).has_focus(window, cx)));
+        click(vcx, front);
+        assert!(on_pane(vcx), "{front}");
+        assert!(drawn(vcx, "new-thread"));
+    }
 
     // New thread again: just the focus back, on the draft.
     click(vcx, "threads-new");

@@ -230,6 +230,7 @@ impl TitleBar {
             };
             let mut el = div()
                 .id(SharedString::from(format!("title-tab-{id}")))
+                .debug_selector(move || format!("title-tab-{id}"))
                 .group(group.clone())
                 .relative()
                 .flex_none()
@@ -250,7 +251,9 @@ impl TitleBar {
                 el = el
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |e, _, cx| {
+                    .on_click(move |e, window, cx| {
+                        // The active tab too: the composer may have the keys.
+                        window.dispatch_action(Box::new(crate::actions::FocusPane), cx);
                         let k = k_click.clone();
                         store_update(cx, |s, cx| {
                             if e.click_count() >= 2 {

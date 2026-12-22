@@ -970,12 +970,13 @@ impl Sidebar {
                 }))
             })
             .when(renaming.is_none(), |d| {
-                d.on_click(move |_, _, cx| {
-                    // The thread in focus and shown already: nothing to
-                    // do (the host stats over it aside).
+                d.on_click(move |_, window, cx| {
+                    // The thread in focus and shown already: just the keys
+                    // back from the composer (the host stats over it aside).
                     let covered =
                         AppState::try_global(cx).is_some_and(|s| s.layout.read(cx).stats_open);
                     if focused && !covered {
+                        window.dispatch_action(Box::new(crate::actions::FocusPane), cx);
                         return;
                     }
                     if let Some(s) = AppState::try_store(cx) {

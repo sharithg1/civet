@@ -742,6 +742,12 @@ impl Render for RootView {
                     true
                 })
             }))
+            .on_action(cx.listener(|this, _: &FocusPane, window, cx| {
+                // One not mounted yet takes the focus as it mounts.
+                if let Some(h) = this.workspace.read(cx).focused_pane_handle(cx) {
+                    window.focus(&h, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &QuickAsk, _, cx| {
                 // The threads view's only: the classic sidebar has no Asks.
                 if this.blocked(cx) || !this.state.prefs.read(cx).get().threads_sidebar {
