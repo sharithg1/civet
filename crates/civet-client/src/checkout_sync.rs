@@ -428,7 +428,7 @@ pub async fn ignore_paths(checkout: &str, skip: &[String]) -> Res<Vec<String>> {
             .filter(|p| !p.is_empty())
             .map(|p| format!("/{}", escape_glob(p.trim_end_matches('/')))),
     );
-    out.extend(skip.iter().cloned());
+    out.extend(skips(skip).map(str::to_owned));
     let real = tokio::fs::canonicalize(root)
         .await
         .unwrap_or_else(|_| root.to_owned());
@@ -699,6 +699,40 @@ fn alternates(dirs: &[&Path]) -> String {
         .join(":")
 }
 
+/// The files there that git was told not to look at (`git update-index`), by
+/// flag: it reports no edits in them, and a stash passes over them.
+async fn overlooked(checkout: &str) -> Res<[(&'static str, Vec<String>); 2]> {
+    let list = git_out(checkout, &["ls-files", "-z", "-v"]).await?;
+    let there = |of: &dyn Fn(char) -> bool| -> Vec<String> {
+        list.split('\0')
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(tag, _)| tag.chars().all(of))
+            .map(|(_, path)| path)
+            // Outside a sparse checkout: nothing to lose.
+            .filter(|p| Path::new(checkout).join(p).symlink_metadata().is_ok())
+            .map(str::to_owned)
+            .collect()
+    };
+    Ok([
+        ("assume-unchanged", there(&|t| t.is_ascii_lowercase())),
+        ("skip-worktree", there(&|t| t.eq_ignore_ascii_case(&'s'))),
+    ])
+}
+
+/// Sets or clears a flag of files, in the real index or another one.
+async fn mark(checkout: &str, index: Option<&Path>, flag: &str, files: &[String]) -> Res<()> {
+    // A command line has a limit.
+    for files in files.chunks(500) {
+        let mut c = git(checkout);
+        if let Some(i) = index {
+            c.env("GIT_INDEX_FILE", i);
+        }
+        c.args(["update-index", flag, "--"]).args(files);
+        run(c, "git update-index", COMMAND).await?;
+    }
+    Ok(())
+}
+
 /// The checkout's files (tracked and untracked, not the ignored ones) as a
 /// git tree, its tree objects in `out`. Nothing is written to the repository:
 /// it isn't Civet's, and a sync of the user's may mirror even its `.git` and
@@ -723,6 +757,9 @@ async fn write_tree(checkout: &str, scratch: &Scratch, out: &Path) -> Res<String
             .await
             .map_err(scratch_error)?;
     }
+    for (flag, files) in overlooked(checkout).await? {
+        mark(checkout, Some(&index), &format!("--no-{flag}"), &files).await?;
+    }
     let mut add = git(checkout);
     add.env("GIT_INDEX_FILE", &index)
         .env("GIT_OBJECT_DIRECTORY", scratch.objects())
@@ -735,6 +772,9 @@ async fn write_tree(checkout: &str, scratch: &Scratch, out: &Path) -> Res<String
             "advice.addEmbeddedRepo=false",
             "-c",
             "core.looseCompression=0",
+            // Files outside a sparse checkout count too, if they are there.
+            "-c",
+            "core.sparseCheckout=false",
             "add",
             "--all",
             "--",
@@ -797,14 +837,27 @@ fn is_lfs_download(pointer: &str, file: &Path) -> bool {
 /// Whether a sync skips `path` (its simple patterns: a name anywhere, with
 /// `*`, or a path from the root).
 fn skipped(path: &str, skip: &[String]) -> bool {
-    skip.iter().any(|s| {
-        let s = s.trim_end_matches('/');
-        if s.trim_start_matches('/').contains('/') || s.starts_with('/') {
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    skips(skip).any(|s| {
+        // "build/" is only a directory.
+        let (s, path) = s.strip_suffix('/').map_or((s, path), |s| (s, dir));
+        if path.is_empty() {
+            false
+        } else if s.trim_start_matches('/').contains('/') || s.starts_with('/') {
             within(path, s.trim_start_matches('/'))
         } else {
             path.split('/').any(|part| wildcard(s, part))
         }
     })
+}
+
+/// The skips without exceptions ("!keep.txt"): what they name is left alone
+/// too. An exception could bring in a file git ignores, whose edits the check
+/// before a sync doesn't see.
+fn skips(skip: &[String]) -> impl Iterator<Item = &str> {
+    skip.iter()
+        .map(String::as_str)
+        .filter(|s| !s.starts_with('!'))
 }
 
 /// `*` matches any run of characters.
@@ -897,11 +950,42 @@ pub async fn unsynced(
 
 /// Stashes these files of the checkout, and only them.
 pub async fn stash(checkout: &str, files: &[String], message: &str) -> Res<()> {
+    let tracked = git_out(checkout, &["ls-files", "-z"]).await?;
+    let tracked: std::collections::HashSet<&str> = tracked.split('\0').collect();
+    // A deleted file that only a sync had put there: nothing to keep, and
+    // git doesn't know it.
+    let files: Vec<&str> = files
+        .iter()
+        .map(String::as_str)
+        .filter(|f| tracked.contains(f) || Path::new(checkout).join(f).symlink_metadata().is_ok())
+        .collect();
+    if files.is_empty() {
+        return Ok(());
+    }
     let scratch = Scratch::new()?;
     let list = scratch.0.join("paths");
     tokio::fs::write(&list, files.join("\0"))
         .await
         .map_err(scratch_error)?;
+    let mut flags = overlooked(checkout).await?;
+    for (_, marked) in &mut flags {
+        marked.retain(|f| files.contains(&f.as_str()));
+    }
+    let stashed = async {
+        for (flag, marked) in &flags {
+            mark(checkout, None, &format!("--no-{flag}"), marked).await?;
+        }
+        push_stash(checkout, &files, &list, message).await
+    }
+    .await;
+    // The flags stay as the user set them, also when that failed.
+    for (flag, marked) in &flags {
+        mark(checkout, None, &format!("--{flag}"), marked).await?;
+    }
+    stashed
+}
+
+async fn push_stash(checkout: &str, files: &[&str], list: &Path, message: &str) -> Res<()> {
     let from = format!("--pathspec-from-file={}", list.display());
     git_out(
         checkout,
@@ -917,7 +1001,26 @@ pub async fn stash(checkout: &str, files: &[String], message: &str) -> Res<()> {
         ],
     )
     .await?;
-    Ok(())
+    // The sync comes next: anything git passed over would be lost.
+    let status = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+    ];
+    let left = git_out(checkout, &status).await?;
+    let left = left
+        .split('\0')
+        .filter_map(|l| l.get(3..))
+        .find(|p| files.contains(p));
+    match left {
+        Some(p) => Err(CmdError::new(
+            "io",
+            format!("git stash left the edits in {p}, so nothing was synced"),
+        )),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

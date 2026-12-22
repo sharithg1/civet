@@ -21,8 +21,9 @@ the worktree or turning the threads view off.
 It makes the checkout a mirror of the worktree (`one-way-replica`): files that
 aren't in the worktree are deleted there, and edits made there are undone.
 Left alone: `.git`, submodules and other repositories and linked worktrees
-inside it, whatever git ignores there, and the project's Skip list. A thread's
-changes in a submodule therefore don't reach the UI.
+inside it, whatever git ignores there, and the project's Skip list (without
+exceptions: `!` patterns do nothing). A thread's changes in a submodule
+therefore don't reach the UI.
 
 Before a sync starts, Civet compares the checkout with what the last sync left
 in it (else with its commit). Anything else is your edit: it names the files

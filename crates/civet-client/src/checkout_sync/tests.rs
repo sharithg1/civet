@@ -245,6 +245,85 @@ async fn submodules_and_nested_repositories_are_left_alone() {
 }
 
 #[tokio::test]
+async fn edits_git_was_told_to_overlook_are_found_and_stashed() {
+    let (dir, trees) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let p = repo(dir.path()).await;
+    let [a, b] = ["src/a.txt", "b.txt"].map(|f| dir.path().join(f));
+    std::fs::write(&b, "two\n").unwrap();
+    std::fs::write(dir.path().join("gone.txt"), "three\n").unwrap();
+    git_out(&p, &["add", "-A"]).await.unwrap();
+    git_out(&p, &["commit", "-q", "-m", "two"]).await.unwrap();
+    for args in [
+        ["update-index", "--assume-unchanged", "src/a.txt"],
+        ["update-index", "--skip-worktree", "b.txt"],
+        ["update-index", "--skip-worktree", "gone.txt"],
+    ] {
+        git_out(&p, &args).await.unwrap();
+    }
+    std::fs::write(&a, "mine\n").unwrap();
+    std::fs::write(&b, "mine\n").unwrap();
+    // As in a sparse checkout: not there, so nothing to lose.
+    std::fs::remove_file(dir.path().join("gone.txt")).unwrap();
+    let flags = async || git_out(&p, &["ls-files", "-v"]).await.unwrap();
+    let before = flags().await;
+
+    let got = unsynced(&p, None, trees.path(), &[]).await.unwrap();
+    assert_eq!(
+        names(&got),
+        [("b.txt", "modified"), ("src/a.txt", "modified")]
+    );
+    assert_eq!(flags().await, before);
+
+    let paths: Vec<String> = got.into_iter().map(|f| f.path).collect();
+    stash(&p, &paths, "Civet").await.unwrap();
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "one\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "two\n");
+    assert_eq!(flags().await, before);
+    let saved = git_out(&p, &["show", "stash@{0}:src/a.txt"]).await.unwrap();
+    assert_eq!(saved, "mine\n");
+}
+
+#[tokio::test]
+async fn a_deleted_file_only_the_sync_knew_doesnt_break_the_stash() {
+    let (dir, trees) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let p = repo(dir.path()).await;
+    std::fs::write(dir.path().join("synced.txt"), "x\n").unwrap();
+    let left = snapshot(&p, trees.path()).await.unwrap();
+    std::fs::remove_file(dir.path().join("synced.txt")).unwrap();
+    let paths = async || -> Vec<String> {
+        let got = unsynced(&p, Some(&left), trees.path(), &[]).await.unwrap();
+        got.into_iter().map(|f| f.path).collect()
+    };
+    assert_eq!(paths().await, ["synced.txt"]);
+    // Nothing of it to keep.
+    stash(&p, &paths().await, "Civet").await.unwrap();
+    assert_eq!(git_out(&p, &["stash", "list"]).await.unwrap(), "");
+
+    std::fs::write(dir.path().join("src/a.txt"), "mine\n").unwrap();
+    assert_eq!(paths().await, ["src/a.txt", "synced.txt"]);
+    stash(&p, &paths().await, "Civet").await.unwrap();
+    let a = std::fs::read_to_string(dir.path().join("src/a.txt")).unwrap();
+    assert_eq!(a, "one\n");
+}
+
+#[tokio::test]
+async fn a_skip_has_no_exceptions() {
+    let (dir, trees) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let p = repo(dir.path()).await;
+    let skip = ["*.txt".to_owned(), "!a.txt".to_owned()];
+    std::fs::write(dir.path().join("src/a.txt"), "mine\n").unwrap();
+    // Left alone by the sync, so not at risk: both sides agree.
+    let ignored = ignore_paths(&p, &skip).await.unwrap();
+    assert!(ignored.contains(&"*.txt".to_owned()));
+    assert!(!ignored.contains(&"!a.txt".to_owned()), "{ignored:?}");
+    let got = unsynced(&p, None, trees.path(), &skip).await.unwrap();
+    assert_eq!(names(&got), []);
+    // "a/" is only a directory.
+    assert!(skipped("a/b", &["a/".to_owned()]));
+    assert!(!skipped("a", &["a/".to_owned()]));
+}
+
+#[tokio::test]
 async fn checking_writes_nothing_to_the_repository() {
     let (dir, trees) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let p = repo(dir.path()).await;
