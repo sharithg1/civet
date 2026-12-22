@@ -59,7 +59,8 @@ kit = { path = "kit" }   # relative to the directory holding .cargo/
 ```
 
 That applies to every repo under that directory (Boa too), so remove it when
-done. Land the change in kit first (its own CI and PR) and release it (kit's
+done. It does not reach Civet's worktrees (`~/.civet/worktrees/<repo>/`): put
+the same file, with an absolute `path`, in `~/.civet/worktrees/.cargo/`. Land the change in kit first (its own CI and PR) and release it (kit's
 README, "Releases"), then bump the `tag` here and run `cargo update -p kit`
 in a Civet PR.
 

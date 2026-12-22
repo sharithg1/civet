@@ -26,7 +26,7 @@ brief to a temp file (e.g. `"${TMPDIR:-/tmp}/civet-handoff-$$.md"`), in
 Markdown, with:
 
 - **First line**: a short imperative title, e.g. `# Fix the flaky ports test`
-  (it becomes the pane title and the branch name).
+  (it becomes the pane title).
 - **Goal**: what to do and why, in a few sentences.
 - **Context**: what you already know: relevant files (repo-relative paths,
   functions, line numbers), error messages, commands that reproduce the
@@ -46,7 +46,7 @@ civet handoff --agent <claude|codex> --prompt-file "<brief file>"
 - `--agent`: `claude` if you are Claude Code, `codex` if you are Codex,
   unless the user asked for the other one.
 - Optional: `--title "<pane title>"` (default: the brief's first line),
-  `--branch <name>` (default: a slug of the title, `-2`, `-3`… if taken),
+  `--branch <name>` (default: a random two-word name, `brisk-otter`),
   `--base <rev>` (default: this worktree's `HEAD`),
   `--carry-changes` (copy this worktree's uncommitted changes, including
   untracked files, into the new one; only when the user asks for it or the
@@ -66,8 +66,8 @@ sandbox.
 On success it prints JSON like:
 
 ```json
-{"repo":"…","worktree":"/path/to/repo-worktrees/fix-the-flaky-ports-test",
- "branch":"fix-the-flaky-ports-test","base":"3f2c…","pane":12,
+{"repo":"…","worktree":"/home/me/.civet/worktrees/repo/brisk-otter",
+ "branch":"brisk-otter","base":"3f2c…","pane":12,
  "title":"Fix the flaky ports test","agent":"claude","carriedChanges":false,
  "setupPane":13,"port":41010,"copied":[".env"],"warnings":[]}
 ```

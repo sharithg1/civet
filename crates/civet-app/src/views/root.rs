@@ -713,7 +713,7 @@ impl Render for RootView {
             .on_action(cx.listener(|this, _: &NewWorktree, _, cx| {
                 this.option(cx, |this, cx| {
                     // The threads view's "New thread" (its project filter,
-                    // folder projects as an agent tab): one target for
+                    // a filtered folder as an agent tab): one target for
                     // the button and the shortcut.
                     if this.state.prefs.read(cx).get().threads_sidebar {
                         let target = this.sidebar_view().read(cx).new_thread_target(cx);

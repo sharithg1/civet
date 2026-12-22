@@ -74,7 +74,7 @@ enum Cmd {
         /// Pane title (default: the prompt's first line).
         #[arg(long)]
         title: Option<String>,
-        /// Branch (default: a slug of the title, suffixed -2, -3… if taken).
+        /// Branch (default: a random two-word name).
         #[arg(long)]
         branch: Option<String>,
         /// Rev to branch from (default: HEAD of the current worktree).

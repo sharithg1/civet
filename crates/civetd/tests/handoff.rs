@@ -119,7 +119,9 @@ async fn handoff_creates_worktree_and_pane() {
     let mut args = vec!["--prompt", prompt, "--from", &repo_s, "--carry-changes"];
     args.extend(fake);
     let v = json(&handoff(state.path(), true, &args).await);
-    assert_eq!(v["branch"], "fix-the-flaky-test");
+    // A generated two-word name, not the title's text.
+    let first = v["branch"].as_str().unwrap().to_owned();
+    assert_eq!(first.split('-').count(), 2, "{first}");
     assert_eq!(v["title"], "Fix the flaky test");
     assert_eq!(v["base"], head.as_str());
     assert_eq!(v["agent"], "claude");
@@ -127,9 +129,10 @@ async fn handoff_creates_worktree_and_pane() {
     let wt = PathBuf::from(v["worktree"].as_str().unwrap());
     assert_eq!(
         wt,
-        repo.parent()
+        std::fs::canonicalize(state.path())
             .unwrap()
-            .join("proj-worktrees/fix-the-flaky-test")
+            .join("worktrees/proj")
+            .join(&first)
     );
     assert_eq!(
         std::fs::read_to_string(wt.join("README")).unwrap(),
@@ -152,24 +155,17 @@ async fn handoff_creates_worktree_and_pane() {
     assert_eq!(info.worktree.unwrap().0, wt.display().to_string());
     assert_eq!(daemon.sessions().list_repos().await.unwrap().len(), 1);
 
-    // Same title again: the branch gets a suffix; the repo is reused.
+    // Same title again: another name; the repo is reused.
     let mut args = vec!["--prompt", prompt, "--from", &repo_s, "--agent", "codex"];
     args.extend(fake);
     let v = json(&handoff(state.path(), true, &args).await);
-    assert_eq!(v["branch"], "fix-the-flaky-test-2");
+    assert_ne!(v["branch"], first.as_str());
     assert_eq!(v["agent"], "codex");
     assert_eq!(v["carriedChanges"], false);
     assert_eq!(daemon.sessions().list_repos().await.unwrap().len(), 1);
 
-    // An explicit branch that exists is an error, not a suffix.
-    let mut args = vec![
-        "--prompt",
-        "x",
-        "--from",
-        &repo_s,
-        "--branch",
-        "fix-the-flaky-test",
-    ];
+    // An explicit branch that exists is an error, not another name.
+    let mut args = vec!["--prompt", "x", "--from", &repo_s, "--branch", &first];
     args.extend(fake);
     let out = handoff(state.path(), true, &args).await;
     assert!(!out.status.success());

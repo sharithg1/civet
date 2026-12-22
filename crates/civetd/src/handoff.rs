@@ -9,8 +9,8 @@
 //! Steps: find the repo and HEAD of `--from` (default: the current
 //! directory) with git; connect to `<state>/civetd.sock` (key from
 //! `daemon.json`; never starts a daemon); register the repo if needed;
-//! `CreateWorktree` on a new branch from HEAD (a slug of the title by
-//! default, `-2`, `-3`… on collision); optionally apply the uncommitted
+//! `CreateWorktree` on a new branch from HEAD (a random two-word name by
+//! default, another on collision); optionally apply the uncommitted
 //! changes; `SetupWorktree` (the repo's worktree template: copied files,
 //! `CIVET_PORT`, the setup script in its own pane); `SpawnPane` running
 //! `<agent> <prompt>` there, at the size of the pane the handoff runs in (the template's agent command and prompt unless
@@ -38,12 +38,10 @@ pub const SKILL_NAME: &str = "civet-handoff";
 
 /// Agents `--agent` accepts without an explicit command.
 const AGENTS: &[&str] = &["claude", "codex"];
-/// Longest generated branch slug.
-const MAX_SLUG: usize = 48;
 /// Longest generated pane title.
 const MAX_TITLE: usize = 60;
-/// Branch suffixes tried when the generated name is taken.
-const MAX_SUFFIX: u32 = 50;
+/// Generated names tried while they are taken.
+const MAX_NAMES: u32 = 50;
 /// Initial size of the new panes when the source pane's size is unknown
 /// (see [`initial_size`]).
 const PANE_SIZE: TermSize = TermSize::new(120, 36);
@@ -198,7 +196,7 @@ async fn run(
 ) -> anyhow::Result<Handoff> {
     let size = initial_size(session).await;
     let repo = find_or_add_repo(session, src).await?;
-    let wt = create_worktree(session, &repo, opts.branch.as_deref(), title, base).await?;
+    let wt = create_worktree(session, &repo, opts.branch.as_deref(), base).await?;
     let branch = wt.branch.clone().unwrap_or_default();
 
     let carried = match &patch {
@@ -231,22 +229,26 @@ async fn run(
         false => (None, None),
     };
     let template = setup.as_ref().map(|s| &s.template);
-    let (mut argv, agent) = agent_argv(
+    let (argv, agent) = agent_argv(
         &opts.command,
         agent,
         template.and_then(|t| t.agent.as_deref()),
     )?;
-    argv.push(with_prompt_prefix(
-        template.and_then(|t| t.prompt.as_deref()),
-        prompt,
-    ));
+    let prompt = with_prompt_prefix(template.and_then(|t| t.prompt.as_deref()), prompt);
     let (program, args) = argv.split_first().expect("non-empty");
+    let mut command = CommandSpec::new(program.clone(), args.iter().cloned());
+    if opts.command.is_empty() {
+        command.push_prompt(prompt);
+    } else {
+        // A command given after `--` is run as it is, the prompt last.
+        command.args.push(prompt);
+    }
     let pane = spawn(
         session,
         SpawnPaneRequest {
             worktree: Some(wt.id.clone()),
             cwd: None,
-            command: Some(CommandSpec::new(program.clone(), args.iter().cloned())),
+            command: Some(command),
             env: Vec::new(),
             size,
             title: Some(title.to_owned()),
@@ -484,23 +486,17 @@ async fn find_or_add_repo(
     }
 }
 
-/// `CreateWorktree` on `branch`, or on a slug of `title` with a numeric
-/// suffix until one is free.
+/// `CreateWorktree` on `branch`, or on generated names
+/// ([`civet_proto::worktree_name`]) until one is free.
 async fn create_worktree(
     session: &ClientSession,
     repo: &RepoInfo,
     branch: Option<&str>,
-    title: &str,
     base: &str,
 ) -> anyhow::Result<WorktreeInfo> {
     let explicit = branch.map(str::trim).filter(|b| !b.is_empty());
-    let stem = explicit.map(str::to_owned).unwrap_or_else(|| slug(title));
-    for n in 1..=MAX_SUFFIX {
-        let branch = if n == 1 {
-            stem.clone()
-        } else {
-            format!("{stem}-{n}")
-        };
+    for _ in 0..MAX_NAMES {
+        let branch = explicit.map_or_else(civet_proto::worktree_name, str::to_owned);
         let req = Request::CreateWorktree {
             repo: repo.id.clone(),
             branch: branch.clone(),
@@ -516,7 +512,7 @@ async fn create_worktree(
             }
         }
     }
-    bail!("no free branch name {stem}, {stem}-2 … {stem}-{MAX_SUFFIX}; pass --branch")
+    bail!("no free branch name in {MAX_NAMES} tries; pass --branch")
 }
 
 /// Size of the new panes: that of the pane the handoff runs in
@@ -658,34 +654,6 @@ async fn git_bytes(dir: &Path, args: &[&str], ok: &[i32]) -> anyhow::Result<Vec<
     Ok(out.stdout)
 }
 
-/// Branch name from a title: lowercase ASCII words joined by `-`, at most
-/// [`MAX_SLUG`] characters, `handoff` if nothing is left.
-pub fn slug(title: &str) -> String {
-    let mut out = String::new();
-    for word in title
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-    {
-        let word = word.to_ascii_lowercase();
-        let sep = usize::from(!out.is_empty());
-        if out.len() + sep + word.len() > MAX_SLUG {
-            if out.is_empty() {
-                out = word[..MAX_SLUG].to_owned();
-            }
-            break;
-        }
-        if sep == 1 {
-            out.push('-');
-        }
-        out.push_str(&word);
-    }
-    if out.is_empty() {
-        "handoff".to_owned()
-    } else {
-        out
-    }
-}
-
 /// Title from a prompt: its first non-empty line without Markdown heading
 /// marks, at most [`MAX_TITLE`] characters.
 pub fn default_title(prompt: &str) -> String {
@@ -749,19 +717,6 @@ pub fn install_skills(targets: &[SkillTarget]) -> anyhow::Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn slugs() {
-        assert_eq!(
-            slug("Fix the flaky `ports` test!"),
-            "fix-the-flaky-ports-test"
-        );
-        assert_eq!(slug("Bump tokio → 1.54"), "bump-tokio-1-54");
-        assert_eq!(slug("日本語"), "handoff");
-        let long = slug(&"word ".repeat(30));
-        assert!(long.len() <= MAX_SLUG && !long.ends_with('-'), "{long}");
-        assert_eq!(slug(&"x".repeat(80)).len(), MAX_SLUG);
-    }
 
     #[test]
     fn titles() {

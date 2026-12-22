@@ -603,6 +603,33 @@ fn make_repo(root: &Path) -> PathBuf {
     repo
 }
 
+/// Two projects with one name don't share a worktree directory: the same
+/// branch works in both.
+#[tokio::test(flavor = "multi_thread")]
+async fn same_named_repos_keep_their_worktrees_apart() {
+    let f = fixture();
+    let mut paths = Vec::new();
+    for parent in ["one", "two"] {
+        let parent = f.root.join(parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        let dir = make_repo(&parent);
+        let repo = f.mgr.add_repo(&dir.to_string_lossy()).await.unwrap();
+        let wt = f
+            .mgr
+            .create_worktree(&repo.id, "feat", None, None)
+            .await
+            .unwrap();
+        paths.push(wt.path);
+    }
+    let base = f.root.join("state/worktrees");
+    assert_eq!(paths[0], base.join("proj/feat").to_string_lossy());
+    assert!(
+        paths[1].starts_with(&*base.join("proj-").to_string_lossy()),
+        "{}",
+        paths[1]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn repos_and_worktrees() {
     let f = fixture();
@@ -645,7 +672,7 @@ async fn repos_and_worktrees() {
         .create_worktree(&repo.id, "feat/x", None, None)
         .await
         .unwrap();
-    let expected = f.root.join("proj-worktrees").join("feat-x");
+    let expected = f.root.join("state/worktrees/proj/feat-x");
     assert_eq!(wt.path, expected.to_string_lossy());
     assert_eq!(wt.id, WorktreeId(wt.path.clone()));
     assert_eq!(wt.branch.as_deref(), Some("feat/x"));
@@ -1560,7 +1587,8 @@ async fn launch_agent_in_new_worktree() {
     assert_eq!(pane.title, "agent/one");
     assert_eq!(pane.agent.as_deref(), Some("fake"));
     let text = wait_screen(&f.mgr, pane.id, "fake agent args=--yolo").await;
-    let joined = text.join("\n");
+    // The path can wrap.
+    let joined = text.join("");
     assert!(joined.contains(&format!("wt={}", wt.path)), "{joined}");
     // Output may first flip it to Running heuristically; the hook then takes over.
     next_event(&mut events, |e| {

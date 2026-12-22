@@ -705,6 +705,60 @@ fn new_thread_targets_the_filtered_project_and_never_swaps_a_folder(cx: &mut Tes
     assert_eq!(target(vcx), None);
 }
 
+#[gpui::test]
+fn new_thread_under_all_projects_skips_a_selected_folder(cx: &mut TestAppContext) {
+    for kind in [RepoKind::Folder, RepoKind::Workspace] {
+        let state = seeded(cx, true);
+        state.store.update(cx, |s, cx| {
+            s.repos.get_mut("h").unwrap().insert(0, repo("f", kind));
+            s.worktrees
+                .insert(wt_key("h", "f"), vec![wt("froot", "f", true)]);
+            s.active = Some(crate::models::layout::WorktreeRef {
+                host_id: "h".into(),
+                worktree: "froot".into(),
+            });
+            cx.notify();
+        });
+        let (view, vcx) = open(cx);
+        let target =
+            |vcx: &mut VisualTestContext| vcx.update(|_, cx| view.read(cx).new_thread_target(cx));
+        let composer = |r: &str| {
+            Some(NewThread::Worktree(NewWorktreeRequest {
+                host_id: "h".into(),
+                repo: Some(r.into()),
+            }))
+        };
+        // No thread started yet: the host's first git project.
+        assert_eq!(target(vcx), composer("r"));
+        // The last thread's project.
+        vcx.update(|_, cx| {
+            state.prefs.update(cx, |p, cx| {
+                p.update(cx, |v| {
+                    v.last_thread_project = Some(crate::models::prefs::ThreadProject {
+                        host_id: "h".into(),
+                        repo: "s".into(),
+                    })
+                })
+            })
+        });
+        assert_eq!(target(vcx), composer("s"));
+        // No git project at all: an agent tab in the folder.
+        vcx.update(|_, cx| {
+            state.store.update(cx, |s, cx| {
+                s.repos.get_mut("h").unwrap().retain(|r| r.repo.id.0 == "f");
+                cx.notify();
+            })
+        });
+        assert_eq!(
+            target(vcx),
+            Some(NewThread::AgentTab {
+                host_id: "h".into(),
+                worktree: "froot".into(),
+            })
+        );
+    }
+}
+
 // ── Asks ────────────────────────────────────────────────────────────────
 
 /// Makes thread `pane` an Ask, as the Quick Ask or its menu would.

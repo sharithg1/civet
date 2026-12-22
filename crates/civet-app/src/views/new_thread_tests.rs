@@ -92,23 +92,19 @@ fn helpers_title_and_branch() {
     assert_eq!(thread_title("   ", "fallback"), "fallback");
     assert!(thread_title(&"x".repeat(90), "b").ends_with('…'));
 
-    let taken: HashSet<String> = ["new-thread".to_owned(), "fix-it".to_owned()].into();
-    // A blank task still makes a branch: never the main checkout.
+    let taken: HashSet<String> = ["brisk-otter".to_owned()].into();
+    // The generated name, past taken ones, also for a blank field: never
+    // the main checkout. Typed wins.
     assert_eq!(
-        new_branch("", "", None, &HashSet::new()),
-        ("new-thread".into(), true)
+        new_branch(None, "calm-fox", &taken),
+        ("calm-fox".into(), true)
     );
     assert_eq!(
-        new_branch("", "", Some("  "), &taken),
-        ("new-thread-2".into(), true)
-    );
-    // From the task, past taken names; typed wins.
-    assert_eq!(
-        new_branch("Fix it", "", None, &taken),
-        ("fix-it-2".into(), true)
+        new_branch(Some("  "), "brisk-otter", &taken),
+        ("brisk-otter-2".into(), true)
     );
     assert_eq!(
-        new_branch("Fix it", "", Some("mine"), &taken),
+        new_branch(Some(" mine "), "calm-fox", &taken),
         ("mine".into(), false)
     );
 }
@@ -229,10 +225,17 @@ fn new_thread_fills_the_work_area_and_keeps_its_draft(cx: &mut TestAppContext) {
         assert_eq!(c.base(cx), "develop");
     });
 
-    // The task field has the focus; the task names the branch.
+    // The task field has the focus; the task doesn't name the branch.
+    let auto = vcx.update(|_, cx| c.read(cx).auto_name().to_owned());
     vcx.simulate_input("Fix the login bug");
     draw(vcx);
-    vcx.update(|_, cx| assert_eq!(c.read(cx).branch(cx), ("fix-the-login-bug".into(), true)));
+    vcx.update(|_, cx| {
+        assert_eq!(
+            c.read(cx).prompt_input().read(cx).value(),
+            "Fix the login bug"
+        );
+        assert_eq!(c.read(cx).branch(cx), (auto, true));
+    });
     assert!(drawn(vcx, "nt-hint"));
 
     // A thread card: the composer goes, the workspace is back.
@@ -306,7 +309,7 @@ fn the_destination_is_explicit(cx: &mut TestAppContext) {
     vcx.update(|_, cx| {
         let c = c.read(cx);
         assert_eq!(c.destination(), Destination::NewWorktree);
-        assert_eq!(c.branch(cx), ("new-thread".into(), true));
+        assert_eq!(c.branch(cx), (c.auto_name().to_owned(), true));
         assert_eq!(c.blocker(cx), None);
     });
     assert!(!drawn(vcx, "nt-existing"));
@@ -405,6 +408,7 @@ fn a_failed_start_offers_retry_and_back(cx: &mut TestAppContext) {
     let (root, vcx) = open_root(cx);
     click(vcx, "threads-new");
     let c = composer(&root, vcx);
+    let auto = vcx.update(|_, cx| c.read(cx).auto_name().to_owned());
     vcx.simulate_input("Do a thing");
     // Save as default, with another base.
     click(vcx, "nt-config");
@@ -442,7 +446,7 @@ fn a_failed_start_offers_retry_and_back(cx: &mut TestAppContext) {
         );
         let pending = state.layout.read(cx).pending_thread.clone().unwrap();
         assert!(pending.failed);
-        assert_eq!(pending.branch, "do-a-thing");
+        assert_eq!(pending.branch, auto);
         // Saved before it started.
         let prefs = state.prefs.read(cx).get();
         assert_eq!(
@@ -690,6 +694,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
     });
     draw(vcx);
     let c = composer(&root, vcx);
+    let auto = vcx.update(|_, cx| c.read(cx).auto_name().to_owned());
     vcx.simulate_input("Add the widget");
     draw(vcx);
     click(vcx, "nt-config");
@@ -709,7 +714,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
         let w = s
             .worktrees_of("local")
             .into_iter()
-            .find(|w| w.branch.as_deref() == Some("add-the-widget"))
+            .find(|w| w.branch.as_deref() == Some(auto.as_str()))
             .expect("the worktree")
             .id
             .0
@@ -726,6 +731,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
     assert!(drawn(vcx, "workspace"));
     assert!(!drawn(vcx, "new-thread"));
     assert_eq!(prompt_text(&c, vcx), "");
+    vcx.update(|_, cx| assert_ne!(c.read(cx).branch(cx).0, auto));
 
     // The store's stages, reusing that worktree with one command.
     let seen: Rc<RefCell<Vec<(CreateStage, StageState)>>> = Rc::default();
@@ -763,10 +769,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
         *seen.borrow(),
         vec![
             (CreateStage::Workspace, StageState::Running),
-            (
-                CreateStage::Workspace,
-                StageState::Done(Some("add-the-widget".into()))
-            ),
+            (CreateStage::Workspace, StageState::Done(Some(auto.clone()))),
             (CreateStage::Step(0), StageState::Running),
             (CreateStage::Step(0), StageState::Done(None)),
         ]
@@ -843,6 +846,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
         })
     });
     draw(vcx);
+    let auto = vcx.update(|_, cx| c.read(cx).branch(cx).0);
     vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
     wait_for(vcx, "the thread with an image", |cx| {
         cx.update(|_, cx| {
@@ -868,7 +872,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
         let w = s
             .worktrees_of("local")
             .into_iter()
-            .find(|w| w.branch.as_deref() == Some("describe-the-image"))
+            .find(|w| w.branch.as_deref() == Some(auto.as_str()))
             .expect("its worktree")
             .id
             .0

@@ -500,7 +500,7 @@ impl Store {
             return Task::ready(Err(err("invalid", "No agent command configured")));
         };
         parsed.command.args = ask_args(&parsed.command.program, &parsed.command.args);
-        parsed.command.args.push(prompt.clone());
+        parsed.command.push_prompt(prompt.clone());
         let req = SpawnPaneRequest {
             worktree: Some(wt.id.clone()),
             cwd: Some(wt.path.clone()),
@@ -618,7 +618,7 @@ impl Store {
                         )));
                     };
                     if Some(i) == first_agent && !prompt.is_empty() {
-                        spec.command.args.push(prompt.clone());
+                        spec.command.push_prompt(prompt.clone());
                     }
                     Some(spec)
                 }

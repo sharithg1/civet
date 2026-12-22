@@ -648,6 +648,12 @@ pub(crate) fn repo_id_for(common_dir: &Path) -> String {
     hex::encode(&digest[..8])
 }
 
+/// The first 3 bytes of `s`'s SHA-256, in hex.
+pub(crate) fn short_hash(s: &str) -> String {
+    let d = Sha256::digest(s.as_bytes());
+    format!("{:02x}{:02x}{:02x}", d[0], d[1], d[2])
+}
+
 /// Directory name for a branch in the default worktree layout.
 pub(crate) fn branch_dir_name(branch: &str) -> String {
     branch.replace('/', "-")
