@@ -51,8 +51,11 @@ actions!(
         ToggleRightPanel,
         /// ⌥N: New worktree in the active project.
         NewWorktree,
-        /// ⇧⌘N (threads view): the Quick Ask prompt, a read-only agent
-        /// asked about the current project.
+        /// The keys to the pane in front (its thread or tab was clicked while
+        /// the composer had them). Not bound to a key.
+        FocusPane,
+        /// ⇧⌘N (threads view): the new-thread composer on Ask, a question
+        /// about the current project for a read-only agent.
         QuickAsk,
         /// ⌥T: a terminal tab (connected only).
         OptionTerminal,

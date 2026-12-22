@@ -6,7 +6,6 @@ use civet_client::events::{HostState, RepoKind};
 use civet_proto::{AgentStatus, PaneId, WorktreeId};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 
-use super::threads::NewThread;
 use super::*;
 use crate::app_state::AppState;
 use crate::logic::project_picker::ChoiceKind;
@@ -644,7 +643,7 @@ fn the_thread_menu_fits_the_thread() {
 }
 
 #[gpui::test]
-fn new_thread_targets_the_filtered_project_and_never_swaps_a_folder(cx: &mut TestAppContext) {
+fn new_thread_targets_the_filtered_project_folders_and_offline_hosts_too(cx: &mut TestAppContext) {
     let state = seeded(cx, true);
     state.store.update(cx, |s, cx| {
         s.repos
@@ -665,10 +664,10 @@ fn new_thread_targets_the_filtered_project_and_never_swaps_a_folder(cx: &mut Tes
     // No filter: the selected worktree's project.
     assert_eq!(
         target(vcx),
-        Some(NewThread::Worktree(NewWorktreeRequest {
+        Some(NewWorktreeRequest {
             host_id: "h".into(),
             repo: Some("r".into()),
-        }))
+        })
     );
     // The filtered project, not the selection's.
     vcx.update(|_, cx| {
@@ -678,12 +677,12 @@ fn new_thread_targets_the_filtered_project_and_never_swaps_a_folder(cx: &mut Tes
     });
     assert_eq!(
         target(vcx),
-        Some(NewThread::Worktree(NewWorktreeRequest {
+        Some(NewWorktreeRequest {
             host_id: "h".into(),
             repo: Some("s".into()),
-        }))
+        })
     );
-    // A folder project has no worktrees to add: an agent tab in its root.
+    // A folder project: the composer too, never another project.
     vcx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.set_thread_filter(Some(("h".into(), "f".into())), cx)
@@ -691,22 +690,22 @@ fn new_thread_targets_the_filtered_project_and_never_swaps_a_folder(cx: &mut Tes
     });
     assert_eq!(
         target(vcx),
-        Some(NewThread::AgentTab {
+        Some(NewWorktreeRequest {
             host_id: "h".into(),
-            worktree: "froot".into(),
+            repo: Some("f".into()),
         })
     );
-    // Offline: nothing to start.
+    // Offline: still offered, the composer reconnects first.
     vcx.update(|_, cx| {
         state.store.update(cx, |s, cx| {
             s.on_host_state(host_event(HostState::Disconnected), cx)
         })
     });
-    assert_eq!(target(vcx), None);
+    assert_eq!(target(vcx).and_then(|t| t.repo).as_deref(), Some("f"));
 }
 
 #[gpui::test]
-fn new_thread_under_all_projects_skips_a_selected_folder(cx: &mut TestAppContext) {
+fn new_thread_under_all_projects_composes_for_a_selected_folder(cx: &mut TestAppContext) {
     for kind in [RepoKind::Folder, RepoKind::Workspace] {
         let state = seeded(cx, true);
         state.store.update(cx, |s, cx| {
@@ -720,40 +719,12 @@ fn new_thread_under_all_projects_skips_a_selected_folder(cx: &mut TestAppContext
             cx.notify();
         });
         let (view, vcx) = open(cx);
-        let target =
-            |vcx: &mut VisualTestContext| vcx.update(|_, cx| view.read(cx).new_thread_target(cx));
-        let composer = |r: &str| {
-            Some(NewThread::Worktree(NewWorktreeRequest {
-                host_id: "h".into(),
-                repo: Some(r.into()),
-            }))
-        };
-        // No thread started yet: the host's first git project.
-        assert_eq!(target(vcx), composer("r"));
-        // The last thread's project.
-        vcx.update(|_, cx| {
-            state.prefs.update(cx, |p, cx| {
-                p.update(cx, |v| {
-                    v.last_thread_project = Some(crate::models::prefs::ThreadProject {
-                        host_id: "h".into(),
-                        repo: "s".into(),
-                    })
-                })
-            })
-        });
-        assert_eq!(target(vcx), composer("s"));
-        // No git project at all: an agent tab in the folder.
-        vcx.update(|_, cx| {
-            state.store.update(cx, |s, cx| {
-                s.repos.get_mut("h").unwrap().retain(|r| r.repo.id.0 == "f");
-                cx.notify();
-            })
-        });
+        // The composer runs in its root: no other project is swapped in.
         assert_eq!(
-            target(vcx),
-            Some(NewThread::AgentTab {
+            vcx.update(|_, cx| view.read(cx).new_thread_target(cx)),
+            Some(NewWorktreeRequest {
                 host_id: "h".into(),
-                worktree: "froot".into(),
+                repo: Some("f".into()),
             })
         );
     }
@@ -761,7 +732,7 @@ fn new_thread_under_all_projects_skips_a_selected_folder(cx: &mut TestAppContext
 
 // ── Asks ────────────────────────────────────────────────────────────────
 
-/// Makes thread `pane` an Ask, as the Quick Ask or its menu would.
+/// Makes thread `pane` an Ask, as the composer or its menu would.
 fn mark_ask(state: &AppState, cx: &mut VisualTestContext, pane: u64) {
     let k = key(state, cx, pane);
     cx.update(|_, cx| {
@@ -943,74 +914,6 @@ fn thread_kinds_persist_and_go_with_their_panes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn quick_ask_opens_on_the_current_project_and_esc_closes_it(cx: &mut TestAppContext) {
-    let state = seeded(cx, true);
-    state.store.update(cx, |s, cx| {
-        s.active = Some(crate::models::layout::WorktreeRef {
-            host_id: "h".into(),
-            worktree: "smain".into(),
-        });
-        cx.notify();
-    });
-    let (view, vcx) = open(cx);
-    assert!(!drawn(vcx, "quick-ask"));
-    let opened = vcx.update(|window, cx| view.update(cx, |v, cx| v.open_quick_ask(window, cx)));
-    assert!(opened);
-    draw(vcx);
-    assert!(drawn(vcx, "quick-ask-input"));
-    // On top of the list.
-    assert!(top(vcx, "quick-ask") < top(vcx, "thread:h:2"));
-    vcx.update(|_, cx| {
-        let q = view.read(cx).quick_ask().expect("open");
-        assert_eq!((q.host_id.as_str(), q.repo.as_str()), ("h", "s"));
-    });
-    // The project filter wins over the current pane.
-    vcx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.set_thread_filter(Some(("h".into(), "r".into())), cx);
-            v.open_quick_ask(window, cx);
-        })
-    });
-    vcx.update(|_, cx| assert_eq!(view.read(cx).quick_ask().unwrap().repo, "r"));
-    draw(vcx);
-    assert!(drawn(vcx, "quick-ask-input"));
-    // ↩ on an empty question does nothing; Esc closes.
-    vcx.simulate_keystrokes("enter");
-    draw(vcx);
-    assert!(drawn(vcx, "quick-ask"));
-    vcx.simulate_keystrokes("escape");
-    draw(vcx);
-    assert!(!drawn(vcx, "quick-ask"));
-    let _ = state;
-}
-
-#[gpui::test]
-fn a_failed_quick_ask_keeps_its_question(cx: &mut TestAppContext) {
-    // The client never connects: the spawn fails.
-    cx.executor().allow_parking();
-    let state = seeded(cx, true);
-    let (view, vcx) = open(cx);
-    vcx.update(|window, cx| view.update(cx, |v, cx| v.open_quick_ask(window, cx)));
-    draw(vcx);
-    vcx.simulate_input("Where is the reconnect logic?");
-    vcx.simulate_keystrokes("enter");
-    for _ in 0..50 {
-        draw(vcx);
-        if drawn(vcx, "quick-ask-error") {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(drawn(vcx, "quick-ask-error"));
-    vcx.update(|_, cx| {
-        let q = view.read(cx).quick_ask().expect("still open");
-        assert!(!q.starting);
-        assert_eq!(q.input.read(cx).value(), "Where is the reconnect logic?");
-        assert!(state.prefs.read(cx).get().thread_kinds.is_empty());
-    });
-}
-
-#[gpui::test]
 fn a_started_ask_is_listed_as_an_ask_and_shown(cx: &mut TestAppContext) {
     let state = seeded(cx, true);
     let (_view, vcx) = open(cx);
@@ -1019,12 +922,25 @@ fn a_started_ask_is_listed_as_an_ask_and_shown(cx: &mut TestAppContext) {
         state.store.update(cx, |s, cx| {
             let mut p = agent(7, "smain", AgentStatus::Running, 0).info;
             p.title = "How does sync work?".into();
-            s.adopt_ask("h", "smain", p, cx)
+            s.adopt_ask("h", "smain", p, true, cx)
         })
     });
     draw(vcx);
     assert_eq!(kind(&state, vcx, 7), ThreadKind::Ask);
     assert!(drawn(vcx, "thread:h:7:ask"));
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        assert_eq!(s.focused_pane(), Some(("h".to_owned(), PaneId(7))));
+    });
+    // Hidden meanwhile: listed, but the tab in front stays.
+    vcx.update(|_, cx| {
+        state.store.update(cx, |s, cx| {
+            let p = agent(8, "smain", AgentStatus::Running, 0).info;
+            s.adopt_ask("h", "smain", p, false, cx)
+        })
+    });
+    draw(vcx);
+    assert!(drawn(vcx, "thread:h:8:ask"));
     vcx.update(|_, cx| {
         let s = state.store.read(cx);
         assert_eq!(s.focused_pane(), Some(("h".to_owned(), PaneId(7))));

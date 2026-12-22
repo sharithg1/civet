@@ -1,8 +1,8 @@
-//! The threads view's new-thread composer: it fills the work area in place
-//! of the workspace (the right panel hidden), keeps its draft while away,
-//! never lands in the main checkout unless picked, edits the launch
-//! configuration, saves project defaults, and shows a failed start with
-//! Retry / Back; one live run creates a worktree through it against the
+//! The threads view's new-thread composer: docked under the workspace, which
+//! stays usable, it keeps its draft while away, says in a sentence what will
+//! run where, never lands in the original checkout unless picked, edits the
+//! options, saves project defaults, asks questions, and shows a failed start
+//! with Retry / Back; one live run creates a worktree through it against the
 //! in-process daemon and checks the store's progress stages.
 
 use std::cell::{Cell, RefCell};
@@ -21,8 +21,8 @@ use gpui::{
 
 use super::RootView;
 use super::new_thread::{
-    Destination, NewThreadView, RowKey, host_switch_note, launch_steps, launch_summary, new_branch,
-    split_steps, thread_title,
+    Destination, NewThreadView, RowKey, launch_steps, name_list, new_branch, project_options,
+    sentence_verb, split_steps, thread_title,
 };
 use crate::app_state::AppState;
 use crate::client::Client;
@@ -79,8 +79,18 @@ fn helpers_split_and_join_the_steps() {
         ]
     );
     assert_eq!(launch_steps(StepKind::Terminal, "", &cmds).len(), 1);
-    assert_eq!(launch_summary(StepKind::Agent, &cmds), "Claude + 1 command");
-    assert_eq!(launch_summary(StepKind::Terminal, &[]), "Terminal");
+}
+
+#[test]
+fn helpers_say_what_runs_where() {
+    assert_eq!(sentence_verb(false, StepKind::Agent, true), "works on");
+    assert_eq!(sentence_verb(false, StepKind::Codex, false), "works in");
+    assert_eq!(sentence_verb(false, StepKind::Terminal, true), "opens in");
+    assert_eq!(sentence_verb(true, StepKind::Agent, true), "reads");
+    let v = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(name_list(&v(&[])), "");
+    assert_eq!(name_list(&v(&["a"])), "a");
+    assert_eq!(name_list(&v(&["a", "b", "c"])), "a, b and c");
 }
 
 #[test]
@@ -187,7 +197,7 @@ fn prompt_text(c: &Entity<NewThreadView>, vcx: &mut VisualTestContext) -> String
 }
 
 #[gpui::test]
-fn new_thread_fills_the_work_area_and_keeps_its_draft(cx: &mut TestAppContext) {
+fn new_thread_docks_under_the_workspace_and_keeps_its_draft(cx: &mut TestAppContext) {
     // Selecting a worktree asks the (never connected) client for its files.
     cx.executor().allow_parking();
     let state = seeded(cx);
@@ -207,15 +217,13 @@ fn new_thread_fills_the_work_area_and_keeps_its_draft(cx: &mut TestAppContext) {
         assert_eq!(state.layout.read(cx).new_worktree, None, "no dialog");
     });
     assert!(drawn(vcx, "new-thread"));
-    assert!(!drawn(vcx, "workspace"), "in place of the workspace");
-    assert!(
-        !drawn(vcx, "right-panel"),
-        "no inspector before a workspace"
+    assert!(drawn(vcx, "workspace"), "the thread stays in view");
+    assert!(drawn(vcx, "right-panel"));
+    let (w, n) = (
+        vcx.debug_bounds("workspace").unwrap(),
+        vcx.debug_bounds("new-thread").unwrap(),
     );
-    assert!(
-        drawn(vcx, "title-new-thread"),
-        "the title says so, no worktree tabs"
-    );
+    assert!(w.bottom() <= n.top(), "under it, not over it");
     let c = composer(&root, vcx);
     vcx.update(|_, cx| {
         let c = c.read(cx);
@@ -238,18 +246,54 @@ fn new_thread_fills_the_work_area_and_keeps_its_draft(cx: &mut TestAppContext) {
     });
     assert!(drawn(vcx, "nt-hint"));
 
-    // A thread card: the composer goes, the workspace is back.
+    // A thread card: that thread shows, the composer stays under it, and
+    // the keys go to the thread.
     click(vcx, "thread:h:1");
-    vcx.update(|_, cx| assert_eq!(state.layout.read(cx).new_thread, None));
-    assert!(drawn(vcx, "workspace"));
-    assert!(!drawn(vcx, "new-thread"));
-
-    // Back again: the draft is still there.
-    click(vcx, "threads-new");
     assert!(drawn(vcx, "new-thread"));
     assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
+    let on_pane = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| {
+            let h = root.read(cx).workspace().read(cx).focused_pane_handle(cx);
+            assert!(!c.read(cx).has_focus(window, cx));
+            h.expect("a pane").is_focused(window)
+        })
+    };
+    assert!(on_pane(vcx));
 
-    // ⌘W closes the composer, not a pane of the hidden workspace.
+    // Also from the card or the tab of the thread already in front.
+    let tab = vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        s.workspaces[&crate::models::store::ws_key("h", "a")]
+            .active()
+            .expect("a tab")
+            .id()
+    });
+    let tab: &'static str = Box::leak(format!("title-tab-{tab}").into_boxed_str());
+    for front in ["thread:h:1", tab] {
+        click(vcx, "threads-new");
+        vcx.update(|window, cx| assert!(c.read(cx).has_focus(window, cx)));
+        click(vcx, front);
+        assert!(on_pane(vcx), "{front}");
+        assert!(drawn(vcx, "new-thread"));
+    }
+
+    // New thread again: just the focus back, on the draft.
+    click(vcx, "threads-new");
+    vcx.update(|window, cx| assert!(c.read(cx).has_focus(window, cx)));
+
+    // Esc hides it and gives the keys back; the draft stays.
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(!drawn(vcx, "new-thread"));
+    vcx.update(|window, cx| {
+        assert_eq!(state.layout.read(cx).new_thread, None);
+        let h = root.read(cx).workspace().read(cx).focused_pane_handle(cx);
+        assert!(h.expect("a pane").is_focused(window));
+    });
+    click(vcx, "threads-new");
+    assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
+
+    // ⌘W closes the composer, not a pane above it.
     let panes = |vcx: &mut VisualTestContext| {
         vcx.update(|_, cx| state.store.read(cx).panes.get("h").map_or(0, |p| p.len()))
     };
@@ -269,15 +313,14 @@ fn new_thread_fills_the_work_area_and_keeps_its_draft(cx: &mut TestAppContext) {
     click(vcx, "threads-new");
     assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
 
-    // Picking another worktree (⌘K, a notification…) closes it too.
+    // Picking another worktree (⌘K, a notification…) leaves it open.
     vcx.update(|_, cx| {
         state
             .store
             .update(cx, |s, cx| s.select_worktree("h", "smain", cx))
     });
     draw(vcx);
-    assert!(!drawn(vcx, "new-thread"));
-    vcx.update(|_, cx| assert_eq!(state.layout.read(cx).new_thread, None));
+    assert!(drawn(vcx, "new-thread"));
 
     // The pref off: never the composer.
     vcx.update(|_, cx| {
@@ -312,12 +355,22 @@ fn the_destination_is_explicit(cx: &mut TestAppContext) {
         assert_eq!(c.branch(cx), (c.auto_name().to_owned(), true));
         assert_eq!(c.blocker(cx), None);
     });
-    assert!(!drawn(vcx, "nt-existing"));
+    let says = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| (c.read(cx).sentence(cx), c.read(cx).place_line(cx)))
+    };
+    let host = vcx.update(|_, cx| state.store.read(cx).host_label("h"));
+    let auto = vcx.update(|_, cx| c.read(cx).auto_name().to_owned());
+    assert_eq!(
+        says(vcx),
+        (
+            format!("Claude works on r in a new worktree on {host}."),
+            format!("From develop · {auto}")
+        )
+    );
 
-    // Existing: the project's first worktree but main, with its picker.
+    // Existing: the project's first worktree but main.
     vcx.update(|_, cx| c.update(cx, |c, cx| c.set_destination(Destination::Existing, cx)));
     draw(vcx);
-    assert!(drawn(vcx, "nt-existing"));
     vcx.update(|_, cx| {
         let v = c.read(cx);
         assert_eq!(v.existing(), Some("a"));
@@ -329,12 +382,24 @@ fn the_destination_is_explicit(cx: &mut TestAppContext) {
         assert_eq!(choices, ["a", "b"]);
     });
     vcx.update(|_, cx| c.update(cx, |c, cx| c.set_existing("b", cx)));
+    assert_eq!(
+        says(vcx),
+        (
+            format!("Claude works on r in feat/sidebar on {host}."),
+            "Branch feat/sidebar, in a worktree you already have".to_owned()
+        )
+    );
 
-    // Main checkout: says so; the branch editor is not offered.
+    // Original checkout: says so; the branch editor is not offered.
     vcx.update(|_, cx| c.update(cx, |c, cx| c.set_destination(Destination::Main, cx)));
     draw(vcx);
-    assert!(!drawn(vcx, "nt-existing"));
     assert!(!drawn(vcx, "nt-branch-edit"));
+    let (sentence, place) = says(vcx);
+    assert_eq!(
+        sentence,
+        format!("Claude works on r in the original checkout on {host}.")
+    );
+    assert!(place.ends_with("Changes those files directly."), "{place}");
 
     // Back to a new worktree: Edit shows base and branch; a bad name blocks.
     vcx.update(|_, cx| c.update(cx, |c, cx| c.set_destination(Destination::NewWorktree, cx)));
@@ -357,28 +422,23 @@ fn the_destination_is_explicit(cx: &mut TestAppContext) {
         assert_eq!(v.destination(), Destination::NewWorktree);
         assert_eq!(v.blocker(cx), None);
     });
-    let _ = state;
 }
 
 #[gpui::test]
-fn the_launch_configuration_edits_the_steps(cx: &mut TestAppContext) {
+fn the_options_edit_the_steps(cx: &mut TestAppContext) {
     let _state = seeded(cx);
     let (root, vcx) = open_root(cx);
     click(vcx, "threads-new");
     let c = composer(&root, vcx);
-    assert!(!drawn(vcx, "nt-config-body"), "collapsed");
-    click(vcx, "nt-config");
-    assert!(drawn(vcx, "nt-config-body"));
+    assert!(!drawn(vcx, "nt-options-body"), "collapsed");
+    click(vcx, "nt-options");
+    assert!(drawn(vcx, "nt-options-body"));
 
     click(vcx, "nt-add-command");
     vcx.simulate_input("pnpm dev");
     draw(vcx);
     vcx.update(|_, cx| {
         let v = c.read(cx);
-        assert_eq!(
-            launch_summary(v.agent(), &v.commands()),
-            "Claude + 1 command"
-        );
         assert_eq!(
             v.steps(),
             vec![
@@ -388,9 +448,11 @@ fn the_launch_configuration_edits_the_steps(cx: &mut TestAppContext) {
         );
     });
     // The agent's command follows it; a terminal has none.
-    click(vcx, "nt-agent-seg:Codex");
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_agent(StepKind::Codex, cx)));
+    draw(vcx);
     vcx.update(|_, cx| assert_eq!(c.read(cx).steps()[0], step(StepKind::Codex, "codex")));
-    click(vcx, "nt-agent-seg:Terminal");
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_agent(StepKind::Terminal, cx)));
+    draw(vcx);
     vcx.update(|_, cx| {
         assert_eq!(
             c.read(cx).steps(),
@@ -411,7 +473,7 @@ fn a_failed_start_offers_retry_and_back(cx: &mut TestAppContext) {
     let auto = vcx.update(|_, cx| c.read(cx).auto_name().to_owned());
     vcx.simulate_input("Do a thing");
     // Save as default, with another base.
-    click(vcx, "nt-config");
+    click(vcx, "nt-options");
     click(vcx, "nt-save");
     vcx.update(|window, cx| c.update(cx, |c, cx| c.focus(window, cx)));
     // ⌘↩ in the task field starts it.
@@ -472,7 +534,8 @@ fn a_failed_start_offers_retry_and_back(cx: &mut TestAppContext) {
     assert!(drawn(vcx, "nt-retry"));
 
     // Away and back through the pending card: the error is still shown.
-    click(vcx, "thread:h:1");
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
     assert!(!drawn(vcx, "new-thread"));
     click(vcx, "thread-pending");
     assert!(drawn(vcx, "nt-progress"));
@@ -493,7 +556,7 @@ fn a_launch_step_that_fails_keeps_the_draft_and_retries_only_the_rest(cx: &mut T
     click(vcx, "threads-new");
     let c = composer(&root, vcx);
     vcx.simulate_input("Do a thing");
-    click(vcx, "nt-config");
+    click(vcx, "nt-options");
     click(vcx, "nt-add-command");
     vcx.simulate_input("pnpm dev");
     vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
@@ -697,8 +760,9 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
     let auto = vcx.update(|_, cx| c.read(cx).auto_name().to_owned());
     vcx.simulate_input("Add the widget");
     draw(vcx);
-    click(vcx, "nt-config");
-    click(vcx, "nt-agent-seg:Terminal");
+    click(vcx, "nt-options");
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_agent(StepKind::Terminal, cx)));
+    draw(vcx);
     click(vcx, "nt-add-command");
     vcx.simulate_input("echo ready");
     draw(vcx);
@@ -752,6 +816,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
                     progress: Some(CreateProgress(Rc::new(move |stage, st, _| {
                         log.borrow_mut().push((stage, st));
                     }))),
+                    composer: false,
                 },
                 cx,
             )
@@ -881,10 +946,74 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
         assert_eq!(panes.len(), 1, "one agent");
         assert_eq!(panes[0].agent.as_deref(), Some("claude"));
     });
+
+    // Hidden while it is prepared: the thread is made, and the user stays
+    // where they were.
+    let before = vcx.update(|_, cx| state.store.read(cx).active.clone());
+    vcx.update(|_, cx| {
+        state.layout.update(cx, |l, cx| {
+            l.set_new_thread(
+                Some(NewWorktreeRequest {
+                    host_id: "local".into(),
+                    repo: Some(repo_id.clone()),
+                }),
+                cx,
+            )
+        })
+    });
+    draw(vcx);
+    vcx.simulate_input("Do it quietly");
+    let quiet = vcx.update(|_, cx| c.read(cx).branch(cx).0);
+    vcx.update(|window, cx| {
+        c.update(cx, |c, cx| {
+            c.submit(window, cx);
+            c.hide(cx);
+        })
+    });
+    wait_for(vcx, "the hidden thread", |cx| {
+        cx.update(|_, cx| state.layout.read(cx).pending_thread.is_none())
+    });
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        assert_eq!(s.active, before);
+        let w = s
+            .worktrees_of("local")
+            .into_iter()
+            .find(|w| w.branch.as_deref() == Some(quiet.as_str()))
+            .expect("its worktree");
+        assert_eq!(s.panes_of_worktree("local", &w.id.0).len(), 1);
+    });
+
+    // Hidden, in the very worktree the user is in: its tab stays in front.
+    let here = before.expect("a worktree is selected").worktree;
+    let front = vcx.update(|_, cx| state.store.read(cx).focused_pane());
+    assert!(front.is_some());
+    click(vcx, "threads-new");
+    vcx.simulate_input("Right here");
+    vcx.update(|window, cx| {
+        c.update(cx, |c, cx| {
+            c.set_existing(&here, cx);
+            if c.shared_checkout(cx).is_some() {
+                c.start_anyway(window, cx);
+            } else {
+                c.submit(window, cx);
+            }
+            assert!(c.is_provisioning());
+            c.hide(cx);
+        })
+    });
+    wait_for(vcx, "the hidden thread here", |cx| {
+        cx.update(|_, cx| state.layout.read(cx).pending_thread.is_none())
+    });
+    vcx.update(|_, cx| {
+        let s = state.store.read(cx);
+        assert_eq!(s.panes_of_worktree("local", &here).len(), 2);
+        assert_eq!(s.focused_pane(), front);
+    });
     drop(rt);
 }
 
-// ── Sharing a checkout, Quick Ask ───────────────────────────────────────
+// ── Sharing a checkout, Ask ───────────────────────────────────────
 
 /// Makes thread `pane` (host h) an Ask.
 fn mark_ask(state: &AppState, vcx: &mut VisualTestContext, pane: u64) {
@@ -927,9 +1056,16 @@ fn a_second_task_in_a_busy_checkout_warns_first(cx: &mut TestAppContext) {
             Some("A thread is already working in a")
         );
     });
+    // ⌘↩ goes to a new worktree instead, and doesn't start yet.
+    vcx.update(|_, cx| assert_eq!(c.read(cx).start_label(cx), "New worktree instead"));
     vcx.simulate_keystrokes("cmd-enter");
     draw(vcx);
-    vcx.update(|_, cx| assert!(!c.read(cx).is_provisioning(), "⌘↩ waits too"));
+    vcx.update(|_, cx| {
+        let v = c.read(cx);
+        assert!(v.provision().is_none());
+        assert_eq!(v.destination(), Destination::NewWorktree);
+        assert_eq!(v.start_label(cx), "Start empty");
+    });
     // b is quiet.
     vcx.update(|_, cx| c.update(cx, |c, cx| c.set_existing("b", cx)));
     draw(vcx);
@@ -952,7 +1088,7 @@ fn a_second_task_in_a_busy_checkout_warns_first(cx: &mut TestAppContext) {
     vcx.update(|_, cx| {
         assert_eq!(
             c.read(cx).blocker(cx).as_deref(),
-            Some("A thread is already working in the main checkout")
+            Some("A thread is already working in the original checkout")
         );
     });
     // An Ask is read-only: it neither warns nor counts.
@@ -971,37 +1107,64 @@ fn a_second_task_in_a_busy_checkout_warns_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn cmd_shift_n_opens_quick_ask_in_the_threads_view_only(cx: &mut TestAppContext) {
+fn cmd_shift_n_opens_the_composer_on_ask_in_the_threads_view_only(cx: &mut TestAppContext) {
+    // The client never connects: the spawn fails.
     cx.executor().allow_parking();
     let state = seeded(cx);
     let (root, vcx) = open_root(cx);
-    vcx.update(|_, cx| {
-        state
-            .layout
-            .update(cx, |l, cx| l.set_sidebar_open(false, cx))
-    });
-    draw(vcx);
     vcx.dispatch_action(crate::actions::QuickAsk);
     draw(vcx);
-    assert!(drawn(vcx, "quick-ask"), "the sidebar opens for it");
+    let c = composer(&root, vcx);
+    let host = vcx.update(|_, cx| state.store.read(cx).host_label("h"));
     vcx.update(|_, cx| {
-        assert!(state.layout.read(cx).sidebar_open);
-        let sidebar = root.read(cx).sidebar_view().read(cx);
-        let q = sidebar.quick_ask().expect("open");
+        let v = c.read(cx);
+        assert!(v.is_ask());
         // The current pane's project (worktree a is r's).
-        assert_eq!((q.host_id.as_str(), q.repo.as_str()), ("h", "r"));
+        assert_eq!((v.host_id(), v.repo()), ("h", "r"));
+        assert_eq!(
+            v.sentence(cx),
+            format!("Claude reads r on {host} and changes nothing.")
+        );
+        assert!(v.place_line(cx).ends_with("Read-only, no worktree."));
+        assert_eq!(v.start_label(cx), "Ask");
+        assert_eq!(v.blocker(cx).as_deref(), Some("Type a question"));
     });
-    // The question field has the focus.
-    vcx.simulate_input("Why");
-    vcx.update(|_, cx| {
-        let sidebar = root.read(cx).sidebar_view().read(cx);
-        assert_eq!(sidebar.quick_ask().unwrap().input.read(cx).value(), "Why");
-    });
-    vcx.simulate_keystrokes("escape");
+    assert!(!drawn(vcx, "nt-dest"), "an Ask makes no worktree");
+    assert!(!drawn(vcx, "nt-options"));
+
+    // A question needs an agent: a plain terminal turns into Claude.
+    click(vcx, "nt-task");
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_agent(StepKind::Terminal, cx)));
+    click(vcx, "nt-ask");
+    vcx.update(|_, cx| assert_eq!(c.read(cx).agent(), StepKind::Agent));
+
+    vcx.simulate_input("Where is the reconnect logic?");
+    vcx.simulate_keystrokes("cmd-enter");
     draw(vcx);
-    assert!(!drawn(vcx, "quick-ask"));
+    assert!(drawn(vcx, "nt-progress"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vcx.update(|_, cx| c.read(cx).is_provisioning()) {
+        assert!(Instant::now() < deadline, "the spawn never returned");
+        std::thread::sleep(Duration::from_millis(10));
+        draw(vcx);
+    }
+    // It failed: the question is kept, and it is still an Ask.
+    vcx.update(|_, cx| {
+        let v = c.read(cx);
+        assert_eq!(
+            v.provision().unwrap().params().reuse.as_deref(),
+            Some("main")
+        );
+        assert!(state.layout.read(cx).pending_thread.as_ref().unwrap().ask);
+        assert!(state.prefs.read(cx).get().thread_kinds.is_empty());
+    });
+    click(vcx, "nt-back");
+    assert_eq!(prompt_text(&c, vcx), "Where is the reconnect logic?");
+    vcx.update(|_, cx| assert!(c.read(cx).is_ask()));
+
     // The classic sidebar: nothing.
     vcx.update(|_, cx| {
+        state.layout.update(cx, |l, cx| l.set_new_thread(None, cx));
         state
             .prefs
             .update(cx, |p, cx| p.update(cx, |v| v.threads_sidebar = false))
@@ -1009,39 +1172,38 @@ fn cmd_shift_n_opens_quick_ask_in_the_threads_view_only(cx: &mut TestAppContext)
     draw(vcx);
     vcx.dispatch_action(crate::actions::QuickAsk);
     draw(vcx);
-    assert!(!drawn(vcx, "quick-ask"));
-    vcx.update(|_, cx| assert!(root.read(cx).sidebar_view().read(cx).quick_ask().is_none()));
+    vcx.update(|_, cx| assert_eq!(state.layout.read(cx).new_thread, None));
+}
+
+#[gpui::test]
+fn a_taken_branch_offers_the_next_name(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let _state = seeded(cx);
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    vcx.simulate_input("Do a thing");
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vcx.update(|_, cx| c.read(cx).is_provisioning()) {
+        assert!(Instant::now() < deadline, "the create call never returned");
+        std::thread::sleep(Duration::from_millis(10));
+        draw(vcx);
+    }
+    assert!(!drawn(vcx, "nt-rename"), "not for another failure");
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.fail_branch_taken(cx)));
+    draw(vcx);
+    click(vcx, "nt-rename");
+    vcx.update(|_, cx| {
+        let v = c.read(cx);
+        assert!(v.provision().unwrap().params().auto_branch);
+    });
 }
 
 // ── Host and project ────────────────────────────────────────────────────
 
-#[test]
-fn a_host_switch_says_when_it_changed_the_project() {
-    assert_eq!(
-        host_switch_note(Some("civet"), "dev", Some("civet"), "main"),
-        None
-    );
-    assert_eq!(host_switch_note(None, "dev", Some("api"), "develop"), None);
-    assert_eq!(
-        host_switch_note(Some("civet"), "dev", Some("api"), "develop").as_deref(),
-        Some("civet isn't on dev: switched to api (from develop).")
-    );
-    assert_eq!(
-        host_switch_note(Some("civet"), "dev", Some("api"), "").as_deref(),
-        Some("civet isn't on dev: switched to api.")
-    );
-    assert!(
-        host_switch_note(Some("civet"), "dev", None, "")
-            .unwrap()
-            .contains("no git projects")
-    );
-}
-
-#[gpui::test]
-fn switching_host_keeps_the_project_or_says_what_it_switched_to(cx: &mut TestAppContext) {
-    let state = seeded(cx);
-    // A second host with s (as on h) and n, whose base is develop; n
-    // comes first, so a project missing there falls back to it.
+/// Host h2 with n and s (as on h), and a folder and a workspace on h.
+fn more_projects(state: &AppState, cx: &mut TestAppContext) {
     state.store.update(cx, |s, cx| {
         s.on_host_state(
             civet_client::events::HostStateEvent {
@@ -1050,49 +1212,172 @@ fn switching_host_keeps_the_project_or_says_what_it_switched_to(cx: &mut TestApp
             },
             cx,
         );
-        let mut n = repo("n", RepoKind::Git);
-        n.repo.default_branch = Some("develop".into());
-        s.repos
-            .insert("h2".into(), vec![n, repo("s", RepoKind::Git)]);
+        s.repos.insert(
+            "h2".into(),
+            vec![repo("n", RepoKind::Git), repo("s", RepoKind::Git)],
+        );
         s.worktrees
             .insert(wt_key("h2", "n"), vec![wt("nmain", "n", true)]);
         s.worktrees
             .insert(wt_key("h2", "s"), vec![wt("s2main", "s", true)]);
+        let mut w = repo("w", RepoKind::Workspace);
+        w.roots = Some(
+            ["api", "web"]
+                .map(|n| civet_proto::WorkspaceRoot {
+                    path: format!("/x/{n}"),
+                    name: n.into(),
+                    is_dir: true,
+                    missing: false,
+                })
+                .into(),
+        );
+        s.repos
+            .get_mut("h")
+            .unwrap()
+            .extend([repo("f", RepoKind::Folder), w]);
+        s.worktrees
+            .insert(wt_key("h", "f"), vec![wt("froot", "f", true)]);
+        s.worktrees
+            .insert(wt_key("h", "w"), vec![wt("wroot", "w", true)]);
         cx.notify();
+    });
+}
+
+#[gpui::test]
+fn one_project_on_two_machines_is_one_choice(cx: &mut TestAppContext) {
+    let state = seeded(cx);
+    more_projects(&state, cx);
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    let options = vcx.update(|_, cx| project_options(state.store.read(cx)));
+    let of = |n: &str| options.iter().find(|o| o.name == n).unwrap().clone();
+    assert_eq!(options.len(), 5);
+    assert_eq!((of("s").on("h"), of("s").on("h2")), (Some("s"), Some("s")));
+
+    // n is only on h2: picking it goes there.
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick_project(&of("n"), window, cx)));
+    vcx.update(|_, cx| assert_eq!((c.read(cx).host_id(), c.read(cx).repo()), ("h2", "n")));
+    // And it can't go to h, which lacks it.
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick_host("h", window, cx)));
+    vcx.update(|_, cx| assert_eq!((c.read(cx).host_id(), c.read(cx).repo()), ("h2", "n")));
+    // s is on both: picked, it stays on this machine; then it moves.
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick_project(&of("s"), window, cx)));
+    vcx.update(|_, cx| assert_eq!(c.read(cx).host_id(), "h2"));
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick_host("h", window, cx)));
+    vcx.update(|_, cx| assert_eq!((c.read(cx).host_id(), c.read(cx).repo()), ("h", "s")));
+}
+
+#[gpui::test]
+fn the_sentence_opens_its_pickers(cx: &mut TestAppContext) {
+    let state = seeded(cx);
+    more_projects(&state, cx);
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    // Runs in: a new worktree, a, b, the original checkout.
+    click(vcx, "nt-dest");
+    assert!(drawn(vcx, "nt-dest:3") && !drawn(vcx, "nt-dest:4"));
+    let (menu, slot) = (
+        vcx.debug_bounds("nt-dest:3").unwrap(),
+        vcx.debug_bounds("nt-dest").unwrap(),
+    );
+    assert!(menu.bottom() <= slot.top(), "above the sentence");
+    // Esc closes the picker, not the composer.
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(!drawn(vcx, "nt-dest:3"));
+    assert!(drawn(vcx, "new-thread"));
+    click(vcx, "nt-dest");
+    click(vcx, "nt-dest:2");
+    vcx.update(|window, cx| {
+        assert_eq!(c.read(cx).existing(), Some("b"));
+        assert!(c.read(cx).has_focus(window, cx), "back to the task");
+    });
+    // Esc closes the options before the composer.
+    click(vcx, "nt-options");
+    assert!(drawn(vcx, "nt-options-body"));
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(!drawn(vcx, "nt-options-body"));
+    assert!(drawn(vcx, "new-thread"));
+}
+
+#[gpui::test]
+fn folders_and_workspaces_run_in_their_root(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    more_projects(&state, cx);
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    let host = vcx.update(|_, cx| state.store.read(cx).host_label("h"));
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick("h", "w", window, cx)));
+    vcx.update(|_, cx| {
+        assert_eq!(
+            c.read(cx).place_line(cx),
+            "Works across api and web, in their own files."
+        )
+    });
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick("h", "f", window, cx)));
+    draw(vcx);
+    assert!(!drawn(vcx, "nt-dest"));
+    vcx.update(|_, cx| {
+        let v = c.read(cx);
+        assert_eq!(v.sentence(cx), format!("Claude works in f on {host}."));
+        assert!(v.place_line(cx).ends_with("Folders have no branches."));
+    });
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
+    vcx.update(|_, cx| {
+        let p = c.read(cx).provision().expect("started").params().clone();
+        assert_eq!(p.reuse.as_deref(), Some("froot"));
+        assert!(p.branch.is_empty() && p.base.is_none() && !p.setup);
+        let t = state.layout.read(cx).pending_thread.clone().unwrap();
+        assert_eq!(
+            (t.branch.as_str(), t.title.as_str()),
+            ("", "New Claude thread")
+        );
+    });
+}
+
+#[gpui::test]
+fn a_disconnected_machine_is_reconnected_first(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    state.store.update(cx, |s, cx| {
+        s.on_host_state(host_event(HostState::Disconnected), cx)
     });
     let (root, vcx) = open_root(cx);
     click(vcx, "threads-new");
     let c = composer(&root, vcx);
-    vcx.update(|_, cx| assert_eq!(c.read(cx).host_note(), None));
-    let h2 = vcx.update(|_, cx| state.store.read(cx).host_label("h2"));
-
-    // r isn't on h2: n, and the composer says so (with n's base).
-    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick_host("h2", window, cx)));
-    draw(vcx);
+    assert!(drawn(vcx, "nt-offline"));
     vcx.update(|_, cx| {
-        let c = c.read(cx);
-        assert_eq!(c.repo(), "n");
-        assert_eq!(
-            c.host_note(),
-            Some(format!("r isn't on {h2}: switched to n (from develop).").as_str())
+        assert_eq!(c.read(cx).start_label(cx), "Connect and start");
+        assert_eq!(c.read(cx).blocker(cx), None);
+    });
+    vcx.simulate_input("Do a thing");
+    vcx.simulate_keystrokes("cmd-enter");
+    draw(vcx);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vcx.update(|_, cx| c.read(cx).is_provisioning()) {
+        assert!(Instant::now() < deadline, "the reconnect never returned");
+        std::thread::sleep(Duration::from_millis(10));
+        draw(vcx);
+    }
+    // It never came back: said on its row, nothing else ran.
+    vcx.update(|_, cx| {
+        let p = c.read(cx).provision().expect("still showing");
+        assert!(p.rows[0].text().starts_with("Reconnect to"));
+        assert!(matches!(p.rows[0].state, Some(StageState::Failed(_))));
+        assert!(p.rows[1..].iter().all(|r| r.state.is_none()));
+        assert!(
+            p.error
+                .as_deref()
+                .unwrap()
+                .starts_with("Could not reconnect")
         );
     });
-    assert!(drawn(vcx, "nt-host-note"));
-
-    // Picking a project is a choice: the note goes.
-    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick("h2", "s", window, cx)));
-    draw(vcx);
-    assert!(!drawn(vcx, "nt-host-note"));
-
-    // s is on both: back on h it stays, nothing to say.
-    vcx.update(|window, cx| c.update(cx, |c, cx| c.pick_host("h", window, cx)));
-    draw(vcx);
-    vcx.update(|_, cx| {
-        let c = c.read(cx);
-        assert_eq!((c.host_id(), c.repo()), ("h", "s"));
-        assert_eq!(c.host_note(), None);
-    });
-    assert!(!drawn(vcx, "nt-host-note"));
+    assert!(drawn(vcx, "nt-retry"));
 }
 
 // ── Attachments ─────────────────────────────────────────────────────────
@@ -1158,15 +1443,17 @@ fn files_and_images_attach_show_as_chips_and_come_off(cx: &mut TestAppContext) {
     assert_eq!(attached(&c, vcx).len(), 2);
 
     // A plain terminal gets no task: no paperclip, no chips, no pastes.
-    click(vcx, "nt-config");
-    click(vcx, "nt-agent-seg:Terminal");
+    click(vcx, "nt-options");
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_agent(StepKind::Terminal, cx)));
+    draw(vcx);
     assert!(!drawn(vcx, "nt-attach"));
     assert!(!drawn(vcx, "nt-attachments"));
     let took =
         vcx.update(|_, cx| c.update(cx, |c, cx| c.paste(&ClipboardItem::new_image(&png), cx)));
     assert!(!took);
     // Back to an agent: they are still there.
-    click(vcx, "nt-agent-seg:Claude");
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_agent(StepKind::Agent, cx)));
+    draw(vcx);
     assert!(drawn(vcx, "nt-attachment:shot.png"));
 }
 

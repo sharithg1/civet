@@ -589,6 +589,7 @@ impl NewWorktreeDialog {
             auto_branch: self.branch_edit.is_none(),
             reuse: None,
             progress: None,
+            composer: false,
         };
         self.busy = true;
         self.error = None;

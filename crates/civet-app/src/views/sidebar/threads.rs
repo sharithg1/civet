@@ -9,8 +9,8 @@
 //! it is just old; a collapsed section still shows the thread in focus
 //! (one just archived, say) until the user collapses it again.
 //!
-//! On top: New thread (⌥N: the new-thread composer in the work area,
-//! `views::new_thread`, or an agent tab in a folder project), Search (⌘K),
+//! On top: New thread (⌥N: the new-thread composer under the thread in
+//! front, `views::new_thread`), Search (⌘K),
 //! then the project selector: a searchable picker (`project_picker`) of
 //! every project, threads or not, recent ones first, that filters the
 //! threads to one (or All projects) and remembers it across launches
@@ -30,12 +30,11 @@
 //! brings the thread back on top.
 //!
 //! An Ask (`logic::threads::ThreadKind`) is a question, not work: ⇧⌘N
-//! opens a one-line prompt on top of the list for the filtered project
-//! (else the current pane's); ↩ starts the agent read-only in its main
-//! checkout or workspace root (`Store::start_ask`), Esc closes it. An Ask's
-//! card shows an "Ask" marker where a Task's shows its branch and PR (a
-//! Task in the main checkout says so). "Mark as Ask" / "Mark as Task" in
-//! a card's menu changes a thread's kind.
+//! opens the composer on it, and its agent runs read-only in the original
+//! checkout or workspace root (`Store::start_ask`). An Ask's card shows an
+//! "Ask" marker where a Task's shows its branch and PR (a Task in the main
+//! checkout says so). "Mark as Ask" / "Mark as Task" in a card's menu
+//! changes a thread's kind.
 
 use civet_proto::PaneId;
 use gpui::prelude::*;
@@ -60,7 +59,7 @@ use crate::logic::threads::{
 };
 use crate::logic::worktree_view::{agent_name, agent_title, ago, now_ms, worktree_branch};
 use crate::models::layout::{AddProjectRequest, NewWorktreeRequest};
-use crate::models::prefs::{AgentKind, PrefValues, ThreadProject};
+use crate::models::prefs::{PrefValues, ThreadProject};
 use crate::models::store::{Store, is_folder_repo, is_workspace_repo, ws_key, wt_key};
 use crate::theme::ActivePalette as _;
 use crate::views::chrome::{DotKind, IconName, agent_logo, icon, project_tile, status_dot};
@@ -84,65 +83,6 @@ impl std::fmt::Debug for Renaming {
     }
 }
 
-/// What "New thread" does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NewThread {
-    /// The new-thread composer, for this project (or to pick one).
-    Worktree(NewWorktreeRequest),
-    /// A Claude tab in a folder project's or workspace's root.
-    AgentTab { host_id: String, worktree: String },
-}
-
-impl NewThread {
-    pub fn start(&self, cx: &mut App) {
-        let Some(state) = AppState::try_global(cx).cloned() else {
-            return;
-        };
-        match self {
-            Self::Worktree(req) => {
-                let req = req.clone();
-                state
-                    .layout
-                    .update(cx, |l, cx| l.set_new_thread(Some(req), cx));
-            }
-            Self::AgentTab { host_id, worktree } => state.store.update(cx, |s, cx| {
-                s.select_worktree(host_id, worktree, cx);
-                s.new_agent_tab(host_id, worktree, AgentKind::Claude, cx)
-                    .detach();
-            }),
-        }
-    }
-}
-
-/// Hides the new-thread composer (its draft stays): the user went to a
-/// thread or a project.
-fn close_composer(cx: &mut App) {
-    if let Some(state) = AppState::try_global(cx).cloned() {
-        state.layout.update(cx, |l, cx| l.set_new_thread(None, cx));
-    }
-}
-
-/// A new thread in one project: the composer for it, or (a
-/// folder project or a workspace, which have no worktrees to add) a Claude
-/// tab in its root. None while its host is not connected.
-pub fn project_thread_target(store: &Store, host_id: &str, repo: &str) -> Option<NewThread> {
-    if !store.is_connected(host_id) {
-        return None;
-    }
-    let r = store.repo(host_id, repo);
-    if is_folder_repo(r) || is_workspace_repo(r) {
-        let root = store.worktrees.get(&wt_key(host_id, repo))?.first()?;
-        return Some(NewThread::AgentTab {
-            host_id: host_id.to_owned(),
-            worktree: root.id.0.clone(),
-        });
-    }
-    Some(NewThread::Worktree(NewWorktreeRequest {
-        host_id: host_id.to_owned(),
-        repo: Some(repo.to_owned()),
-    }))
-}
-
 /// The checkout a project row opens: its main worktree (a folder project's
 /// or workspace's root), else its first.
 pub fn project_home(store: &Store, host_id: &str, repo: &str) -> Option<String> {
@@ -151,15 +91,6 @@ pub fn project_home(store: &Store, host_id: &str, repo: &str) -> Option<String> 
         .find(|w| w.is_main)
         .or_else(|| wts.first())
         .map(|w| w.id.0.clone())
-}
-
-/// Where a project's Ask runs: its main checkout (a folder project's or
-/// workspace's root). None while its host is not connected.
-pub fn ask_target(store: &Store, host_id: &str, repo: &str) -> Option<String> {
-    store
-        .is_connected(host_id)
-        .then(|| project_home(store, host_id, repo))
-        .flatten()
 }
 
 /// A Task thread working or waiting in `worktree`, by title: what a new
@@ -189,26 +120,14 @@ pub fn busy_task(
     })
 }
 
-/// The Quick Ask prompt (⇧⌘N): a question about one project.
-pub struct QuickAsk {
-    pub host_id: String,
-    pub repo: String,
-    pub input: Entity<InputState>,
-    /// The agent is being started.
-    pub starting: bool,
-    pub error: Option<String>,
-    _sub: Subscription,
-}
-
-impl std::fmt::Debug for QuickAsk {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QuickAsk")
-            .field("host_id", &self.host_id)
-            .field("repo", &self.repo)
-            .field("starting", &self.starting)
-            .field("error", &self.error)
-            .finish_non_exhaustive()
-    }
+/// The newest thread in `worktree`, running or not, by title.
+pub fn last_thread_in(store: &Store, host_id: &str, worktree: &str) -> Option<String> {
+    store
+        .panes_of_worktree(host_id, worktree)
+        .into_iter()
+        .filter(|p| threads::is_thread(p.agent.as_deref(), p.prompt.as_deref(), p.status, p.exited))
+        .max_by_key(|p| p.created_at_ms)
+        .map(|p| threads::thread_title(agent_title(p), p.prompt.clone(), &agent_name(p)))
 }
 
 /// A project the list can be filtered to: (host, repo).
@@ -697,279 +616,51 @@ impl Sidebar {
         })
     }
 
-    /// Where a new thread starts (the button and ⌥N while this view is
-    /// on): the filtered project, else the selected worktree's, else the
-    /// last thread's, else the first connected host (pick a project there).
-    /// A folder project or a workspace has no worktrees to add: filtered to
-    /// one, the thread is an agent tab in its root, never another project.
-    /// Under All projects one that is only selected is passed over for the
-    /// composer, unless there is no git project to compose for.
-    pub fn new_thread_target(&self, cx: &App) -> Option<NewThread> {
+    /// Where a new thread or an Ask starts (the button, ⌥N and ⇧⌘N while
+    /// this view is on): the filtered project, else the selected
+    /// worktree's, else the last thread's, else the first connected host
+    /// (the composer picks its first project). A disconnected host's
+    /// project is fine: the composer reconnects.
+    pub fn new_thread_target(&self, cx: &App) -> Option<NewWorktreeRequest> {
         let store = self.state.store.read(cx);
-        let in_project = |host_id: &str, repo: &str| project_thread_target(store, host_id, repo);
-        if let Some((h, r)) = &self.thread_filter(cx) {
-            return in_project(h, r);
-        }
-        let is_git = |host_id: &str, repo: &str| {
-            let r = store.repo(host_id, repo);
-            r.is_some() && !is_folder_repo(r) && !is_workspace_repo(r)
-        };
-        // The selected folder project or workspace.
-        let mut folder = None;
-        if let Some(a) = &store.active
-            && store.is_connected(&a.host_id)
-        {
-            match store.worktree(&a.host_id, &a.worktree) {
-                Some(w) => {
-                    let r = store.repo(&a.host_id, &w.repo.0);
-                    if !is_folder_repo(r) && !is_workspace_repo(r) {
-                        return in_project(&a.host_id, &w.repo.0);
-                    }
-                    folder = Some((a.host_id.clone(), w.repo.0.clone()));
-                }
-                None => {
-                    return Some(NewThread::Worktree(NewWorktreeRequest {
-                        host_id: a.host_id.clone(),
-                        repo: None,
-                    }));
-                }
-            }
-        }
-        // The project the last thread started in, else a connected host
-        // (the composer picks its first project).
-        if let Some(last) = &self.state.prefs.read(cx).get().last_thread_project
-            && store.is_connected(&last.host_id)
-            && is_git(&last.host_id, &last.repo)
-        {
-            return in_project(&last.host_id, &last.repo);
-        }
-        if let Some((host_id, repo)) = folder {
-            // Its own host's first git project, else another host's.
-            let git = std::iter::once(host_id.clone())
-                .chain(self.host_ids(cx))
-                .filter(|h| store.is_connected(h))
-                .find_map(|h| {
-                    let repos = store.sorted_repos(&h, cx);
-                    let r = repos.iter().find(|r| is_git(&h, &r.repo.id.0))?;
-                    Some((h, r.repo.id.0.clone()))
-                });
-            let (h, r) = git.unwrap_or((host_id, repo));
-            return in_project(&h, &r);
-        }
-        self.host_ids(cx)
-            .into_iter()
-            .find(|h| store.is_connected(h))
-            .map(|host_id| {
-                NewThread::Worktree(NewWorktreeRequest {
-                    host_id,
-                    repo: None,
-                })
+        let project = |host_id: &str, repo: &str| {
+            store.repo(host_id, repo).map(|_| NewWorktreeRequest {
+                host_id: host_id.to_owned(),
+                repo: Some(repo.to_owned()),
             })
-    }
-
-    // ── Quick Ask ───────────────────────────────────────────────────────
-
-    /// The project ⇧⌘N asks about: the filtered one, else the current
-    /// pane's, else the last thread's, else the first connected host's
-    /// first project.
-    pub fn quick_ask_project(&self, cx: &App) -> Option<(String, String)> {
-        let store = self.state.store.read(cx);
-        if let Some(f) = self.thread_filter(cx) {
-            return Some(f);
+        };
+        if let Some((h, r)) = &self.thread_filter(cx) {
+            return project(h, r);
         }
         if let Some(a) = &store.active
             && let Some(w) = store.worktree(&a.host_id, &a.worktree)
         {
-            return Some((a.host_id.clone(), w.repo.0.clone()));
+            return project(&a.host_id, &w.repo.0);
         }
-        if let Some(ThreadProject { host_id, repo }) =
-            &self.state.prefs.read(cx).get().last_thread_project
-            && store.repo(host_id, repo).is_some()
+        if let Some(last) = &self.state.prefs.read(cx).get().last_thread_project
+            && let Some(req) = project(&last.host_id, &last.repo)
         {
-            return Some((host_id.clone(), repo.clone()));
+            return Some(req);
         }
         self.host_ids(cx)
             .into_iter()
-            .filter(|h| store.is_connected(h))
-            .find_map(|h| {
-                let r = store.sorted_repos(&h, cx).first()?.repo.id.0.clone();
-                Some((h, r))
+            .find(|h| store.is_connected(h))
+            .map(|host_id| NewWorktreeRequest {
+                host_id,
+                repo: None,
             })
-    }
-
-    /// ⇧⌘N: opens (or refocuses) the Quick Ask prompt on
-    /// [`Self::quick_ask_project`]. False when there is none.
-    pub fn open_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((host_id, repo)) = self.quick_ask_project(cx) else {
-            return false;
-        };
-        let name = self
-            .state
-            .store
-            .read(cx)
-            .repo(&host_id, &repo)
-            .map_or_else(|| repo.clone(), |r| r.repo.name.clone());
-        let placeholder = format!("Ask about {name}…");
-        match &mut self.quick_ask {
-            Some(q) => {
-                q.host_id = host_id;
-                q.repo = repo;
-                q.error = None;
-                q.input
-                    .update(cx, |i, cx| i.set_placeholder(placeholder, window, cx));
-            }
-            None => {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-                let sub = cx.subscribe_in(&input, window, |this, _, e: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter { .. } = e {
-                        this.submit_quick_ask(window, cx);
-                    }
-                });
-                self.quick_ask = Some(QuickAsk {
-                    host_id,
-                    repo,
-                    input,
-                    starting: false,
-                    error: None,
-                    _sub: sub,
-                });
-            }
-        }
-        if let Some(q) = &self.quick_ask {
-            q.input.update(cx, |i, cx| i.focus(window, cx));
-        }
-        self.scroll.set_offset(gpui::point(px(0.), px(0.)));
-        cx.notify();
-        true
-    }
-
-    pub fn close_quick_ask(&mut self, cx: &mut Context<Self>) {
-        if self.quick_ask.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    pub fn quick_ask(&self) -> Option<&QuickAsk> {
-        self.quick_ask.as_ref()
-    }
-
-    /// ↩: starts the Ask; the prompt closes once its agent runs (an error
-    /// stays in it, with the question).
-    pub fn submit_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(q) = &mut self.quick_ask else {
-            return;
-        };
-        let text = q.input.read(cx).value().trim().to_owned();
-        if text.is_empty() || q.starting {
-            return;
-        }
-        let store = self.state.store.clone();
-        let Some(worktree) = ask_target(store.read(cx), &q.host_id, &q.repo) else {
-            q.error = Some(format!(
-                "{} is not connected",
-                store.read(cx).host_label(&q.host_id)
-            ));
-            cx.notify();
-            return;
-        };
-        q.starting = true;
-        q.error = None;
-        let host_id = q.host_id.clone();
-        let task = store.update(cx, |s, cx| {
-            s.start_ask(&host_id, &worktree, AgentKind::Claude, &text, cx)
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let r = task.await;
-            let _ = this.update(cx, |this, cx| match r {
-                Ok(_) => {
-                    this.quick_ask = None;
-                    close_composer(cx);
-                    cx.notify();
-                }
-                Err(e) => {
-                    if let Some(q) = &mut this.quick_ask {
-                        q.starting = false;
-                        q.error = Some(e.message);
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// The Quick Ask prompt, on top of the list.
-    fn quick_ask_card(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let q = self.quick_ask.as_ref()?;
-        let p = cx.palette().clone();
-        let store = self.state.store.read(cx);
-        let name = store
-            .repo(&q.host_id, &q.repo)
-            .map_or_else(|| q.repo.clone(), |r| r.repo.name.clone());
-        let label = if self.host_ids(cx).len() > 1 {
-            format!("{name} · {}", store.host_label(&q.host_id))
-        } else {
-            name
-        };
-        Some(
-            div()
-                .id("quick-ask")
-                .debug_selector(|| "quick-ask".into())
-                .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                    if e.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        this.close_quick_ask(cx);
-                    }
-                }))
-                .mx(px(8.))
-                .mb(px(4.))
-                .px(px(8.))
-                .py(px(6.))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .rounded(kit::theme::radius::LG)
-                .border_1()
-                .border_color(p.border_strong)
-                .bg(p.card)
-                .child(
-                    div()
-                        .h(px(18.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(kit::theme::text::SM)
-                        .text_color(p.quiet)
-                        .child(icon(IconName::MessageCircleQuestionMark, 12., p.quiet))
-                        .child(div().flex_none().text_color(p.soft).child("Ask"))
-                        .child(div().min_w_0().flex_1().truncate().child(label))
-                        .when(q.starting, |d| {
-                            d.child(Spinner::new().xsmall().color(p.quiet))
-                        })
-                        .when(!q.starting, |d| {
-                            d.child(div().flex_none().text_color(p.dim).child("esc"))
-                        }),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "quick-ask-input".into())
-                        .child(Input::new(&q.input).small().disabled(q.starting)),
-                )
-                .children(q.error.clone().map(|e| {
-                    div()
-                        .debug_selector(|| "quick-ask-error".into())
-                        .text_size(kit::theme::text::XS)
-                        .text_color(p.status_err_text)
-                        .child(e)
-                })),
-        )
     }
 
     /// New thread, Search, then the project filter.
     fn threads_nav(&self, cx: &mut Context<Self>) -> Div {
         let p = cx.palette().clone();
         let target = self.new_thread_target(cx);
+        let layout = self.state.layout.clone();
+        // Open on a draft (not on the thread it prepares, which has a card).
+        let composing = {
+            let l = layout.read(cx);
+            l.new_thread.is_some() && l.pending_thread.is_none()
+        };
         let new_thread = nav_item(
             "threads-new",
             IconName::SquarePen,
@@ -977,12 +668,13 @@ impl Sidebar {
             Some("⌥N"),
             target.is_none(),
             move |cx| {
-                if let Some(t) = &target {
-                    t.start(cx);
+                if let Some(t) = target.clone() {
+                    layout.update(cx, |l, cx| l.set_new_thread(Some(t), cx));
                 }
             },
             cx,
-        );
+        )
+        .when(composing, |d| d.bg(p.muted));
         let layout = self.state.layout.clone();
         let search = nav_item(
             "nav-search",
@@ -1064,6 +756,11 @@ impl Sidebar {
         let now = now_ms();
         let f = c.facts;
         let bright = f.selected || f.status.is_live();
+        // The composer showing a thread it prepares: that card is lit.
+        let lit = f.selected && {
+            let l = self.state.layout.read(cx);
+            l.new_thread.is_none() || l.pending_thread.is_none()
+        };
         let hover = p.hover;
         let age_color = if f.status.wants_attention() {
             p.status_wait
@@ -1261,8 +958,8 @@ impl Sidebar {
             .gap(px(2.))
             .rounded(kit::theme::radius::LG)
             .cursor_pointer()
-            .when(f.selected, |d| d.bg(p.muted))
-            .when(!f.selected, |d| d.hover(move |s| s.bg(hover)))
+            .when(lit, |d| d.bg(p.muted))
+            .when(!lit, |d| d.hover(move |s| s.bg(hover)))
             .when(dragging, |d| d.opacity(0.5))
             .when(renaming.is_some(), |d| {
                 d.on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
@@ -1273,17 +970,15 @@ impl Sidebar {
                 }))
             })
             .when(renaming.is_none(), |d| {
-                d.on_click(move |_, _, cx| {
-                    // The thread in focus and shown already: nothing to
-                    // do (the composer or the host stats over it aside).
-                    let covered = AppState::try_global(cx).is_some_and(|s| {
-                        let l = s.layout.read(cx);
-                        l.new_thread.is_some() || l.stats_open
-                    });
+                d.on_click(move |_, window, cx| {
+                    // The thread in focus and shown already: just the keys
+                    // back from the composer (the host stats over it aside).
+                    let covered =
+                        AppState::try_global(cx).is_some_and(|s| s.layout.read(cx).stats_open);
                     if focused && !covered {
+                        window.dispatch_action(Box::new(crate::actions::FocusPane), cx);
                         return;
                     }
-                    close_composer(cx);
                     if let Some(s) = AppState::try_store(cx) {
                         s.update(cx, |s, cx| s.reveal_pane(&h, Some(&w), pane, cx));
                     }
@@ -1391,10 +1086,8 @@ impl Sidebar {
     fn threads_list(&self, g: &Groups<ThreadCard>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = cx.palette().clone();
         let mut out: Vec<AnyElement> = Vec::new();
-        let ask = self.quick_ask_card(cx);
-        out.extend(ask.map(IntoElement::into_any_element));
         let pending = self.pending_card(cx);
-        let has_pending = pending.is_some() || self.quick_ask.is_some();
+        let has_pending = pending.is_some();
         out.extend(pending.map(IntoElement::into_any_element));
         if g.is_empty() {
             if !has_pending {
@@ -1497,7 +1190,6 @@ impl Sidebar {
                         .child(icon(IconName::Folder, 12., p.dim))
                         .child("Open its main checkout")
                         .on_click(move |_, _, cx| {
-                            close_composer(cx);
                             if let Some(s) = AppState::try_store(cx) {
                                 s.update(cx, |s, cx| s.select_worktree(&h, &wt, cx));
                             }
@@ -1525,6 +1217,13 @@ impl Sidebar {
             status_dot(DotKind::Err, 6., cx).into_any_element()
         } else {
             Spinner::new().xsmall().color(p.quiet).into_any_element()
+        };
+        let (glyph_of, place, mono) = if t.ask {
+            (IconName::MessageCircleQuestionMark, "Ask".to_owned(), false)
+        } else if t.branch.is_empty() {
+            (IconName::Folder, "No branch".to_owned(), false)
+        } else {
+            (IconName::GitBranch, t.branch.clone(), true)
         };
         let hover = p.hover;
         let req = NewWorktreeRequest {
@@ -1590,15 +1289,15 @@ impl Sidebar {
                         .items_center()
                         .gap(px(6.))
                         .text_color(p.dim)
-                        .child(icon(IconName::GitBranch, 12., p.dim))
+                        .child(icon(glyph_of, 12., p.dim))
                         .child(
                             div()
                                 .min_w_0()
                                 .flex_1()
                                 .truncate()
-                                .font_family(kit::theme::MONO_FONT)
                                 .text_size(kit::theme::text::XS)
-                                .child(t.branch.clone()),
+                                .when(mono, |d| d.font_family(kit::theme::MONO_FONT))
+                                .child(place),
                         )
                         .child(
                             div()

@@ -62,6 +62,9 @@ pub struct CreateWorktree {
     pub reuse: Option<String>,
     /// Told as each stage starts, ends or fails (the composer's progress).
     pub progress: Option<CreateProgress>,
+    /// From the new-thread composer: selected once ready only while the
+    /// composer still shows (hidden, the user went on elsewhere).
+    pub composer: bool,
 }
 
 /// A stage of [`Store::create_worktree_with_steps`].
@@ -476,7 +479,7 @@ impl Store {
         })
     }
 
-    /// The experimental threads view's Quick Ask: `kind`'s agent, read-only
+    /// The new-thread composer's Ask: `kind`'s agent, read-only
     /// (`logic::threads::ask_args`), asked `prompt` in `worktree` (a
     /// project's main checkout or a workspace's root), listed as an Ask.
     /// Resolves to the pane once it runs; a failure is the caller's to show.
@@ -517,18 +520,33 @@ impl Store {
         let (host_id, worktree) = (host_id.to_owned(), worktree.to_owned());
         cx.spawn(async move |this, cx| {
             let pane = call.await?;
-            this.update(cx, |s, cx| s.adopt_ask(&host_id, &worktree, pane, cx))
-                .map_err(gone)
+            this.update(cx, |s, cx| {
+                // Hidden meanwhile: the user went on elsewhere.
+                let show = s.layout.read(cx).new_thread.is_some();
+                s.adopt_ask(&host_id, &worktree, pane, show, cx)
+            })
+            .map_err(gone)
         })
     }
 
-    /// An Ask's pane is up: listed as an Ask, then shown (the thread view
-    /// follows the user to it, as a new thread does).
+    /// Whether a finished run may switch `worktree` to its tab: hidden (not
+    /// `show`), never in the worktree the user is in, whose tab would
+    /// change under them.
+    fn may_activate(&self, host_id: &str, worktree: &str, show: bool) -> bool {
+        show || self
+            .active
+            .as_ref()
+            .is_none_or(|a| a.host_id != host_id || a.worktree != worktree)
+    }
+
+    /// An Ask's pane is up: listed as an Ask, and with `show` selected (as
+    /// a new thread is).
     pub fn adopt_ask(
         &mut self,
         host_id: &str,
         worktree: &str,
         pane: civet_proto::PaneInfo,
+        show: bool,
         cx: &mut Context<Self>,
     ) -> PaneId {
         let (id, key) = (pane.id, thread_key(host_id, pane.id, pane.created_at_ms));
@@ -538,8 +556,11 @@ impl Store {
                 v.thread_kinds.insert(key, ThreadKind::Ask);
             })
         });
-        self.select_worktree(host_id, worktree, cx);
-        self.open_pane_in_tab(host_id, worktree, id, true, cx);
+        if show {
+            self.select_worktree(host_id, worktree, cx);
+        }
+        let activate = self.may_activate(host_id, worktree, show);
+        self.open_pane_in_tab(host_id, worktree, id, activate, cx);
         id
     }
 
@@ -585,7 +606,10 @@ impl Store {
         p: CreateWorktree,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), CmdError>> {
-        if let Err(e) = self.check_git_repo(&p.host_id, &p.repo) {
+        // A folder's or workspace's root runs steps; it adds no worktrees.
+        if p.reuse.is_none()
+            && let Err(e) = self.check_git_repo(&p.host_id, &p.repo)
+        {
             return Task::ready(Err(e));
         }
         let prefs = self.prefs.read(cx).get().clone();
@@ -929,7 +953,11 @@ impl Store {
 
             this.update(cx, |s, cx| {
                 let wt_id = worktree.id.0.clone();
-                s.select_worktree(&host_id, &wt_id, cx);
+                let show = !p.composer || s.layout.read(cx).new_thread.is_some();
+                let activate = s.may_activate(&host_id, &wt_id, show);
+                if show {
+                    s.select_worktree(&host_id, &wt_id, cx);
+                }
                 // The Setup tab comes first, left of the agents it prepares.
                 if let Some(pane) = setup.as_ref().and_then(|x| x.setup_pane.as_ref()) {
                     s.open_pane_in_tab(&host_id, &wt_id, pane.id, false, cx);
@@ -949,7 +977,7 @@ impl Store {
                     .flatten()
                     .or(all.first().copied());
                 if let Some(focus) = focus {
-                    s.open_pane_in_tab(&host_id, &wt_id, focus, true, cx);
+                    s.open_pane_in_tab(&host_id, &wt_id, focus, activate, cx);
                 }
                 let mut done: Vec<String> = steps
                     .iter()

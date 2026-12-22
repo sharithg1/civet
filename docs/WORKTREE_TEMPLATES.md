@@ -50,7 +50,7 @@ the default only for projects without saved steps.
 
 New worktree dialog (when the project has a `setup` or `copy`, a **Setup**
 row shows them; untick it to skip), the experimental threads view's New
-thread composer (the same choice under **Launch configuration**, for a new
+thread composer (the same choice under **Options**, for a new
 worktree only) and `civet handoff` (`--no-setup` skips):
 
 1. `CreateWorktree`.

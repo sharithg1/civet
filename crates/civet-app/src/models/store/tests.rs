@@ -639,6 +639,7 @@ fn a_folder_project_has_no_worktrees(cx: &mut TestAppContext) {
                 auto_branch: false,
                 reuse: None,
                 progress: None,
+                composer: false,
             },
             cx,
         )
