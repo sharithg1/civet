@@ -70,6 +70,8 @@ pub enum ChatEvent {
     Submitted,
     /// [`ChatView::draft`] changed.
     DraftChanged,
+    /// The user picked this permission mode, and the chat took it.
+    ModePicked(String),
     /// Open a file: `path` relative to the pane's directory when it is
     /// inside, else absolute; `line` is 1-based.
     OpenFile { path: String, line: Option<u32> },

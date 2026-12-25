@@ -414,6 +414,7 @@ impl Store {
             return Task::ready(());
         };
         let start = AgentStart {
+            mode: self.chat_mode(&parsed, cx),
             worktree: WorktreeId::from(worktree),
             cwd: self.worktree(host_id, worktree).map(|w| w.path.clone()),
             agent: Some(kind),
@@ -518,6 +519,7 @@ impl Store {
             prompt,
             files,
             read_only: true,
+            mode: None,
         };
         let chat = self.starts_chat(host_id, Some(kind), cx);
         let h = host_id.to_owned();
@@ -884,6 +886,12 @@ impl Store {
                 let result = match st.spec.clone() {
                     Some(command) => {
                         let mine = Some(i) == first_agent;
+                        let (chat, mode) = this
+                            .update(cx, |s, cx| {
+                                let chat = s.starts_chat(&host_id, st.agent, cx);
+                                (chat, s.chat_mode(&command, cx))
+                            })
+                            .map_err(gone)?;
                         let start = AgentStart {
                             worktree: worktree.id.clone(),
                             cwd: Some(worktree.path.clone()),
@@ -893,10 +901,8 @@ impl Store {
                             files: if mine { p.files.clone() } else { Vec::new() },
                             read_only: false,
                             title,
+                            mode,
                         };
-                        let chat = this
-                            .update(cx, |s, cx| s.starts_chat(&host_id, st.agent, cx))
-                            .map_err(gone)?;
                         client.call(move |m| start.run(m, h, chat)).await
                     }
                     None => {

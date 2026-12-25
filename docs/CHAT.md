@@ -150,6 +150,12 @@ first message. Only agents with a chat are offered there (`CHAT_AGENTS` in
 agents already running in a terminal stay listed as threads. On a host whose
 daemon has no chats, the page says that Claude opens in a terminal.
 
+The permission mode picked in a chat is kept (`PrefValues::chat_mode`), and
+new and resumed chats start in it: the app adds `--permission-mode` to the
+command. Not kept: Plan, which is for the task at hand. Picking Bypass goes
+back to what the command says. An on-create step whose own command names a
+mode keeps that one, and an Ask always plans.
+
 ## Still for the terminal
 
 Signing in, and what only Claude Code's own UI has (`/config`, `/mcp`

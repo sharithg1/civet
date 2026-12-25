@@ -743,6 +743,7 @@ fn the_model_and_the_mode_are_picked_from_the_catalog(cx: &mut TestAppContext) {
             ChatSetting::Mode("acceptEdits".into())
         ]
     );
+    assert!(s.has(|e| *e == ChatEvent::ModePicked("acceptEdits".into())));
 }
 
 #[gpui::test]

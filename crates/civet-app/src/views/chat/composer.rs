@@ -267,8 +267,16 @@ impl ChatView {
 
     fn set_option(&mut self, setting: ChatSetting, cx: &mut Context<Self>) {
         let c = self.chat.read(cx);
-        let call = c.api().set_option(c.host(), c.pane(), setting);
-        self.run("Could not change the setting", call, cx);
+        let call = c.api().set_option(c.host(), c.pane(), setting.clone());
+        cx.spawn(async move |this, cx| {
+            let done = call.await;
+            let _ = this.update(cx, |_, cx| match (done, setting) {
+                (Ok(()), ChatSetting::Mode(mode)) => cx.emit(ChatEvent::ModePicked(mode)),
+                (Ok(()), ChatSetting::Model(_)) => {}
+                (Err(e), _) => cx.emit(ChatEvent::Error("Could not change the setting".into(), e)),
+            });
+        })
+        .detach();
     }
 
     fn stop_process(&mut self, cx: &mut Context<Self>) {

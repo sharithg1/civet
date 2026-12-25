@@ -570,6 +570,9 @@ impl WorkspaceView {
                     })
                 });
             }
+            ChatEvent::ModePicked(mode) => state
+                .prefs
+                .update(cx, |p, cx| p.update(cx, |v| v.pick_chat_mode(mode))),
             ChatEvent::OpenFile { path, line } => {
                 let Some(w) = worktree.filter(|_| !path.starts_with('/')) else {
                     return open_host_file(&state, host, path, cx);

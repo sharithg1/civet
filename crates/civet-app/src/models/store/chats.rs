@@ -30,6 +30,8 @@ pub(super) struct AgentStart {
     /// An Ask.
     pub read_only: bool,
     pub title: Option<String>,
+    /// The permission mode a chat starts in ([`Store::chat_mode`]).
+    pub mode: Option<String>,
 }
 
 impl AgentStart {
@@ -52,10 +54,11 @@ impl AgentStart {
             text: self.prompt,
             files: self.files,
         };
+        let mode = self.mode.filter(|_| !self.read_only);
         StartChatRequest {
             worktree: Some(self.worktree),
             cwd: self.cwd,
-            command: self.command.command,
+            command: in_mode(self.command.command, mode),
             env: self.command.env,
             agent: self.agent.map_or("claude", AgentKind::as_str).to_owned(),
             // From its first message, until the agent names the session.
@@ -108,6 +111,22 @@ impl Store {
         self.pane(host_id, pane).is_some_and(|p| p.is_chat())
     }
 
+    /// The permission mode a chat running `command` starts in: the last one
+    /// picked, unless this command is not the configured one (an on-create
+    /// step's) and names its own.
+    pub(super) fn chat_mode(&self, command: &ParsedCommand, cx: &App) -> Option<String> {
+        let prefs = self.prefs.read(cx).get();
+        let mode = prefs.chat_mode.clone()?;
+        let names_one = command
+            .command
+            .args
+            .iter()
+            .any(|a| a.starts_with(MODE_FLAG) || a.ends_with("dangerously-skip-permissions"));
+        let own = names_one
+            && parse_command(prefs.agent_command_for(AgentKind::Claude)).as_ref() != Some(command);
+        (!own).then_some(mode)
+    }
+
     fn claude_command(&self, cx: &App) -> Result<ParsedCommand, CmdError> {
         let line = self
             .prefs
@@ -149,10 +168,11 @@ impl Store {
             Ok(c) => c,
             Err(e) => return Task::ready(Err(e)),
         };
+        let mode = self.chat_mode(&command, cx);
         let req = StartChatRequest {
             worktree: Some(WorktreeId::from(worktree)),
             cwd: self.worktree(host_id, worktree).map(|w| w.path.clone()),
-            command: command.command,
+            command: in_mode(command.command, mode),
             env: command.env,
             agent: AgentKind::Claude.as_str().to_owned(),
             title: Some(session.title).filter(|t| !t.is_empty()),
@@ -230,6 +250,19 @@ impl Store {
     }
 }
 
+const MODE_FLAG: &str = "--permission-mode";
+
+/// `command`, starting in `mode`: of a flag given twice, the last counts.
+/// Once the chat's mode changes, the daemon puts that one in its place.
+fn in_mode(mut command: CommandSpec, mode: Option<String>) -> CommandSpec {
+    if let Some(mode) = mode {
+        let args = &mut command.args;
+        let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        args.splice(end..end, [MODE_FLAG.to_owned(), mode]);
+    }
+    command
+}
+
 /// `claude auth login` in a terminal.
 fn login_pane(
     id: WorktreeId,
@@ -264,6 +297,7 @@ mod tests {
             files: vec!["/tmp/a.png".into()],
             read_only,
             title: None,
+            mode: None,
         }
     }
 
@@ -279,6 +313,25 @@ mod tests {
         empty.prompt.clear();
         empty.files.clear();
         assert_eq!(empty.into_chat().input, None);
+    }
+
+    #[test]
+    fn a_chat_starts_in_the_mode_last_picked() {
+        let auto = |read_only| AgentStart {
+            mode: Some("auto".into()),
+            ..start(read_only)
+        };
+        assert_eq!(
+            auto(false).into_chat().command.args,
+            ["--model", "haiku", "--permission-mode", "auto"]
+        );
+        // An Ask only plans.
+        assert_eq!(auto(true).into_chat().command.args, ["--model", "haiku"]);
+        let line = parse_command("claude --chrome -- x").unwrap().command;
+        assert_eq!(
+            in_mode(line, Some("auto".into())).args,
+            ["--chrome", "--permission-mode", "auto", "--", "x"]
+        );
     }
 
     #[test]
