@@ -13,8 +13,10 @@
 //! default, another on collision); optionally apply the uncommitted
 //! changes; `SetupWorktree` (the repo's worktree template: copied files,
 //! `CIVET_PORT`, the setup script in its own pane); `SpawnPane` running
-//! `<agent> <prompt>` there, at the size of the pane the handoff runs in (the template's agent command and prompt unless
-//! `--agent` / a command is given). The desktop app picks it all up from the
+//! `<agent> <prompt>` there, at the size of the pane the handoff runs in (the
+//! template's agent command and prompt unless `--agent` / a command is
+//! given); if that pane is a chat with Claude and the new agent is Claude,
+//! `StartChat` instead. The desktop app picks it all up from the
 //! daemon's events. Prints one JSON object.
 
 use std::path::{Path, PathBuf};
@@ -23,8 +25,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use civet_proto::{
-    BootstrapInfo, ClientId, CommandSpec, ErrorCode, PaneInfo, RepoId, RepoInfo, Request, Response,
-    SpawnPaneRequest, TermSize, WorktreeInfo, WorktreeSetup,
+    BootstrapInfo, ChatInput, ClientId, CommandSpec, ErrorCode, PaneInfo, RepoId, RepoInfo,
+    Request, Response, SpawnPaneRequest, StartChatRequest, TermSize, WorktreeInfo, WorktreeSetup,
 };
 use civet_transport::{ClientSession, ClientSessionConfig, RequestError, StreamDialer};
 use tokio::process::Command;
@@ -43,7 +45,7 @@ const MAX_TITLE: usize = 60;
 /// Generated names tried while they are taken.
 const MAX_NAMES: u32 = 50;
 /// Initial size of the new panes when the source pane's size is unknown
-/// (see [`initial_size`]).
+/// (see [`source_pane`]).
 const PANE_SIZE: TermSize = TermSize::new(120, 36);
 /// Connecting to the local socket and each request.
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -194,7 +196,7 @@ async fn run(
     prompt: &str,
     patch: Option<Vec<u8>>,
 ) -> anyhow::Result<Handoff> {
-    let size = initial_size(session).await;
+    let (size, from_chat) = source_pane(session).await;
     let repo = find_or_add_repo(session, src).await?;
     let wt = create_worktree(session, &repo, opts.branch.as_deref(), base).await?;
     let branch = wt.branch.clone().unwrap_or_default();
@@ -237,15 +239,32 @@ async fn run(
     let prompt = with_prompt_prefix(template.and_then(|t| t.prompt.as_deref()), prompt);
     let (program, args) = argv.split_first().expect("non-empty");
     let mut command = CommandSpec::new(program.clone(), args.iter().cloned());
-    if opts.command.is_empty() {
-        command.push_prompt(prompt);
+    // A chat hands off to a chat, if it is the same agent. Another program
+    // given after `--` may not speak its protocol.
+    let is_claude = program.rsplit('/').next() == Some("claude");
+    let request = if from_chat && agent == "claude" && is_claude {
+        Request::StartChat(Box::new(StartChatRequest {
+            worktree: Some(wt.id.clone()),
+            cwd: None,
+            command,
+            env: Vec::new(),
+            agent: agent.clone(),
+            title: Some(title.to_owned()),
+            input: Some(ChatInput {
+                text: prompt,
+                files: Vec::new(),
+            }),
+            read_only: false,
+            resume: None,
+        }))
     } else {
-        // A command given after `--` is run as it is, the prompt last.
-        command.args.push(prompt);
-    }
-    let pane = spawn(
-        session,
-        SpawnPaneRequest {
+        if opts.command.is_empty() {
+            command.push_prompt(prompt);
+        } else {
+            // A command given after `--` is run as it is, the prompt last.
+            command.args.push(prompt);
+        }
+        Request::SpawnPane(SpawnPaneRequest {
             worktree: Some(wt.id.clone()),
             cwd: None,
             command: Some(command),
@@ -253,10 +272,9 @@ async fn run(
             size,
             title: Some(title.to_owned()),
             agent: Some(agent.clone()),
-        },
-    )
-    .await
-    .with_context(|| {
+        })
+    };
+    let pane = spawn(session, request).await.with_context(|| {
         format!(
             "worktree {} was created, but starting {program} failed",
             wt.path
@@ -519,29 +537,34 @@ async fn create_worktree(
 /// (`CIVET_PANE_ID`), so the agent starts at the size of the window it is
 /// shown in from its first frame, before any client resizes it.
 /// [`PANE_SIZE`] when the source pane is not one of this daemon's.
-async fn initial_size(session: &ClientSession) -> TermSize {
+/// Whether that pane is a chat comes with it.
+async fn source_pane(session: &ClientSession) -> (TermSize, bool) {
     let Some(id) = std::env::var(civet_proto::ENV_PANE_ID)
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
     else {
-        return PANE_SIZE;
+        return (PANE_SIZE, false);
     };
     match request(session, Request::ListPanes).await {
-        Ok(Response::Panes(panes)) => source_size(&panes, id),
-        _ => PANE_SIZE,
+        Ok(Response::Panes(panes)) => {
+            let chat = panes.iter().any(|p| p.id.0 == id && p.is_chat());
+            (source_size(&panes, id), chat)
+        }
+        _ => (PANE_SIZE, false),
     }
 }
 
-/// The size of pane `id` among `panes`, else [`PANE_SIZE`].
+/// The size of pane `id` among `panes`, else (also for a chat, which has
+/// none) [`PANE_SIZE`].
 fn source_size(panes: &[PaneInfo], id: u64) -> TermSize {
     panes
         .iter()
-        .find(|p| p.id.0 == id)
+        .find(|p| p.id.0 == id && !p.is_chat())
         .map_or(PANE_SIZE, |p| p.size.sanitized())
 }
 
-async fn spawn(session: &ClientSession, req: SpawnPaneRequest) -> anyhow::Result<PaneInfo> {
-    match request(session, Request::SpawnPane(req)).await? {
+async fn spawn(session: &ClientSession, req: Request) -> anyhow::Result<PaneInfo> {
+    match request(session, req).await? {
         Response::PaneSpawned(p) => Ok(p),
         other => bail!("unexpected response {other:?}"),
     }
