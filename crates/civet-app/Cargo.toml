@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "content_shots"
 required-features = ["screenshot"]
 
+[[example]]
+name = "chat_shots"
+required-features = ["screenshot"]
+
 [dependencies]
 anyhow.workspace = true
 # Local days for the usage roll-ups (logic/usage.rs). MIT / Apache-2.0.
