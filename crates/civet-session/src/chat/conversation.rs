@@ -112,6 +112,13 @@ pub(crate) struct Conversation {
     tokens: Option<u64>,
 }
 
+/// The first line of an answer (Markdown) as a status message.
+fn headline(s: &str) -> Option<String> {
+    let line = s.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line.trim_start_matches(['#', '>', '-', '*', ' ']);
+    brief(&line.replace("**", "").replace('`', ""))
+}
+
 /// `s` as a status message.
 fn brief(s: &str) -> Option<String> {
     let s = s.trim();
@@ -1034,7 +1041,7 @@ impl Conversation {
         let (status, message) = match outcome {
             ChatOutcome::Completed => (
                 AgentStatus::Done,
-                brief(last_words).or_else(|| brief(&said.unwrap_or_default())),
+                headline(last_words).or_else(|| headline(&said.unwrap_or_default())),
             ),
             // Not Done: a queued prompt must not follow what the user
             // stopped.

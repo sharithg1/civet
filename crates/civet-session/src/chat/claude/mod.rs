@@ -192,6 +192,11 @@ pub(crate) struct Ask {
     suggestions: Value,
 }
 
+/// Before what the user said while refusing: without it the agent takes the
+/// words for the tool's output.
+const REFUSED_WITH: &str =
+    "The user refused this call and gave this instruction to follow instead:\n";
+
 impl Ask {
     /// The line that answers it; Err: the answer does not fit.
     pub(crate) fn answer(&self, answer: &ChatAnswer) -> Result<String, &'static str> {
@@ -200,8 +205,8 @@ impl Ask {
         match (answer, &self.kind) {
             (ChatAnswer::Deny { message }, _) => {
                 let message = match message.trim() {
-                    "" => "The user refused this. Ask what to do instead if it isn't clear.",
-                    m => m,
+                    "" => "The user refused this. Ask what to do instead if it isn't clear.".into(),
+                    m => format!("{REFUSED_WITH}{m}"),
                 };
                 return Ok(self.reply(&json!({ "behavior": "deny", "message": message })));
             }
@@ -652,6 +657,9 @@ fn tool_result(block: &Value, v: &Value) -> Option<ToolResult> {
         && let Some(at) = output.rfind("<system-reminder>")
     {
         output.truncate(output[..at].trim_end().len());
+    }
+    if let Some(words) = output.strip_prefix(REFUSED_WITH) {
+        output = words.to_owned();
     }
     if let Some(report) = subagent_report(&output) {
         output = report;

@@ -235,7 +235,7 @@ impl ChatView {
                 always,
             } => (
                 approval_title(detail, tool),
-                self.approval_body(a, detail, reason.as_deref(), window, cx),
+                self.approval_body(a, detail, reason.as_deref(), always.as_deref(), window, cx),
                 self.approval_actions(always.as_deref(), cx),
             ),
             ChatAskKind::Question(q) => (
@@ -348,6 +348,7 @@ impl ChatView {
         a: &AskState,
         detail: &ChatToolDetail,
         reason: Option<&str>,
+        always: Option<&str>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -419,6 +420,12 @@ impl ChatView {
                 |d, t| d.child(todo_list(t, p)),
             )
             .children(reason.map(|r| div().child(r.to_owned())))
+            // All of what it grants must be readable before it is granted.
+            .children(always.filter(|a| long_always(a)).map(|a| {
+                div()
+                    .debug_selector(|| "chat-always-what".into())
+                    .child(format!("“Always allow” covers {a}."))
+            }))
     }
 
     fn approval_actions(&self, always: Option<&str>, cx: &mut Context<Self>) -> Div {
@@ -433,12 +440,19 @@ impl ChatView {
             )
             .when_some(always, |d, always| {
                 d.child(
-                    button("chat-always", format!("Always allow {always}"))
-                        .debug_selector(|| "chat-always".into())
-                        .max_w_full()
-                        .outline()
-                        .disabled(off)
-                        .on_click(cx.listener(|this, _, w, cx| this.allow(true, None, w, cx))),
+                    button(
+                        "chat-always",
+                        if long_always(always) {
+                            "Always allow".to_owned()
+                        } else {
+                            format!("Always allow {always}")
+                        },
+                    )
+                    .debug_selector(|| "chat-always".into())
+                    .max_w_full()
+                    .outline()
+                    .disabled(off)
+                    .on_click(cx.listener(|this, _, w, cx| this.allow(true, None, w, cx))),
                 )
             })
             .child(self.deny_button("Deny", off, cx))
@@ -836,4 +850,9 @@ fn approval_title(detail: &ChatToolDetail, tool: &str) -> String {
         ChatToolDetail::Agent { .. } => "Start a subagent?".into(),
         _ => format!("Use {tool}?"),
     }
+}
+
+/// Whether what "always" grants is too long for its button.
+fn long_always(always: &str) -> bool {
+    always.chars().count() > 48
 }

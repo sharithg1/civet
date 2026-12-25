@@ -95,6 +95,8 @@ pub struct ChatView {
     multi_pane: bool,
     queued: Vec<QueuedPrompt>,
     input: Entity<TextareaState>,
+    /// The pane outside its fields, after a click there.
+    ground: FocusHandle,
     placeholder: &'static str,
 
     /// The pane's width, as last laid out.
@@ -188,6 +190,7 @@ impl ChatView {
             multi_pane: false,
             queued: Vec::new(),
             input,
+            ground: cx.focus_handle(),
             placeholder: "",
             width: px(0.),
             list,
@@ -381,6 +384,7 @@ impl Render for ChatView {
         div()
             .id("chat-pane")
             .key_context("ChatPane")
+            .track_focus(&self.ground)
             .group("pane")
             .relative()
             .size_full()
@@ -427,8 +431,21 @@ impl Render for ChatView {
             .on_action(|_: &Enter, _, _| {})
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.escape(window, cx)))
-            // ⌘↩ with the keyboard outside the fields.
+            // With the keyboard outside the fields: ⌘↩, and text goes to the
+            // composer.
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                let k = &e.keystroke;
+                let m = k.modifiers;
+                if this.ground.is_focused(window)
+                    && !(m.platform || m.control || m.function)
+                    && let Some(text) = &k.key_char
+                    && !text.chars().any(char::is_control)
+                {
+                    window.focus(&this.input.focus_handle(cx), cx);
+                    this.type_text(text, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if e.keystroke.key == "enter"
                     && e.keystroke.modifiers.platform
                     && this.key_allow(window, cx)

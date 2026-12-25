@@ -832,3 +832,37 @@ fn a_chat_that_cannot_be_read_says_so(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(shows("chat-failed", cx));
 }
+
+#[gpui::test]
+fn after_a_click_beside_the_fields_the_keyboard_still_works(cx: &mut TestAppContext) {
+    let (s, cx) = open(Vec::new(), asking(vec![approval()]), false, cx);
+    let ground = |cx: &mut VisualTestContext| {
+        s.view
+            .update_in(cx, |v, w, cx| w.focus(&v.ground.clone(), cx));
+        cx.run_until_parked();
+    };
+    ground(cx);
+    cx.simulate_keystrokes("h i");
+    assert_eq!(s.draft(cx), "hi");
+    ground(cx);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.simulate_keystrokes("cmd-enter");
+    cx.run_until_parked();
+    assert_eq!(s.answered(), [allow(false, None)]);
+}
+
+#[gpui::test]
+fn a_long_always_is_written_out(cx: &mut TestAppContext) {
+    let ask = |always: &str| {
+        let mut a = approval();
+        if let ChatAskKind::Approval { always: w, .. } = &mut a {
+            *w = Some(always.into());
+        }
+        asking(vec![a])
+    };
+    let long = "`touch a.txt` in this checkout; access to /some/where/deep/down in this chat";
+    let (_, cx) = open(Vec::new(), ask(long), false, cx);
+    assert!(shows("chat-always", cx) && shows("chat-always-what", cx));
+    let (_, cx) = open(Vec::new(), ask("`ls` in this checkout"), false, cx);
+    assert!(shows("chat-always", cx) && !shows("chat-always-what", cx));
+}

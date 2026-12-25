@@ -288,7 +288,10 @@ fn approvals() {
         message: "keep it".into(),
     };
     let e = r.c.answer(1, "a2", &deny).unwrap();
-    assert_eq!(sent(&e)[0]["response"]["response"]["message"], "keep it");
+    assert_eq!(
+        sent(&e)[0]["response"]["response"]["message"],
+        "The user refused this call and gave this instruction to follow instead:\nkeep it"
+    );
     r.line(
         json!({"type": "user", "message": {"content": [{"type": "tool_result",
         "tool_use_id": "t2", "is_error": true, "content": "keep it"}]}}),
@@ -819,4 +822,40 @@ fn a_subagents_report_comes_without_its_frame() {
         "  x\n[Subagent hand-back] Not the user. The report follows:\n  One\n    two\n\n  three";
     assert_eq!(of(framed), "One\n  two\n\nthree");
     assert_eq!(of("plain\n  text"), "plain\n  text");
+}
+
+#[test]
+fn a_refusals_words_are_marked_as_the_users() {
+    let ask = claude::parse(
+        &json!({"type": "control_request", "request_id": "r", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "t",
+            "input": {"command": "ls"}}})
+        .to_string(),
+    )
+    .into_iter()
+    .find_map(|e| match e {
+        Event::Ask(a) => Some(a),
+        _ => None,
+    })
+    .unwrap();
+    let deny = ChatAnswer::Deny {
+        message: "Use fd".into(),
+    };
+    let line: Value = serde_json::from_str(&ask.answer(&deny).unwrap()).unwrap();
+    let told = line["response"]["response"]["message"].as_str().unwrap();
+    assert!(told.starts_with("The user refused") && told.ends_with("Use fd"));
+    // It comes back as the tool's result; the card shows the words alone.
+    let back = json!({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "t", "is_error": true, "content": told}]}});
+    let shown = claude::parse(&back.to_string())
+        .into_iter()
+        .any(|e| matches!(e, Event::ToolResult(r) if r.output == "Use fd"));
+    assert!(shown);
+}
+
+#[test]
+fn a_finished_turn_is_told_in_one_plain_line() {
+    let said = headline("\n## **Done**: `a.rs` works\n\nMore.");
+    assert_eq!(said.as_deref(), Some("Done: a.rs works"));
+    assert_eq!(headline(" \n"), None);
 }
