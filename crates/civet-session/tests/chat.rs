@@ -796,3 +796,99 @@ async fn a_session_goes_to_a_terminal_and_back() {
     r.until(&f.mgr, pane, |r| r.ended() && r.items.len() == 9)
         .await;
 }
+
+/// The real `claude`, with the user's login: spends a little of their limits
+/// (haiku, small prompts). By hand, after a new `claude` release:
+/// `CIVET_LIVE_CLAUDE=<path of claude> cargo test -p civet-session --test chat live -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real claude"]
+async fn live_claude() {
+    let claude = std::env::var("CIVET_LIVE_CLAUDE").expect("CIVET_LIVE_CLAUDE");
+    let f = fixture_with(|c| c.claude_projects = None);
+    let mut req = f.req(Some(
+        "Do exactly this, nothing else: 1) Write a.txt containing hi with the Write tool. \
+         2) Start one Explore subagent (foreground) whose whole task is: run no more than one \
+         tool, list the files here, answer in five words. 3) Keep a to-do list with one entry, \
+         'Paint it', if you have a tool for that. Then say done.",
+    ));
+    req.command = CommandSpec::new(claude, ["--model", "haiku"]);
+    req.env.clear();
+    let pane = f.mgr.start_chat(req).await.unwrap().id;
+    let mut r = Reader::default();
+    let mut answered = 0;
+    let turns = |r: &Reader| {
+        r.items
+            .iter()
+            .filter(|i| matches!(i.body, ChatBody::TurnEnd { .. }))
+            .count()
+    };
+    let end = Instant::now() + Duration::from_secs(120);
+    while turns(&r) < 1 {
+        assert!(Instant::now() < end, "{:#?}", r.items);
+        let page = f.mgr.read_chat(pane, r.epoch, r.rev, 1000).await.unwrap();
+        r.apply(page);
+        if let Some(a) = r.state.pending.first() {
+            println!("ASK {a:?}");
+            answered += usize::from(f.mgr.answer_chat(pane, &a.id, &allow()).is_ok());
+        }
+    }
+    println!("{:#?}\n{:#?}", r.items, r.state);
+    assert!(answered > 0, "it asked");
+    assert!(f.root.join("work/a.txt").exists());
+
+    // On in the agent's own terminal, and back.
+    let term = f
+        .mgr
+        .open_chat_in_terminal(
+            pane,
+            TermSize {
+                cols: 100,
+                rows: 30,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(f.mgr.send_chat(pane, said("no")).await.is_err());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    // "Do you trust the files in this folder?"
+    f.mgr.send_prompt(term.id, "1").unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    f.mgr
+        .send_prompt(term.id, "Reply with just: ZEBRA")
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    f.mgr.kill_pane(term.id, KillSignal::Hangup).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(Instant::now() < end, "not taken back: {:#?}", r.items);
+        let page = f.mgr.read_chat(pane, r.epoch, r.rev, 500).await.unwrap();
+        r.apply(page);
+        let zebra =
+            |i: &ChatItem| matches!(&i.body, ChatBody::Text { text, .. } if text.contains("ZEBRA"));
+        if r.state.terminal.is_none() && r.items.iter().any(zebra) {
+            break;
+        }
+    }
+    let before = turns(&r);
+    f.mgr
+        .send_chat(
+            pane,
+            said("Which animal did you name just now? One lower-case word."),
+        )
+        .await
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(40);
+    while turns(&r) == before {
+        assert!(Instant::now() < end);
+        let page = f.mgr.read_chat(pane, r.epoch, r.rev, 1000).await.unwrap();
+        r.apply(page);
+    }
+    println!("{:#?}", r.items);
+    let last = r.items.iter().rev().find_map(|i| match &i.body {
+        ChatBody::Text { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    assert!(last.unwrap().contains("zebra"));
+}
