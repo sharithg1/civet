@@ -102,6 +102,39 @@ that transcript as history. `OpenChatInTerminal` stops the chat's process and
 runs `claude --resume <id>` in a pane; until that pane exits, the chat takes
 no messages, and then it re-imports what happened there.
 
+## What only running it showed
+
+- A subagent may start in the background whatever was asked: its call is
+  answered at once (`tool_use_result.isAsync`), and it ends with a
+  `task_notification` naming the call. Its card runs until then.
+- The words of a refusal reach the agent as the tool's result. Sent bare it
+  takes them for output, so they are sent as the user's instruction, and the
+  card shows them without that preface.
+- What "always allow" grants can be several things at once (a command, a
+  folder, all edits). Too long for the button, it is written out above it.
+- `claude -p` does not ask whether to trust a folder; the terminal UI does.
+  A chat starts in a checkout the user added to Civet without that question,
+  and "Open in terminal" may show it.
+
+## Still for the terminal
+
+Signing in, and what only Claude Code's own UI has (`/config`, `/mcp`
+sign-ins, rewinding, …): "Open in terminal", and the chat goes on from there
+when that ends. `civet-cli` has no chat commands.
+
+## Trying it against the real claude
+
+Automated tests use `crates/civet-session/tests/fixtures/fake-claude.sh`.
+After a new `claude` release, by hand (it uses your login and a little of
+your limits):
+
+```sh
+CIVET_LIVE_CLAUDE=$(command -v claude) cargo test -p civet-session --test chat live -- --ignored --nocapture
+```
+
+Offscreen pictures of every state, light and dark: the `chat_shots` example
+of `civet-app` (feature `screenshot`).
+
 ## Phases
 
 1. Wire types, gates, client calls.
