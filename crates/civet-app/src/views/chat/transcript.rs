@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use civet_proto::{
-    ChatBody, ChatDelivery, ChatInput, ChatItem, ChatNotice, ChatNoticeKind, ChatOutcome,
+    ChatBody, ChatDelivery, ChatInput, ChatItem, ChatNotice, ChatNoticeKind, ChatOutcome, ChatTool,
     ChatToolDetail, image_marks,
 };
 use gpui::prelude::*;
@@ -26,7 +26,7 @@ use super::parts::{COLUMN, button, copy_button, small_link};
 use super::shimmer::shimmer;
 use super::{ChatEvent, ChatView};
 use crate::logic::attachments::{Piece, pieces};
-use crate::logic::chat::rows::{text_chunk, text_cuts};
+use crate::logic::chat::rows::{Fold, group_open, shown, text_chunk, text_cuts};
 use crate::logic::chat::words::{conversation, took, turn_text};
 use crate::logic::chat::{Applied, Body, Row, RowInput, RowKind, build_rows};
 use crate::logic::file_drop::is_image_path;
@@ -67,6 +67,13 @@ fn moved_anchor(old: &[Row], new: &[Row], anchor: ListOffset) -> Option<ListOffs
         let id = was.items().last()?;
         new.iter().position(|r| r.items().contains(id))
     })?;
+    // Closed, or in a group now: from the top of what stands for it.
+    if std::mem::discriminant(&new[found].kind) != std::mem::discriminant(&was.kind) {
+        return Some(ListOffset {
+            item_ix: found,
+            offset_in_item: px(0.),
+        });
+    }
     let gap = px(f32::from(new[found].gap) - f32::from(was.gap));
     Some(ListOffset {
         item_ix: found,
@@ -80,10 +87,12 @@ impl ChatView {
         if applied.reset {
             self.cuts.clear();
             self.codes.clear();
+            self.counts.clear();
             self.texts.retain(|k, _| matches!(k, TextKey::Ask));
         }
         for id in &applied.changed {
             self.cuts.remove(id);
+            self.counts.remove(id);
             for open in [false, true] {
                 if let Some(c) = self.codes.get_mut(&(*id, open)) {
                     c.stale = true;
@@ -188,11 +197,41 @@ impl ChatView {
         }
     }
 
+    /// Whether the user opened an item.
+    pub(super) fn is_open(&self, id: u64) -> bool {
+        self.open.get(&id) == Some(&true)
+    }
+
+    /// How much of a tool call shows.
+    pub(super) fn fold(&self, id: u64, t: &ChatTool) -> Fold {
+        shown(t, self.open.get(&id).copied())
+    }
+
+    /// Whether anything shows under a tool call's line.
+    pub(super) fn unfolded(&self, id: u64, t: &ChatTool) -> bool {
+        match self.fold(id, t) {
+            Fold::Nothing => false,
+            Fold::Part => Body::has_preview(t),
+            Fold::All => true,
+        }
+    }
+
     /// Opens or closes what is under an item.
     pub(super) fn toggle(&mut self, id: u64, cx: &mut Context<Self>) {
-        if !self.open.remove(&id) {
-            self.open.insert(id);
-        }
+        let open = match self.chat.read(cx).transcript().get(id).map(|i| &i.body) {
+            Some(ChatBody::Tool(t)) => self.unfolded(id, t),
+            _ => self.is_open(id),
+        };
+        self.show(id, Some(!open), cx);
+    }
+
+    /// Shows all of an item (true), nothing of it (false), or what shows by
+    /// itself (None).
+    pub(super) fn show(&mut self, id: u64, open: Option<bool>, cx: &mut Context<Self>) {
+        match open {
+            Some(open) => self.open.insert(id, open),
+            None => self.open.remove(&id),
+        };
         self.hold_place(cx);
         self.sync_rows(cx);
         self.remeasure(id);
@@ -200,13 +239,8 @@ impl ChatView {
     }
 
     pub(super) fn toggle_group(&mut self, ids: &[u64], cx: &mut Context<Self>) {
-        if ids.iter().any(|id| self.open_groups.contains(id)) {
-            for id in ids {
-                self.open_groups.remove(id);
-            }
-        } else {
-            self.open_groups.extend(ids);
-        }
+        let open = group_open(ids, &self.open_groups, &self.open);
+        self.open_groups.extend(ids.iter().map(|id| (*id, !open)));
         self.hold_place(cx);
         self.sync_rows(cx);
         cx.notify();
@@ -441,6 +475,7 @@ impl ChatView {
             }
             (RowKind::Detail(_), ChatBody::Tool(t)) => self.detail(id, t, cx).into_any_element(),
             (RowKind::Notice(_), ChatBody::Notice(n)) => self.notice(id, n, cx).into_any_element(),
+            (RowKind::Files(_), _) => self.files_changed(id, cx).into_any_element(),
             (
                 RowKind::TurnEnd(_),
                 ChatBody::TurnEnd {
@@ -530,7 +565,7 @@ impl ChatView {
                 ..
             })
         );
-        let open = id.is_some_and(|id| self.open.contains(&id));
+        let open = id.is_some_and(|id| self.is_open(id));
         let whole = input.text.trim();
         let short = shortened(whole);
         let shown = if open { whole } else { short.unwrap_or(whole) };
@@ -652,7 +687,7 @@ impl ChatView {
         };
         let id = item.id;
         let some = !thought.trim().is_empty();
-        let open = some && self.open.contains(&id);
+        let open = some && self.is_open(id);
         let label = match (streaming, duration_ms) {
             (true, _) => "Thinking".to_owned(),
             (false, Some(ms)) if *ms >= 1000 => format!("Thought for {}", took(*ms)),
@@ -660,10 +695,12 @@ impl ChatView {
         };
         let head = super::tools::line(("chat-thinking", id), some, open, cx)
             .debug_selector(move || format!("chat-thinking:{id}"))
+            .text_size(text::XS)
             .child(icon(IconName::Brain, 14., p.faint).flex_none())
-            .child(div().text_color(p.quiet).child(label))
+            .child(div().text_color(p.faint).child(label))
             .when(some, |d| {
-                d.child(super::tools::chevron(open, &p))
+                d.child(div().flex_1())
+                    .child(super::tools::chevron(open, &p))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(id, cx)))
             });
         let mut out = div().w_full().child(head);
@@ -996,6 +1033,9 @@ mod tests {
         assert_eq!(moved_anchor(&old, &new, at(1, 5.)), Some(at(2, 15.)));
         assert_eq!(moved_anchor(&old, &new, at(0, 0.)), Some(at(2, 10.)));
         assert_eq!(moved_anchor(&old, &new, at(3, 0.)), None);
+        // Output that closed: its call's line, not as far down as it was.
+        let code = row(RowKind::Code { id: 5, segment: 0 }, 4);
+        assert_eq!(moved_anchor(&[code], &new, at(0, 90.)), Some(at(2, 0.)));
     }
 
     #[test]

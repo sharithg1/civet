@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use civet_proto::{ChatBody, ChatItem, ChatOutcome, ChatTool, ChatToolDetail, ChatToolState};
 
+use super::words::changed_path;
+
 use super::Transcript;
 
 /// Bytes of Markdown after which a text is cut at the next place that
@@ -28,7 +30,8 @@ pub enum RowKind {
         chunk: usize,
     },
     Thinking(u64),
-    /// Several quiet tool calls in a row, as one line.
+    /// Several tool calls in a row that need no look, as one line, with the
+    /// thoughts between them.
     Group(Vec<u64>),
     /// A tool call's line.
     Tool(u64),
@@ -41,6 +44,8 @@ pub enum RowKind {
     /// subagent's result).
     Detail(u64),
     Notice(u64),
+    /// The files changed in the turn that ended with this item.
+    Files(u64),
     TurnEnd(u64),
     /// A message on its way, by its place in the view's list.
     Sending(usize),
@@ -69,6 +74,7 @@ impl Row {
             | RowKind::Code { id, .. }
             | RowKind::Detail(id)
             | RowKind::Notice(id)
+            | RowKind::Files(id)
             | RowKind::TurnEnd(id) => std::slice::from_ref(id),
             RowKind::Group(ids) => ids,
             RowKind::Older | RowKind::Sending(_) | RowKind::Working => &[],
@@ -76,13 +82,42 @@ impl Row {
     }
 }
 
+/// How much of a tool call shows under its line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fold {
+    Nothing,
+    /// The end of the output, the start of a diff.
+    Part,
+    All,
+}
+
+/// How much of `tool` shows: what the user chose for it (opened or closed),
+/// else nothing once it went well, and a part while it runs, waits or after
+/// it failed.
+pub fn shown(tool: &ChatTool, choice: Option<bool>) -> Fold {
+    match (choice, tool.state) {
+        (Some(true), _) => Fold::All,
+        (Some(false), _) | (None, ChatToolState::Done | ChatToolState::Denied) => Fold::Nothing,
+        (None, _) => Fold::Part,
+    }
+}
+
+/// Whether the group of `ids` is open: as the user left it. A call opened
+/// before it was in a group opens the group it comes into.
+pub fn group_open(ids: &[u64], groups: &HashMap<u64, bool>, open: &HashMap<u64, bool>) -> bool {
+    ids.iter().any(|id| match groups.get(id) {
+        Some(open) => *open,
+        None => open.get(id) == Some(&true),
+    })
+}
+
 /// What the rows depend on.
 pub struct RowInput<'a> {
     pub transcript: &'a Transcript,
-    /// Items the user opened. A group is open when any of its items is in
-    /// `open_groups`.
-    pub open: &'a HashSet<u64>,
-    pub open_groups: &'a HashSet<u64>,
+    /// Items, and groups by their items, that the user opened (true) or
+    /// closed ([`shown`], [`group_open`]).
+    pub open: &'a HashMap<u64, bool>,
+    pub open_groups: &'a HashMap<u64, bool>,
     /// How many stretches a text has.
     pub chunks: &'a mut dyn FnMut(&ChatItem) -> usize,
     /// How many segments of code are under a tool call (0: none).
@@ -107,9 +142,22 @@ pub fn build_rows(mut input: RowInput<'_>) -> Vec<Row> {
     let transcript = input.transcript;
     let mut calls = HashSet::new();
     let mut children: HashMap<&str, Vec<&ChatItem>> = HashMap::new();
+    let mut rows = Rows::default();
+    // Of a turn that began before what is held, not every change is known.
+    let (mut whole, mut changed) = (!transcript.more_before(), false);
     for item in transcript.items() {
-        if let ChatBody::Tool(t) = &item.body {
-            calls.insert(t.call.as_str());
+        match &item.body {
+            ChatBody::Tool(t) => {
+                calls.insert(t.call.as_str());
+                changed |= changed_path(t).is_some();
+            }
+            ChatBody::TurnEnd { .. } if item.parent.is_none() => {
+                if whole && changed {
+                    rows.changed.insert(item.id);
+                }
+                (whole, changed) = (true, false);
+            }
+            _ => {}
         }
         if let Some(p) = &item.parent {
             children.entry(p).or_default().push(item);
@@ -124,7 +172,6 @@ pub fn build_rows(mut input: RowInput<'_>) -> Vec<Row> {
             Some(p) => !calls.contains(p.as_str()) && !transcript.more_before(),
         })
         .collect();
-    let mut rows = Rows::default();
     if transcript.more_before() {
         rows.push(RowKind::Older, 0);
     }
@@ -135,16 +182,20 @@ pub fn build_rows(mut input: RowInput<'_>) -> Vec<Row> {
     if input.working {
         rows.push(RowKind::Working, 0);
     }
-    rows.0
+    rows.list
 }
 
 #[derive(Default)]
-struct Rows(Vec<Row>);
+struct Rows {
+    list: Vec<Row>,
+    /// Ends of turns that changed files.
+    changed: HashSet<u64>,
+}
 
 impl Rows {
     fn push(&mut self, kind: RowKind, depth: u8) {
-        let gap = self.0.last().map_or(0, |prev| gap(&prev.kind, &kind));
-        self.0.push(Row { kind, depth, gap });
+        let gap = self.list.last().map_or(0, |prev| gap(&prev.kind, &kind));
+        self.list.push(Row { kind, depth, gap });
     }
 }
 
@@ -159,6 +210,7 @@ fn gap(prev: &RowKind, next: &RowKind) -> u16 {
         (R::Text { id: a, .. }, R::Text { id: b, .. }) if a == b => 12,
         (_, R::User(_) | R::Sending(_)) => 28,
         (R::User(_) | R::Sending(_), _) => 18,
+        (_, R::Files(_)) => 16,
         (_, R::TurnEnd(_)) => 8,
         (a, b) if quiet(a) && quiet(b) => 2,
         (R::Code { .. } | R::Detail(_), b) if quiet(b) => 10,
@@ -175,10 +227,10 @@ fn level(
 ) {
     let mut i = 0;
     while i < items.len() {
-        let run = items[i..].iter().take_while(|x| is_quiet(x)).count();
-        if run >= 2 {
+        let run = run_of_calls(&items[i..]);
+        if run > 0 {
             let ids: Vec<u64> = items[i..i + run].iter().map(|x| x.id).collect();
-            let open = ids.iter().any(|id| input.open_groups.contains(id));
+            let open = group_open(&ids, input.open_groups, input.open);
             rows.push(RowKind::Group(ids), depth);
             if open {
                 for x in &items[i..i + run] {
@@ -193,14 +245,36 @@ fn level(
     }
 }
 
-/// A call that only looks at something, and needs nothing from the user.
-fn is_quiet(item: &ChatItem) -> bool {
-    matches!(&item.body, ChatBody::Tool(t)
-    if t.state != ChatToolState::Asking
-        && matches!(
-            t.detail,
-            ChatToolDetail::Read { .. } | ChatToolDetail::Search { .. } | ChatToolDetail::Web { .. }
-        ))
+/// How many of `items`, from the first, make one group: from a call to the
+/// last one before anything else than calls that [`folds`] and thoughts. 0
+/// for fewer than two calls.
+fn run_of_calls(items: &[&ChatItem]) -> usize {
+    let (mut calls, mut run) = (0, 0);
+    for (i, item) in items.iter().enumerate() {
+        match &item.body {
+            ChatBody::Tool(t) if folds(t) => (calls, run) = (calls + 1, i + 1),
+            ChatBody::Thinking {
+                streaming: false, ..
+            } if calls > 0 => {}
+            _ => break,
+        }
+    }
+    if calls >= 2 { run } else { 0 }
+}
+
+/// A call that says enough as one of several: it went well, or only looks
+/// at something. Not one that failed, was refused or waits for the user.
+fn folds(t: &ChatTool) -> bool {
+    use ChatToolDetail as D;
+    match t.state {
+        ChatToolState::Done => {
+            !matches!(t.detail, D::Agent { .. } | D::Question(_) | D::Plan { .. })
+        }
+        ChatToolState::Running | ChatToolState::Preparing => {
+            matches!(t.detail, D::Read { .. } | D::Search { .. } | D::Web { .. })
+        }
+        _ => false,
+    }
 }
 
 fn item_rows(
@@ -234,6 +308,9 @@ fn item_rows(
             outcome,
             duration_ms,
         } => {
+            if depth == 0 && rows.changed.contains(&id) {
+                rows.push(RowKind::Files(id), depth);
+            }
             if depth == 0 && (*outcome != ChatOutcome::Completed || *duration_ms > 0) {
                 rows.push(RowKind::TurnEnd(id), depth);
             }
@@ -250,7 +327,8 @@ fn tool_rows(
     input: &mut RowInput<'_>,
 ) {
     let id = item.id;
-    let open = input.open.contains(&id);
+    let shown = shown(tool, input.open.get(&id).copied());
+    let open = shown == Fold::All;
     rows.push(RowKind::Tool(id), depth);
     match &tool.detail {
         ChatToolDetail::Agent { .. } if open => {
@@ -270,6 +348,7 @@ fn tool_rows(
         {
             rows.push(RowKind::Detail(id), depth);
         }
+        _ if shown == Fold::Nothing => {}
         _ => {
             let n = (input.segments)(item, open);
             for segment in 0..if open { n } else { n.min(1) } {
@@ -424,8 +503,8 @@ mod tests {
         .unwrap();
         build_rows(RowInput {
             transcript: &t,
-            open: &open.iter().copied().collect(),
-            open_groups: &groups.iter().copied().collect(),
+            open: &open.iter().map(|id| (*id, true)).collect(),
+            open_groups: &groups.iter().map(|id| (*id, true)).collect(),
             chunks: &mut |_| 1,
             segments: &mut |i, open| {
                 crate::logic::chat::Body::of(
@@ -484,6 +563,154 @@ mod tests {
                 (RowKind::Tool(3), 0)
             ]
         );
+    }
+
+    fn command(id: u64, state: ChatToolState) -> ChatItem {
+        let mut c = tool(
+            id,
+            ChatToolDetail::Command {
+                command: "ls".into(),
+                description: None,
+                background: false,
+            },
+        );
+        if let ChatBody::Tool(t) = &mut c.body {
+            t.state = state;
+        }
+        c
+    }
+
+    fn thought(id: u64) -> ChatItem {
+        item(
+            id,
+            ChatBody::Thinking {
+                text: "hm".into(),
+                streaming: false,
+                duration_ms: None,
+            },
+        )
+    }
+
+    fn turn_end(id: u64) -> ChatItem {
+        item(
+            id,
+            ChatBody::TurnEnd {
+                outcome: ChatOutcome::Completed,
+                duration_ms: 5,
+            },
+        )
+    }
+
+    #[test]
+    fn what_went_well_is_closed_and_the_rest_shows() {
+        use ChatToolState as S;
+        for (state, code) in [
+            (S::Done, false),
+            (S::Denied, false),
+            (S::Running, true),
+            (S::Asking, true),
+            (S::Failed, true),
+            (S::Interrupted, true),
+        ] {
+            let n = rows(vec![command(1, state)], false, &[], &[]).len();
+            assert_eq!(n == 2, code, "{state:?}");
+            let ChatBody::Tool(t) = command(1, state).body else {
+                unreachable!()
+            };
+            // What the user chose stays, whatever becomes of the call.
+            assert_eq!(shown(&t, Some(true)), Fold::All);
+            assert_eq!(shown(&t, Some(false)), Fold::Nothing);
+        }
+    }
+
+    #[test]
+    fn calls_group_over_thoughts_but_not_over_what_matters() {
+        use ChatToolState as S;
+        let items = vec![
+            thought(1),
+            command(2, S::Done),
+            thought(3),
+            read(4),
+            thought(5),
+            text(6),
+            command(7, S::Done),
+            command(8, S::Failed),
+            command(9, S::Done),
+            command(10, S::Done),
+            command(11, S::Running),
+        ];
+        assert_eq!(
+            kinds(&rows(items.clone(), false, &[], &[])),
+            [
+                RowKind::Thinking(1),
+                RowKind::Group(vec![2, 3, 4]),
+                RowKind::Thinking(5),
+                RowKind::Text { id: 6, chunk: 0 },
+                RowKind::Tool(7),
+                RowKind::Tool(8),
+                RowKind::Code { id: 8, segment: 0 },
+                RowKind::Group(vec![9, 10]),
+                RowKind::Tool(11),
+                RowKind::Code { id: 11, segment: 0 },
+            ]
+            .map(|k| (k, 0))
+        );
+        // Opened, everything is there in order.
+        assert_eq!(
+            kinds(&rows(items, false, &[], &[4]))[2..5],
+            [
+                (RowKind::Tool(2), 1),
+                (RowKind::Thinking(3), 1),
+                (RowKind::Tool(4), 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_opened_before_it_was_grouped_stays_open() {
+        let (open, none) = (HashMap::from([(3, true)]), HashMap::new());
+        assert!(group_open(&[2, 3], &none, &open));
+        assert!(!group_open(&[2, 4], &none, &open));
+        // Until the group is closed; one that joins later is seen again.
+        let closed = HashMap::from([(2, false), (3, false)]);
+        assert!(!group_open(&[2, 3], &closed, &open));
+        let open = HashMap::from([(3, true), (4, true)]);
+        assert!(group_open(&[2, 3, 4], &closed, &open));
+    }
+
+    #[test]
+    fn a_turn_that_changed_files_ends_with_them() {
+        let write = |id| {
+            tool(
+                id,
+                ChatToolDetail::Write {
+                    path: "a".into(),
+                    content: ChatText::default(),
+                },
+            )
+        };
+        let ends = |items, more| -> Vec<RowKind> {
+            rows(items, more, &[], &[])
+                .into_iter()
+                .map(|r| r.kind)
+                .filter(|k| matches!(k, RowKind::Files(_) | RowKind::TurnEnd(_)))
+                .collect()
+        };
+        let items = vec![
+            write(1),
+            turn_end(2),
+            read(3),
+            turn_end(4),
+            agent(5),
+            child(write(6), 5),
+            turn_end(7),
+        ];
+        let later = [RowKind::TurnEnd(4), RowKind::Files(7), RowKind::TurnEnd(7)];
+        let mut all = vec![RowKind::Files(2), RowKind::TurnEnd(2)];
+        all.extend(later.clone());
+        assert_eq!(ends(items.clone(), false), all);
+        // The first turn's start isn't held: its list would lack some.
+        assert_eq!(ends(items, true)[1..], later);
     }
 
     #[test]

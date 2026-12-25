@@ -73,13 +73,16 @@ impl Body {
     /// when `open` for the rest. None when there is nothing.
     pub fn of(tool: &ChatTool, open: bool) -> Option<Self> {
         let body = match &tool.detail {
-            ChatToolDetail::Command { command, .. } => {
+            ChatToolDetail::Command {
+                command,
+                description,
+                ..
+            } => {
                 let mut b = Self {
                     tail: true,
                     ..Self::default()
                 };
-                // The header has a one-line command already.
-                if open && (command.contains('\n') || command.chars().count() > 80) {
+                if open && command_apart(command, description.as_deref()) {
                     b.lang = Some("bash");
                     b.new = command.clone();
                     b.lines = numbered_rows(LineKind::Command, command);
@@ -284,6 +287,14 @@ impl Body {
         }
         out
     }
+}
+
+/// Whether an open command has the command itself under its line: the line
+/// has it already when it is short and nothing else describes it.
+pub fn command_apart(command: &str, description: Option<&str>) -> bool {
+    description.is_some_and(|d| !d.is_empty())
+        || command.contains('\n')
+        || command.chars().count() > 80
 }
 
 /// The lines of `text` as `kind`, each at its own row.
@@ -563,6 +574,13 @@ mod tests {
         let b = Body::of(&tool(cmd("a\nb"), Some("out")), true).unwrap();
         assert_eq!(drawn(&b), ["$a", "$b", " out"]);
         assert_eq!(b.lines[2].row, usize::MAX, "output isn't highlighted");
+        let described = ChatToolDetail::Command {
+            command: "ls".into(),
+            description: Some("List".into()),
+            background: false,
+        };
+        let b = Body::of(&tool(described, Some("out")), true).unwrap();
+        assert_eq!(drawn(&b), ["$ls", " out"], "its line has the words only");
         let b = Body::proposed(&cmd("ls")).unwrap();
         assert_eq!(drawn(&b), ["$ls"], "asked about, it is there however short");
         assert!(!Body::has_preview(&tool(cmd("ls"), Some("\u{1b}[0m\n"))));

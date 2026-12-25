@@ -14,8 +14,10 @@ use gpui_base::SelectableText;
 use super::markdown::TextKey;
 use super::parts::{copy_button, small_link};
 use super::{ChatEvent, ChatView};
-use crate::logic::chat::words::{answers, group_label, is_over, took, tool_label};
-use crate::logic::chat::{Body, Line, LineKind};
+use crate::logic::chat::body::command_apart;
+use crate::logic::chat::rows::group_open;
+use crate::logic::chat::words::{LineCounts, answers, group_label, is_over, took, tool_label};
+use crate::logic::chat::{Body, Fold, Line, LineKind};
 use crate::logic::highlight::{HighlightLines, highlight};
 use crate::theme::{ActivePalette as _, MONO_FONT, Palette, radius, text};
 use crate::views::chrome::{IconName, icon};
@@ -64,6 +66,23 @@ impl Code {
 
 /// Code by item, open or closed.
 pub type Codes = HashMap<(u64, bool), Code>;
+
+/// Lines added and taken away, by item.
+pub type Counts = HashMap<u64, LineCounts>;
+
+/// The lines `tool` adds and takes away, compared once.
+pub fn line_counts(known: &mut Counts, id: u64, tool: &ChatTool) -> LineCounts {
+    let edits = matches!(
+        tool.detail,
+        ChatToolDetail::Edit { .. } | ChatToolDetail::Write { .. }
+    );
+    if !edits {
+        return None;
+    }
+    *known
+        .entry(id)
+        .or_insert_with(|| Body::of(tool, false)?.counts)
+}
 
 /// The code under `tool`, made again if the item changed.
 pub fn code<'a>(codes: &'a mut Codes, id: u64, tool: &ChatTool, open: bool) -> Option<&'a Code> {
@@ -136,9 +155,11 @@ pub fn tool_icon(detail: &ChatToolDetail) -> IconName {
 fn opens(tool: &ChatTool) -> bool {
     let out = tool.output.as_ref().is_some_and(|o| !o.text.is_empty());
     match &tool.detail {
-        ChatToolDetail::Command { command, .. } => {
-            out || command.contains('\n') || command.chars().count() > 80
-        }
+        ChatToolDetail::Command {
+            command,
+            description,
+            ..
+        } => out || command_apart(command, description.as_deref()),
         ChatToolDetail::Read { .. }
         | ChatToolDetail::Search { .. }
         | ChatToolDetail::Web { .. } => out,
@@ -151,7 +172,7 @@ fn opens(tool: &ChatTool) -> bool {
 }
 
 /// `+12 −3`.
-fn counts((add, del): (usize, usize), p: &Palette) -> Div {
+pub fn counts((add, del): (usize, usize), p: &Palette) -> Div {
     div()
         .flex_none()
         .flex()
@@ -296,10 +317,22 @@ pub fn colour(
 }
 
 impl ChatView {
-    pub(super) fn tool_line(&self, id: u64, t: &ChatTool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn tool_line(&mut self, id: u64, t: &ChatTool, cx: &mut Context<Self>) -> Div {
         let p = cx.palette().clone();
-        let label = tool_label(t, &self.info.cwd);
-        let (opens, open) = (opens(t), self.open.contains(&id));
+        let mut label = tool_label(t, &self.info.cwd);
+        let (opens, open) = (opens(t), self.unfolded(id, t));
+        let all = self.fold(id, t) == Fold::All;
+        let done = t.state == ChatToolState::Done;
+        // Its words say what it did; the command is under them.
+        if done
+            && let ChatToolDetail::Command {
+                description: Some(d),
+                ..
+            } = &t.detail
+            && !d.is_empty()
+        {
+            label.target = None;
+        }
         let bad = matches!(t.state, ChatToolState::Failed);
         let status = match t.state {
             ChatToolState::Failed => Some(("Failed", p.status_err_text)),
@@ -308,6 +341,7 @@ impl ChatView {
             }
             ChatToolState::Interrupted => Some(("Stopped", p.quiet)),
             ChatToolState::Asking => Some(("Waiting for you", p.status_wait)),
+            ChatToolState::Done if open => Some(("Done", p.faint)),
             _ => None,
         };
         let tint = match t.state {
@@ -316,14 +350,7 @@ impl ChatView {
             ChatToolState::Running | ChatToolState::Preparing => p.status_run,
             _ => p.faint,
         };
-        let changed = match &t.detail {
-            ChatToolDetail::Edit { .. } | ChatToolDetail::Write { .. } => self
-                .codes
-                .get(&(id, open))
-                .and_then(|c| c.body.counts)
-                .or_else(|| Body::of(t, false)?.counts),
-            _ => None,
-        };
+        let changed = line_counts(&mut self.counts, id, t);
         let mut note = label.note.clone();
         let mut now = None;
         if let ChatToolDetail::Agent { .. } = &t.detail {
@@ -361,7 +388,8 @@ impl ChatView {
                     })
                     .min_w_0()
                     .truncate()
-                    .text_color(p.soft)
+                    // Under the agent's words, unless it needs a look.
+                    .text_color(if done && !open { p.quiet } else { p.soft })
                     .child(label.text),
             )
             .when_some(label.target, |d, target| {
@@ -372,7 +400,7 @@ impl ChatView {
                         .truncate()
                         .font_family(MONO_FONT)
                         .text_size(text::XS)
-                        .text_color(p.quiet)
+                        .text_color(if done { p.faint } else { p.quiet })
                         .when_some(file, |d, (path, line)| {
                             d.debug_selector(move || format!("chat-file:{id}"))
                                 .cursor_pointer()
@@ -398,6 +426,7 @@ impl ChatView {
                 )
             })
             .when_some(changed, |d, c| d.child(counts(c, &p)))
+            .child(div().flex_1())
             .when_some(status, |d, (s, color)| {
                 d.child(
                     div()
@@ -417,11 +446,24 @@ impl ChatView {
                 )
             })
             .when(opens, |d| d.child(chevron(open, &p)));
-        // A command's output is there anyway.
-        let why = (bad && !open && !matches!(t.detail, ChatToolDetail::Command { .. }))
+        // Not where the output shows anyway; a change's never does.
+        let edits = matches!(
+            t.detail,
+            ChatToolDetail::Edit { .. } | ChatToolDetail::Write { .. }
+        );
+        let command = matches!(t.detail, ChatToolDetail::Command { .. });
+        let lines = if all { usize::MAX } else { 3 };
+        let why = (bad && (edits || !all) && !(command && open))
             .then_some(t.output.as_ref())
             .flatten()
-            .map(|o| o.text.trim().lines().take(3).collect::<Vec<_>>().join("\n"))
+            .map(|o| {
+                o.text
+                    .trim()
+                    .lines()
+                    .take(lines)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
             .filter(|w| !w.is_empty());
         let under = |d: Div| d.pl(px(22.)).text_size(text::XS).line_height(text::XS_LINE);
         div()
@@ -439,7 +481,7 @@ impl ChatView {
             })
     }
 
-    pub(super) fn group_line(&self, ids: &[u64], cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn group_line(&mut self, ids: &[u64], cx: &mut Context<Self>) -> Stateful<Div> {
         let p = cx.palette().clone();
         let transcript = self.chat.read(cx).transcript();
         let tools: Vec<&ChatTool> = ids
@@ -450,17 +492,30 @@ impl ChatView {
             })
             .collect();
         let busy = tools.iter().any(|t| !is_over(t.state));
-        let failed = tools
-            .iter()
-            .filter(|t| t.state == ChatToolState::Failed)
-            .count();
+        let looks = tools.iter().all(|t| {
+            matches!(
+                t.detail,
+                ChatToolDetail::Read { .. }
+                    | ChatToolDetail::Search { .. }
+                    | ChatToolDetail::Web { .. }
+            )
+        });
+        let ran: u64 = tools.iter().filter_map(|t| t.duration_ms).sum();
         let label = group_label(tools.iter().copied());
         // While it goes on: what it is at.
         let now = tools
             .last()
             .filter(|_| busy)
             .and_then(|t| tool_label(t, &self.info.cwd).target);
-        let open = ids.iter().any(|id| self.open_groups.contains(id));
+        let open = group_open(ids, &self.open_groups, &self.open);
+        let known = &mut self.counts;
+        let changed = ids
+            .iter()
+            .filter_map(|id| match &transcript.get(*id)?.body {
+                ChatBody::Tool(t) => line_counts(known, *id, t),
+                _ => None,
+            })
+            .reduce(|a, b| (a.0 + b.0, a.1 + b.1));
         let first = ids.first().copied().unwrap_or(0);
         let ids = ids.to_vec();
         line(("chat-group", first), true, open, cx)
@@ -468,13 +523,23 @@ impl ChatView {
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&ids, cx)))
             .child(
                 icon(
-                    IconName::Search,
+                    if looks {
+                        IconName::Search
+                    } else {
+                        IconName::Layers
+                    },
                     14.,
                     if busy { p.status_run } else { p.faint },
                 )
                 .flex_none(),
             )
-            .child(div().flex_none().text_color(p.soft).child(label))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if open { p.soft } else { p.quiet })
+                    .child(label),
+            )
             .when_some(now, |d, now| {
                 d.child(
                     div()
@@ -486,13 +551,15 @@ impl ChatView {
                         .child(now),
                 )
             })
-            .when(failed > 0, |d| {
+            .when_some(changed, |d, c| d.child(counts(c, &p)))
+            .child(div().flex_1())
+            .when(ran >= 1000 && !busy, |d| {
                 d.child(
                     div()
                         .flex_none()
                         .text_size(text::XS)
-                        .text_color(p.quiet)
-                        .child(format!("{failed} failed")),
+                        .text_color(p.faint)
+                        .child(took(ran)),
                 )
             })
             .child(chevron(open, &p))
@@ -506,7 +573,7 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let open = self.open.contains(&id);
+        let open = self.fold(id, t) == Fold::All;
         if code(&mut self.codes, id, t, open).is_none() {
             return div().into_any_element();
         }
@@ -537,7 +604,9 @@ impl ChatView {
                 .child(
                     small_link("more", label, cx)
                         .debug_selector(move || format!("chat-more:{id}"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(id, cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show(id, (!open).then_some(true), cx)
+                        })),
                 )
         });
         let chat = self.chat.clone();
@@ -575,7 +644,9 @@ impl ChatView {
                         .child(copy_button("copy", "Copy", cx, move |cx| {
                             match chat.read(cx).transcript().get(id).map(|i| &i.body) {
                                 Some(ChatBody::Tool(t)) => {
-                                    Body::of(t, false).map_or_else(String::new, |b| b.text())
+                                    // A command's output, without the command.
+                                    let all = !matches!(t.detail, ChatToolDetail::Command { .. });
+                                    Body::of(t, all).map_or_else(String::new, |b| b.text())
                                 }
                                 _ => String::new(),
                             }

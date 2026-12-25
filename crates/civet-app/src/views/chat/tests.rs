@@ -343,24 +343,26 @@ fn every_kind_of_item_is_drawn_closed_and_open(cx: &mut TestAppContext) {
     cx.run_until_parked();
     for sel in [
         "chat-thinking:2",
-        "chat-tool:10",
-        "chat-code:13:0",
+        "chat-group:10",
+        "chat-tool:17",
         "chat-notice:34",
+        "chat-files:40",
         "chat-working",
     ] {
         assert!(shows(sel, cx), "{sel}");
     }
-    // The two quiet calls are one line.
-    assert!(shows("chat-group:11", cx) && !shows("chat-tool:11", cx));
-    click("chat-group:11", cx);
-    assert!(shows("chat-tool:11", cx));
+    // The calls that went well are one line, up to the subagent's.
+    assert!(!shows("chat-tool:10", cx) && !shows("chat-tool:16", cx));
+    click("chat-group:10", cx);
+    assert!(shows("chat-tool:10", cx) && shows("chat-tool:16", cx));
+    assert!(!shows("chat-code:13:0", cx), "each closed");
     s.view.update(cx, |v, cx| {
         for id in 2..21 {
             v.toggle(id, cx);
         }
     });
     cx.run_until_parked();
-    for sel in ["chat-code:11:0", "chat-code:20:0"] {
+    for sel in ["chat-code:11:0", "chat-code:13:0", "chat-code:20:0"] {
         assert!(shows(sel, cx), "{sel}");
     }
     // Its themes and a narrow pane too.
@@ -379,6 +381,140 @@ fn every_kind_of_item_is_drawn_closed_and_open(cx: &mut TestAppContext) {
     assert!(s.has(|e| *e == ChatEvent::SignIn));
     let copied = s.view.read_with(cx, |v, cx| v.conversation_text(cx));
     assert!(copied.contains("> Edited `a.rs`"), "{copied}");
+}
+
+/// A command in `state`, with 30 lines of output.
+fn ran(id: u64, state: ChatToolState) -> ChatChange {
+    let out: String = (0..30).map(|i| format!("line {i}\n")).collect();
+    put(
+        id,
+        ChatBody::Tool(ChatTool {
+            call: format!("c{id}"),
+            name: "Bash".into(),
+            detail: ChatToolDetail::Command {
+                command: "make".into(),
+                description: Some("Build it".into()),
+                background: false,
+            },
+            state,
+            output: Some(ChatText {
+                text: out,
+                clipped: 0,
+            }),
+            duration_ms: Some(2000),
+        }),
+    )
+}
+
+#[gpui::test]
+fn a_call_closes_once_it_went_well_unless_the_user_opened_it(cx: &mut TestAppContext) {
+    use ChatToolState as S;
+    let items = vec![ran(1, S::Running), says(2, "and"), ran(3, S::Running)];
+    let (s, cx) = open(items, working(), false, cx);
+    cx.simulate_resize(size(px(900.), px(2000.)));
+    cx.run_until_parked();
+    assert!(shows("chat-code:1:0", cx) && shows("chat-code:3:0", cx));
+    click("chat-more:3", cx);
+    s.push(11, vec![ran(1, S::Done), ran(3, S::Done)], cx);
+    assert!(!shows("chat-code:1:0", cx), "nothing to see");
+    assert!(shows("chat-code:3:0", cx), "the user opened it");
+    // Another comes after it: they are a group, open for its sake.
+    s.push(12, vec![ran(4, S::Done), says(5, "more")], cx);
+    assert!(shows("chat-group:3", cx) && shows("chat-code:3:0", cx));
+    assert!(shows("chat-tool:4", cx) && !shows("chat-code:4:0", cx));
+    click("chat-group:3", cx);
+    assert!(!shows("chat-tool:3", cx));
+    click("chat-group:3", cx);
+    assert!(shows("chat-code:3:0", cx), "as it was left");
+    // Closed and opened by its line.
+    click("chat-tool:3", cx);
+    assert!(!shows("chat-code:3:0", cx));
+    click("chat-tool:1", cx);
+    assert!(shows("chat-code:1:0", cx));
+}
+
+#[gpui::test]
+fn what_failed_shows_until_the_user_closes_it(cx: &mut TestAppContext) {
+    use ChatToolState as S;
+    let items = vec![ran(1, S::Done), ran(2, S::Failed), ran(3, S::Done)];
+    let (s, cx) = open(items, ChatState::default(), false, cx);
+    cx.simulate_resize(size(px(900.), px(2000.)));
+    cx.run_until_parked();
+    assert!(!shows("chat-group:1", cx), "it stands alone");
+    assert!(shows("chat-code:2:0", cx));
+    let lines = |s: &Seen, cx: &mut VisualTestContext| {
+        let fold = |v: &ChatView, cx: &App| {
+            let t = v.chat.read(cx).transcript().get(2).cloned().unwrap();
+            let ChatBody::Tool(t) = t.body else { panic!() };
+            v.fold(2, &t)
+        };
+        s.view.read_with(cx, fold)
+    };
+    use crate::logic::chat::Fold;
+    assert_eq!(lines(&s, cx), Fold::Part);
+    click("chat-more:2", cx);
+    assert_eq!(lines(&s, cx), Fold::All);
+    click("chat-more:2", cx);
+    assert_eq!(lines(&s, cx), Fold::Part, "less, not nothing");
+    click("chat-tool:2", cx);
+    assert_eq!(lines(&s, cx), Fold::Nothing);
+    s.push(11, vec![ran(2, S::Failed), says(4, "hm")], cx);
+    assert!(!shows("chat-code:2:0", cx));
+}
+
+#[gpui::test]
+fn a_turns_changed_files_open_their_diffs(cx: &mut TestAppContext) {
+    let write = |id: u64, path: String| {
+        tool(
+            id,
+            ChatToolDetail::Write {
+                path,
+                content: ChatText {
+                    text: "a\nb\n".into(),
+                    clipped: 0,
+                },
+            },
+        )
+    };
+    let mut items: Vec<ChatChange> = (1..11)
+        .map(|i| write(i, format!("/w/src/f{i}.rs")))
+        .collect();
+    items.push(put(
+        20,
+        ChatBody::TurnEnd {
+            outcome: ChatOutcome::Completed,
+            duration_ms: 5,
+        },
+    ));
+    let (s, cx) = open(items, ChatState::default(), false, cx);
+    assert!(shows("chat-files:20", cx) && !shows("chat-changed:20:6", cx));
+    click("chat-changed:20:1", cx);
+    assert!(s.has(|e| *e == ChatEvent::OpenDiff("src/f2.rs".into())));
+    click("chat-review:20", cx);
+    assert!(s.has(|e| *e == ChatEvent::ReviewChanges));
+    click("chat-files-more:20", cx);
+    assert!(shows("chat-changed:20:9", cx));
+}
+
+#[gpui::test]
+fn the_context_opens_its_tokens(cx: &mut TestAppContext) {
+    let state = ChatState {
+        context: Some(ChatContext {
+            used: 1000,
+            max: 4000,
+        }),
+        ..ChatState::default()
+    };
+    let (s, cx) = open(vec![says(1, "hi")], state, false, cx);
+    assert!(!shows("chat-usage", cx));
+    click("chat-meter", cx);
+    assert!(shows("chat-usage", cx));
+    let says_what =
+        |s: &Seen, cx: &mut VisualTestContext| s.view.read_with(cx, |v, _| v.placeholder.clone());
+    let named = says_what(&s, cx);
+    assert!(named.starts_with("Message "), "{named}");
+    s.state(11, working(), cx);
+    assert!(says_what(&s, cx).starts_with("Add instructions"));
 }
 
 #[gpui::test]

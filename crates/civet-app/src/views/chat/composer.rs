@@ -18,6 +18,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Textarea;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_component::popover::Popover;
 use gpui_component::progress::ProgressCircle;
 use gpui_component::{Disableable as _, Sizable as _};
 
@@ -30,7 +31,8 @@ use crate::logic::chat::compose::{
 };
 use crate::logic::chat::words::{local_limit_line, todo_count, took};
 use crate::logic::usage::{format_tokens, format_usd};
-use crate::logic::worktree_view::now_ms;
+use crate::logic::worktree_view::{agent_name, now_ms};
+use crate::models::chat::Chat;
 use crate::theme::{ActivePalette as _, ButtonDisabledExt as _, MONO_FONT, radius, text};
 use crate::views::chrome::{IconName, TooltipExt as _, file_icon, icon, icon_button};
 use crate::views::pasted_images::{Paste, PastedImages};
@@ -537,11 +539,10 @@ impl ChatView {
                 );
         }
         let placeholder = match chat.state() {
-            _ if !chat.connected() => "Not connected",
-            s if s.read_only => "Ask about this code",
-            _ if chat.working() => "Add something while it works",
-            _ if chat.transcript().is_empty() => "Describe a task or ask a question",
-            _ => "Reply",
+            _ if !chat.connected() => "Not connected".to_owned(),
+            _ if chat.working() => "Add instructions while working\u{2026}".to_owned(),
+            s if s.read_only => "Ask about this code".to_owned(),
+            _ => format!("Message {}\u{2026}", agent_name(&self.info)),
         };
         let ring = p.ring;
         let field = Textarea::new(&self.input)
@@ -561,7 +562,7 @@ impl ChatView {
                 move |token, _, cx| PastedImages::render_token(&pasted, token, cx)
             });
         if self.placeholder != placeholder {
-            self.placeholder = placeholder;
+            self.placeholder.clone_from(&placeholder);
             self.input
                 .update(cx, |i, cx| i.set_placeholder(placeholder, window, cx));
         }
@@ -786,30 +787,16 @@ impl ChatView {
             })
     }
 
-    /// How full the context is; limits and cost in its tooltip.
-    fn render_meter(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    /// How full the context is; a click shows the tokens, limits and cost.
+    fn render_meter(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = cx.palette();
         let chat = self.chat.read(cx);
         let s = chat.state();
-        let mut about = Vec::new();
-        let mut percent = 0.;
-        if let Some(c) = s.context.filter(|c| c.max > 0) {
-            percent = (c.used as f32 / c.max as f32 * 100.).min(100.);
-            about.push(format!(
-                "{} of {} tokens in context",
-                format_tokens(c.used),
-                format_tokens(c.max)
-            ));
-        }
-        let now = now_ms();
-        about.extend(s.limits.iter().map(|l| local_limit_line(l, now)));
-        if s.cost_micros > 0 {
-            about.push(format!("About {} so far", format_usd(s.cost_micros)));
-        }
-        if about.is_empty() {
+        let context = s.context.filter(|c| c.max > 0);
+        if context.is_none() && s.limits.is_empty() && s.cost_micros == 0 {
             return None;
         }
-        about.extend(chat.catalog().plan.clone());
+        let percent = context.map_or(0., |c| (c.used as f32 / c.max as f32 * 100.).min(100.));
         let limit = s.limits.iter().map(|l| l.used_percent).max().unwrap_or(0);
         let reached = s.limits.iter().any(|l| l.reached);
         let color = if reached || percent >= 95. {
@@ -819,27 +806,37 @@ impl ChatView {
         } else {
             p.quiet
         };
+        let trigger = Button::new("chat-meter")
+            .ghost()
+            .h(px(26.))
+            .px(px(6.))
+            .debug_selector(|| "chat-meter".into())
+            .accessibility_label(format!("Context: {percent:.0}% used"))
+            .tooltip("Context and usage")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(text::XS)
+                    .text_color(p.quiet)
+                    .child(
+                        ProgressCircle::new("chat-context")
+                            .with_size(px(13.))
+                            .color(color)
+                            .value(percent),
+                    )
+                    .when(!self.narrow(), |d| d.child(format!("{percent:.0}%"))),
+            );
+        let chat = self.chat.clone();
         Some(
-            div()
-                .id("chat-meter")
-                .debug_selector(|| "chat-meter".into())
-                .h(px(26.))
-                .px(px(6.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .text_size(text::XS)
-                .text_color(p.quiet)
-                .child(
-                    ProgressCircle::new("chat-context")
-                        .with_size(px(13.))
-                        .color(color)
-                        .value(percent)
-                        .accessibility_label("Context used"),
-                )
-                .when(!self.narrow(), |d| d.child(format!("{percent:.0}%")))
-                .tip(about.join("\n")),
+            Popover::new("chat-usage")
+                .anchor(gpui::Anchor::BottomRight)
+                .offset(px(6.))
+                .p_0()
+                .trigger(trigger)
+                .content(move |_, _, cx| usage(chat.read(cx), cx))
+                .into_any_element(),
         )
     }
 
@@ -1119,14 +1116,61 @@ impl ChatView {
     }
 }
 
+/// The context, limits and cost of `chat`, a line each.
+fn usage(chat: &Chat, cx: &gpui::App) -> Div {
+    let p = cx.palette();
+    let s = chat.state();
+    let line = |what: &'static str, n: String| {
+        div()
+            .flex()
+            .justify_between()
+            .gap(px(16.))
+            .child(div().text_color(p.quiet).child(what))
+            .child(div().text_color(p.body).child(n))
+    };
+    let now = now_ms();
+    let mut lines = Vec::new();
+    if let Some(c) = s.context.filter(|c| c.max > 0) {
+        let tokens = |n| format!("{} tokens", format_tokens(n));
+        lines.push(line("Context used", tokens(c.used)));
+        lines.push(line("Context free", tokens(c.max.saturating_sub(c.used))));
+        lines.push(line("Context size", tokens(c.max)));
+    }
+    if s.cost_micros > 0 {
+        lines.push(line(
+            "Cost so far",
+            format!("about {}", format_usd(s.cost_micros)),
+        ));
+    }
+    if let Some(plan) = &chat.catalog().plan {
+        lines.push(line("Plan", plan.clone()));
+    }
+    lines.extend(
+        s.limits
+            .iter()
+            .map(|l| div().text_color(p.quiet).child(local_limit_line(l, now))),
+    );
+    div()
+        .debug_selector(|| "chat-usage".into())
+        .w(px(260.))
+        .px(px(14.))
+        .py(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .text_size(text::XS)
+        .line_height(text::XS_LINE)
+        .children(lines)
+}
+
 /// A round button with an icon.
 fn round(id: &'static str, name: IconName, label: &'static str) -> Button {
     Button::new(id)
-        .size(px(26.))
+        .size(px(28.))
         .p(px(0.))
-        .rounded(px(13.))
+        .rounded(px(14.))
         .accessibility_label(label)
-        .icon(gpui_component::Icon::new(name).with_size(px(14.)))
+        .icon(gpui_component::Icon::new(name).with_size(px(16.)))
 }
 
 /// A choice from the catalog; None when there is nothing to say.

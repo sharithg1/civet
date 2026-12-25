@@ -1097,3 +1097,65 @@ fn a_chat_mounts_in_its_tab_and_keeps_its_draft(cx: &mut TestAppContext) {
     assert!(ws.read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).is_none()));
     assert_eq!(draft(vcx), None);
 }
+
+#[gpui::test]
+fn a_changed_file_of_a_chat_opens_its_diff_or_itself(cx: &mut TestAppContext) {
+    use crate::models::changes::install_git_models;
+    use crate::models::changes::tests::{FakeGit, modified, ok, status};
+    use crate::models::layout::Layout;
+    use crate::models::prefs::RightTab;
+    use crate::models::store::Tab;
+    use crate::views::chat::ChatEvent;
+
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    let git = Rc::new(FakeGit::default());
+    git.on_status(|| {
+        ok(civet_proto::GitStatusInfo {
+            staged: vec![modified("both.rs")],
+            unstaged: vec![modified("both.rs")],
+            ..status()
+        })
+    });
+    cx.update(|cx| install_git_models(git.clone(), cx));
+    state.store.update(cx, |s, cx| {
+        let mut p = pane(7);
+        p.info.worktree = Some(WorktreeId("main".into()));
+        p.info.agent = Some("claude".into());
+        (p.info.size.cols, p.info.size.rows) = (0, 0);
+        s.panes.get_mut("h").unwrap().insert(PaneId(7), p);
+        cx.notify();
+    });
+    let (root, vcx) = open_root(cx);
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.select_worktree("h", "main", cx))
+    });
+    draw(vcx);
+    let ws = vcx.update(|_, cx| root.read(cx).workspace().clone());
+    let view = ws
+        .read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).cloned())
+        .expect("mounted");
+    let open = |path: &str, vcx: &mut VisualTestContext| {
+        view.update(vcx, |_, cx| cx.emit(ChatEvent::OpenDiff(path.into())));
+        draw(vcx);
+        state.store.read_with(vcx, |s, _| {
+            let Some(Tab::File(t)) = s.workspaces[&ws_key("h", "main")].active() else {
+                panic!("no file tab")
+            };
+            (t.path.clone(), t.diff.as_ref().map(|d| d.side))
+        })
+    };
+    // What isn't staged yet is the latest.
+    let (path, side) = open("both.rs", vcx);
+    assert_eq!(path, "both.rs");
+    assert_eq!(side, Some(crate::models::store::DiffSide::Unstaged));
+    // Committed since: the file.
+    assert_eq!(open("gone.rs", vcx), ("gone.rs".into(), None));
+
+    view.update(vcx, |_, cx| cx.emit(ChatEvent::ReviewChanges));
+    draw(vcx);
+    let tab = state.layout.read_with(vcx, |l: &Layout, _| l.right_tab);
+    assert_eq!(tab, RightTab::Changes);
+}

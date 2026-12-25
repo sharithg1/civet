@@ -21,6 +21,75 @@ pub struct Label {
     pub note: Option<String>,
 }
 
+/// The file a call changed with an edit tool; None for any other call, and
+/// one that didn't go through.
+pub fn changed_path(tool: &ChatTool) -> Option<&str> {
+    match &tool.detail {
+        ChatToolDetail::Edit { path, .. } | ChatToolDetail::Write { path, .. }
+            if tool.state == ChatToolState::Done =>
+        {
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+/// Lines added and taken away, if known.
+pub type LineCounts = Option<(usize, usize)>;
+
+/// A file changed in a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    /// As [`display_path`].
+    pub path: String,
+    /// Lines added and taken away by the turn's edits, one after another;
+    /// None when they can't be told.
+    pub counts: LineCounts,
+}
+
+/// The files changed by the edit tools, a subagent's too, in the turn that
+/// ended with item `end`, in the order they were first changed. What
+/// commands changed isn't known. `counts` gives a call's lines.
+pub fn turn_files(
+    transcript: &Transcript,
+    end: u64,
+    cwd: &str,
+    counts: &mut dyn FnMut(u64, &ChatTool) -> LineCounts,
+) -> Vec<FileChange> {
+    let mut calls: Vec<(u64, &ChatTool, &str)> = transcript
+        .items()
+        .rev()
+        .skip_while(|i| i.id >= end)
+        .take_while(|i| i.parent.is_some() || !matches!(i.body, ChatBody::TurnEnd { .. }))
+        .filter_map(|i| match &i.body {
+            ChatBody::Tool(t) => Some((i.id, t, changed_path(t)?)),
+            _ => None,
+        })
+        .collect();
+    calls.reverse();
+    let mut files: Vec<FileChange> = Vec::new();
+    for (id, tool, path) in calls {
+        let path = display_path(path, cwd);
+        let known = match &tool.detail {
+            ChatToolDetail::Edit { edits, .. } => edits
+                .iter()
+                .all(|e| !e.all && e.old.clipped == 0 && e.new.clipped == 0),
+            ChatToolDetail::Write { content, .. } => content.clipped == 0,
+            _ => false,
+        };
+        let n = known.then(|| counts(id, tool)).flatten();
+        match files.iter_mut().find(|f| f.path == path) {
+            // Written again: what was there before is gone.
+            Some(f) if matches!(tool.detail, ChatToolDetail::Write { .. }) => f.counts = n,
+            Some(f) => {
+                f.counts = f.counts.zip(n).map(|(a, b)| (a.0 + b.0, a.1 + b.1));
+            }
+            None => files.push(FileChange { path, counts: n }),
+        }
+    }
+    files
+}
+
 /// Whether the call is over.
 pub fn is_over(state: ChatToolState) -> bool {
     !matches!(
@@ -188,9 +257,11 @@ pub fn todo_count(todos: &[ChatTodo]) -> String {
     format!("{done} of {}", todos.len())
 }
 
-/// A run of quiet calls: "Read 4 files, searched twice".
+/// A run of calls: "Read 4 files, searched twice, ran 3 commands".
 pub fn group_label<'a>(tools: impl IntoIterator<Item = &'a ChatTool>) -> String {
-    let (mut files, mut searches, mut pages, mut busy) = (Vec::new(), 0, 0, false);
+    let (mut files, mut edited) = (Vec::new(), Vec::new());
+    let (mut searches, mut pages, mut commands, mut others) = (0, 0, 0, 0);
+    let (mut todos, mut busy) = (false, false);
     for t in tools {
         busy |= !is_over(t.state);
         match &t.detail {
@@ -198,15 +269,26 @@ pub fn group_label<'a>(tools: impl IntoIterator<Item = &'a ChatTool>) -> String 
             ChatToolDetail::Read { path, .. } if !files.contains(&path) => files.push(path),
             ChatToolDetail::Read { .. } => {}
             ChatToolDetail::Search { .. } => searches += 1,
-            _ => pages += 1,
+            ChatToolDetail::Web { .. } => pages += 1,
+            ChatToolDetail::Edit { path, .. } | ChatToolDetail::Write { path, .. } => {
+                if !edited.contains(&path) {
+                    edited.push(path);
+                }
+            }
+            ChatToolDetail::Command { .. } => commands += 1,
+            ChatToolDetail::Todos(_) => todos = true,
+            _ => others += 1,
         }
     }
-    let n = files.len();
+    let count = |verb: &str, n: usize, what: &str| {
+        (n > 0).then(|| format!("{verb} {n} {what}{}", if n == 1 { "" } else { "s" }))
+    };
     let mut parts = Vec::new();
-    if n > 0 {
-        let verb = if busy { "reading" } else { "read" };
-        parts.push(format!("{verb} {n} file{}", if n == 1 { "" } else { "s" }));
-    }
+    parts.extend(count(
+        if busy { "reading" } else { "read" },
+        files.len(),
+        "file",
+    ));
     if searches > 0 {
         let verb = if busy { "searching" } else { "searched" };
         parts.push(match searches {
@@ -215,12 +297,16 @@ pub fn group_label<'a>(tools: impl IntoIterator<Item = &'a ChatTool>) -> String 
             n => format!("{verb} {n} times"),
         });
     }
-    if pages > 0 {
-        let verb = if busy { "looking up" } else { "looked up" };
-        parts.push(format!(
-            "{verb} {pages} page{}",
-            if pages == 1 { "" } else { "s" }
-        ));
+    parts.extend(count(
+        if busy { "looking up" } else { "looked up" },
+        pages,
+        "page",
+    ));
+    parts.extend(count("edited", edited.len(), "file"));
+    parts.extend(count("ran", commands, "command"));
+    parts.extend(count("used", others, "other tool"));
+    if todos {
+        parts.push("updated the to-dos".into());
     }
     capitalized(&parts.join(", "))
 }
@@ -471,6 +557,26 @@ mod tests {
         assert_eq!(group_label(&all[3..4]), "Searched once");
         let busy = [t(s()), tool(read("a"), ChatToolState::Running)];
         assert_eq!(group_label(&busy), "Reading 1 file, searching once");
+        let cmd = ChatToolDetail::Command {
+            command: "ls".into(),
+            description: None,
+            background: false,
+        };
+        let edit = ChatToolDetail::Edit {
+            path: "a".into(),
+            edits: Vec::new(),
+        };
+        let mixed = [
+            t(cmd.clone()),
+            t(edit.clone()),
+            t(edit),
+            t(cmd),
+            t(ChatToolDetail::Todos(Vec::new())),
+        ];
+        assert_eq!(
+            group_label(&mixed),
+            "Edited 1 file, ran 2 commands, updated the to-dos"
+        );
     }
 
     #[test]
@@ -530,6 +636,81 @@ mod tests {
         assert_eq!(
             limit_line(&l, now - 3 * 86_400_000, &chrono::Utc),
             "5 hours limit reached, resets Thu 11:02"
+        );
+    }
+
+    #[test]
+    fn a_turns_files_are_what_its_edits_changed() {
+        use civet_proto::ChatEdit;
+        let edit = |path: &str, all| ChatToolDetail::Edit {
+            path: path.into(),
+            edits: vec![ChatEdit {
+                old: ChatText::default(),
+                new: ChatText::default(),
+                all,
+                line: None,
+            }],
+        };
+        let write = |path: &str| ChatToolDetail::Write {
+            path: path.into(),
+            content: ChatText::default(),
+        };
+        let done = |d| ChatBody::Tool(tool(d, ChatToolState::Done));
+        let end = || ChatBody::TurnEnd {
+            outcome: civet_proto::ChatOutcome::Completed,
+            duration_ms: 1,
+        };
+        let bodies = [
+            (None, done(edit("/w/before.rs", false))),
+            (None, end()),
+            (None, done(edit("/w/a.rs", false))),
+            // A subagent's, whose turn's end isn't this one's.
+            (Some("s"), done(write("/w/new.rs"))),
+            (Some("s"), end()),
+            (None, done(edit("/w/a.rs", false))),
+            (
+                None,
+                ChatBody::Tool(tool(edit("/w/no.rs", false), ChatToolState::Failed)),
+            ),
+            (None, done(edit("/w/all.rs", true))),
+            (None, done(edit("/w/new.rs", false))),
+            (None, done(write("/w/a.rs"))),
+            (None, end()),
+        ];
+        let changes = bodies.into_iter().zip(1..).map(|((parent, body), id)| {
+            civet_proto::ChatChange::Item(ChatItem {
+                id,
+                parent: parent.map(Into::into),
+                at_ms: 0,
+                body,
+            })
+        });
+        let mut t = Transcript::default();
+        t.apply(
+            0,
+            &ChatPage {
+                epoch: 1,
+                rev: 1,
+                reset: true,
+                more_before: false,
+                changes: changes.collect(),
+                state: None,
+                catalog: None,
+            },
+        )
+        .unwrap();
+        let files = turn_files(&t, 11, "/w", &mut |id, _| Some((id as usize, 1)));
+        let f = |path: &str, counts| FileChange {
+            path: path.into(),
+            counts,
+        };
+        assert_eq!(
+            files,
+            [
+                f("a.rs", Some((10, 1))),
+                f("new.rs", Some((13, 2))),
+                f("all.rs", None),
+            ]
         );
     }
 

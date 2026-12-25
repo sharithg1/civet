@@ -380,6 +380,7 @@ const NAMES: &[&str] = &[
     "images",
     "commands",
     "opened",
+    "session",
 ];
 
 fn story() -> Items {
@@ -464,6 +465,22 @@ fn fixture(name: &str) -> Result<(Items, ChatState), CmdError> {
                 todos: todos(),
                 ..working()
             }
+        }
+        // A whole turn: what matters is what is said.
+        "session" => {
+            i = story();
+            i.say("`upload` sends each part once. I'll retry it there and test it against a server that fails twice.")
+                .add(tool("e1", edit(), ChatToolState::Done, Some("ok"), 0))
+                .add(tool("w1", ChatToolDetail::Write { path: "/srv/shop/tests/retry.rs".into(), content: s("use storage::Uploader;\n\n#[tokio::test]\nasync fn retries_twice() {}\n") }, ChatToolState::Done, None, 0))
+                .think("Now the tests.", 2100)
+                .add(tool("c1", command("cargo test -p storage", "Run the storage tests"), ChatToolState::Done, Some("test result: ok. 5 passed; 0 failed"), 9400))
+                .say("They pass. Clippy next.")
+                .add(tool("c2", command("cargo clippy --all-targets -- -D warnings", "Lint the workspace"), ChatToolState::Failed, Some("error: unused variable: `delay`\n  --> src/storage/upload.rs:51:13"), 2100))
+                .say("One unused variable, which I removed.")
+                .add(tool("c3", command("cargo clippy --all-targets -- -D warnings", "Lint the workspace again"), ChatToolState::Done, Some("Finished"), 3000))
+                .say("Failed uploads are retried up to 4 times now. Tests and lints pass.")
+                .end(ChatOutcome::Completed, 48_000);
+            state()
         }
         "opened" => {
             i.add(tool(
@@ -666,7 +683,11 @@ async fn shot(name: &'static str, width: f32, path: PathBuf, cx: &mut gpui::Asyn
         };
         cx.open_window(options, |window, cx| {
             let view = cx.new(|cx| {
-                let mut v = ChatView::new(Rc::new(script(name)), "h".into(), pane(), window, cx);
+                let info = PaneInfo {
+                    worktree: (name == "session").then(|| WorktreeId("/srv/shop".into())),
+                    ..pane()
+                };
+                let mut v = ChatView::new(Rc::new(script(name)), "h".into(), info, window, cx);
                 match name {
                     "composer" => {
                         v.attach_files(&["/Users/me/Desktop/upload error.png".into()], cx);

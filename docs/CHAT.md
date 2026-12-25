@@ -156,6 +156,26 @@ command. Not kept: Plan, which is for the task at hand. Picking Bypass goes
 back to what the command says. An on-create step whose own command names a
 mode keeps that one, and an Ask always plans.
 
+## What the transcript shows
+
+What the agent says comes first; what it does is a line that opens
+(`logic/chat/rows.rs`).
+
+- **A tool call** that went well, or was refused, is closed. While it runs or
+  asks, and after it failed or was stopped, a part of its output or diff
+  shows (`Fold`). What the user opens or closes stays so, whatever becomes of
+  the call. Claude sends a command's output only when it ends, so while one
+  runs there is its line and no output yet.
+- **Calls in a row** that need no look are one line ("Read 5 files, ran 3
+  commands"), with the thoughts between them. Words, messages, subagents and
+  calls that failed, were refused or ask stand between groups. A call the
+  user had opened opens the group it comes into.
+- **Files changed** are listed at a turn's end, with their diffs a click
+  away. They are what the edit tools changed, a subagent's too. What commands
+  changed isn't known, and the worktree may be shared, so its diff is a
+  separate link ("Review worktree") and never counted as the turn's. A turn
+  whose start isn't loaded has no list.
+
 ## Still for the terminal
 
 Signing in, and what only Claude Code's own UI has (`/config`, `/mcp`

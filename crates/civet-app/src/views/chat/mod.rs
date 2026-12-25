@@ -16,6 +16,7 @@
 
 mod asks;
 mod composer;
+mod files;
 mod images;
 mod markdown;
 mod parts;
@@ -47,7 +48,7 @@ use self::composer::{Completions, Files, Sending, Strip};
 use self::images::Images;
 use self::markdown::{FenceHighlighter, TextKey, TextSlot, fence_highlighter};
 use self::parts::COLUMN;
-use self::tools::Codes;
+use self::tools::{Codes, Counts};
 use crate::actions::Dismiss;
 use crate::logic::attachments::Attachment;
 use crate::logic::chat::Row;
@@ -75,6 +76,10 @@ pub enum ChatEvent {
     /// Open a file: `path` relative to the pane's directory when it is
     /// inside, else absolute; `line` is 1-based.
     OpenFile { path: String, line: Option<u32> },
+    /// Show what changed in a file (`path` as for `OpenFile`).
+    OpenDiff(String),
+    /// Show all changes of the worktree.
+    ReviewChanges,
     /// Open a web page.
     OpenWeb(String),
     /// Open a terminal on the agent's own login.
@@ -103,7 +108,7 @@ pub struct ChatView {
     input: Entity<TextareaState>,
     /// The pane outside its fields, after a click there.
     ground: FocusHandle,
-    placeholder: &'static str,
+    placeholder: String,
 
     /// The pane's width, as last laid out.
     width: Pixels,
@@ -111,12 +116,16 @@ pub struct ChatView {
     // The transcript.
     list: ListState,
     rows: Vec<Row>,
-    /// Items and runs of quiet calls the user opened.
-    open: HashSet<u64>,
-    open_groups: HashSet<u64>,
+    /// Items and groups of calls the user opened (true) or closed; what
+    /// isn't here shows as [`shown`] has it.
+    ///
+    /// [`shown`]: crate::logic::chat::rows::shown
+    open: HashMap<u64, bool>,
+    open_groups: HashMap<u64, bool>,
     /// Where each text is cut into rows.
     cuts: HashMap<u64, Vec<usize>>,
     codes: Codes,
+    counts: Counts,
     texts: HashMap<TextKey, TextSlot>,
     images: Images,
     fences: FenceHighlighter,
@@ -202,14 +211,15 @@ impl ChatView {
             queued: Vec::new(),
             input,
             ground: cx.focus_handle(),
-            placeholder: "",
+            placeholder: String::new(),
             width: px(0.),
             list,
             rows: Vec::new(),
-            open: HashSet::new(),
-            open_groups: HashSet::new(),
+            open: HashMap::new(),
+            open_groups: HashMap::new(),
             cuts: HashMap::new(),
             codes: Codes::new(),
+            counts: Counts::new(),
             texts: HashMap::new(),
             images: Images::default(),
             fences: fence_highlighter(cx.palette()),

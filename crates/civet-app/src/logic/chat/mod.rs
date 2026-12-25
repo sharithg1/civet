@@ -10,5 +10,5 @@ mod transcript;
 pub mod words;
 
 pub use body::{Body, Line, LineKind};
-pub use rows::{Row, RowInput, RowKind, build_rows};
+pub use rows::{Fold, Row, RowInput, RowKind, build_rows};
 pub use transcript::{Applied, Mismatch, Transcript};

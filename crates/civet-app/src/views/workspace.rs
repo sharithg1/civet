@@ -34,6 +34,7 @@ use kit::toasts::NewToast;
 use crate::app_state::AppState;
 use crate::logic::pane_tree::SplitDirection;
 use crate::logic::threads::thread_key;
+use crate::models::changes::{find_diff, git_models};
 use crate::models::prefs::RightTab;
 use crate::models::store::{BrowserTab, FileTab, Store, Tab, TabId, ws_key};
 use crate::terminal::TerminalPane;
@@ -586,6 +587,29 @@ impl WorkspaceView {
                 self.store
                     .update(cx, |s, cx| s.open_file_tab(host, &w, path, false, cx));
             }
+            ChatEvent::OpenDiff(path) => {
+                let Some(w) = worktree.filter(|_| !path.starts_with('/')) else {
+                    return open_host_file(&state, host, path, cx);
+                };
+                // Asked for now: the panel's list is only kept up while it
+                // shows.
+                let status = git_models(cx).changes.read(cx).api().status(host, &w);
+                let (store, host, path) = (self.store.clone(), host.to_owned(), path.clone());
+                cx.spawn(async move |_, cx| {
+                    let diff = status.await.ok().and_then(|s| find_diff(&s, &path));
+                    cx.update(|cx| {
+                        store.update(cx, |s, cx| match diff {
+                            Some(d) => s.open_diff_tab(&host, &w, &path, d, false, cx),
+                            // Committed since, or no repository.
+                            None => s.open_file_tab(&host, &w, &path, false, cx),
+                        })
+                    });
+                })
+                .detach();
+            }
+            ChatEvent::ReviewChanges => state
+                .layout
+                .update(cx, |l, cx| l.show_right_tab(RightTab::Changes, cx)),
             ChatEvent::OpenWeb(url) => {
                 if !self.open_url_in_civet(host, pane, url, cx) {
                     open_web(&state, url.clone(), cx);
