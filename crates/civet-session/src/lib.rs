@@ -29,6 +29,7 @@
 
 mod activity;
 mod changes;
+mod chat;
 mod error;
 mod fileops;
 mod files;
@@ -44,6 +45,7 @@ mod status;
 mod subscription;
 mod sys;
 mod templates;
+pub mod transcripts;
 mod watch;
 mod workspaces;
 
