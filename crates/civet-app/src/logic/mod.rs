@@ -6,6 +6,7 @@ pub mod attachments;
 pub mod branch_name;
 pub mod browser;
 pub mod change_selection;
+pub mod chat;
 pub mod diff;
 pub mod file_drop;
 pub mod folder_complete;

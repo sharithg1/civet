@@ -16,6 +16,7 @@
 //! - [`prompts`], [`usage`], [`stats`], [`templates`]: broadcast / queued
 //!   prompts, agent usage, host stats, worktree templates (Phase 6).
 //!
+//! - [`chat`]: one agent chat's transcript, kept current (docs/CHAT.md).
 //! - [`changes`], [`git_actions`], [`lifecycle`]: git status, the git
 //!   actions and the worktree lifecycle (`changes.ts`, `git-actions.ts`,
 //!   `lifecycle.ts`); a lazily created global, `changes::git_models(cx)`.
@@ -23,6 +24,7 @@
 //! [`AppState`](crate::app_state::AppState) holds one of each.
 
 pub mod changes;
+pub mod chat;
 pub mod fileops;
 pub mod files;
 pub mod floating;
