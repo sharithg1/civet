@@ -1699,7 +1699,7 @@ fn chat_messages() {
         clipped: 3,
     };
     for r in [
-        Request::StartChat(StartChatRequest {
+        Request::StartChat(Box::new(StartChatRequest {
             worktree: Some(WorktreeId::from("/w")),
             cwd: None,
             command: CommandSpec {
@@ -1712,7 +1712,7 @@ fn chat_messages() {
             input: Some(input.clone()),
             read_only: true,
             resume: Some("s-1".into()),
-        }),
+        })),
         Request::ReadChat {
             pane,
             epoch: 5,
@@ -1879,7 +1879,7 @@ fn chat_messages() {
         call: Some("t1".into()),
         kind,
     };
-    rt(&Response::Chat(ChatPage {
+    rt(&Response::Chat(Box::new(ChatPage {
         epoch: 1,
         rev: 2,
         reset: true,
@@ -1920,7 +1920,7 @@ fn chat_messages() {
             }],
             ..Default::default()
         }),
-    }));
+    })));
     rt(&Response::ChatSessions(vec![ChatSession {
         id: "s".into(),
         title: "t".into(),

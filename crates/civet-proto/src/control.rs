@@ -1530,7 +1530,7 @@ pub enum Request {
     /// Start (or resume) an agent chat → [`Response::PaneSpawned`]
     /// ([`PaneInfo::is_chat`]). This and the requests after it need
     /// [`crate::CHAT_MIN_DAEMON_VERSION`] (docs/CHAT.md).
-    StartChat(crate::chat::StartChatRequest),
+    StartChat(Box<crate::chat::StartChatRequest>),
     /// What changed in a chat → [`Response::Chat`]. Answers at once when
     /// something did, else at the first change or after `wait_ms`.
     ReadChat {
@@ -1706,7 +1706,7 @@ pub enum Response {
     /// Reply to [`Request::SaveFile`].
     FileSaved(FileSaveResult),
     /// Reply to [`Request::ReadChat`] and [`Request::ReadChatBefore`].
-    Chat(crate::chat::ChatPage),
+    Chat(Box<crate::chat::ChatPage>),
     /// Reply to [`Request::ListChatSessions`].
     ChatSessions(Vec<crate::chat::ChatSession>),
 }

@@ -2004,7 +2004,9 @@ impl HostManager {
         host_id: &str,
         req: civet_proto::StartChatRequest,
     ) -> Result<PaneInfo, CmdError> {
-        let resp = self.chat_request(host_id, Request::StartChat(req)).await?;
+        let resp = self
+            .chat_request(host_id, Request::StartChat(Box::new(req)))
+            .await?;
         expect_response!(resp, Response::PaneSpawned(p) => p)
     }
 
@@ -2024,7 +2026,7 @@ impl HostManager {
             since,
             wait_ms,
         };
-        expect_response!(self.chat_request(host_id, req).await?, Response::Chat(p) => p)
+        expect_response!(self.chat_request(host_id, req).await?, Response::Chat(p) => *p)
     }
 
     /// Items of a chat older than `before`.
@@ -2035,7 +2037,7 @@ impl HostManager {
         before: u64,
     ) -> Result<civet_proto::ChatPage, CmdError> {
         let req = Request::ReadChatBefore { pane, before };
-        expect_response!(self.chat_request(host_id, req).await?, Response::Chat(p) => p)
+        expect_response!(self.chat_request(host_id, req).await?, Response::Chat(p) => *p)
     }
 
     /// Send a message to a chat's agent.
