@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use civet_proto::{PaneId, PullRequestInfo, RepoId, WorktreeInfo};
+use civet_proto::{AgentStatus, PaneId, PullRequestInfo, RepoId, WorktreeInfo};
 use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui::{Context, Task};
@@ -433,10 +433,18 @@ impl Store {
         cx.notify();
     }
 
-    /// `livePaneCount`: as the UI knows them, else the bootstrap's count.
+    /// `livePaneCount`: the panes a daemon restart would end, as the UI
+    /// knows them, else the bootstrap's count.
     pub fn live_pane_count(&self, host_id: &str) -> usize {
         match self.panes.get(host_id) {
-            Some(m) => m.len(),
+            // A chat at rest loses nothing in a restart.
+            Some(m) => m
+                .values()
+                .filter(|p| {
+                    !p.is_chat()
+                        || matches!(p.status, AgentStatus::Running | AgentStatus::NeedsInput)
+                })
+                .count(),
             None => self
                 .hosts
                 .get(host_id)

@@ -905,6 +905,23 @@ fn a_chat_outlives_its_daemon_with_its_tab_and_prefs(cx: &mut TestAppContext) {
         s.apply_pane_list("h", vec![chat.clone()], cx);
         assert_eq!(tab_panes(s, "a"), [[PaneId(3)]]);
         assert!(s.is_chat("h", PaneId(3)));
+        // At rest it loses nothing in a restart; working, it does.
+        s.panes
+            .get_mut("h")
+            .unwrap()
+            .get_mut(&PaneId(3))
+            .unwrap()
+            .info
+            .status = AgentStatus::Done;
+        assert_eq!(s.live_pane_count("h"), 0);
+        s.panes
+            .get_mut("h")
+            .unwrap()
+            .get_mut(&PaneId(3))
+            .unwrap()
+            .info
+            .status = AgentStatus::Running;
+        assert_eq!(s.live_pane_count("h"), 1);
     });
     assert_eq!(kept(cx), (1, 1));
     // Its id went to another pane: that one gets none of it.
