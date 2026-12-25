@@ -42,6 +42,15 @@ impl Store {
     pub fn select_worktree(&mut self, host_id: &str, worktree: &str, cx: &mut Context<Self>) {
         self.note_worktree_interaction(host_id, worktree, cx);
         self.select_worktree_as(host_id, worktree, true, cx);
+        self.leave_new_thread(&ws_key(host_id, worktree), cx);
+    }
+
+    /// A tab of worktree `key` was brought to the front: if that worktree
+    /// shows, the New thread page over it closes (its draft stays).
+    fn leave_new_thread(&self, key: &str, cx: &mut Context<Self>) {
+        if self.active_key().as_deref() == Some(key) {
+            self.layout.update(cx, |l, cx| l.set_new_thread(None, cx));
+        }
     }
 
     /// [`Self::select_worktree`] without stamping an interaction or opening
@@ -185,6 +194,9 @@ impl Store {
         activate: bool,
         cx: &mut Context<Self>,
     ) {
+        if activate {
+            self.leave_new_thread(&ws_key(host_id, worktree), cx);
+        }
         if let Some((key, tab)) = self.find_tab_of_pane(host_id, pane) {
             if activate {
                 let id = tab.id;
@@ -221,6 +233,7 @@ impl Store {
         preview: bool,
         cx: &mut Context<Self>,
     ) {
+        self.leave_new_thread(key, cx);
         let id = self.next_tab_id();
         self.update_workspace(
             key,
@@ -626,6 +639,7 @@ impl Store {
 
     /// `activateTab` (closes the stats view).
     pub fn activate_tab(&mut self, key: &str, tab: TabId, cx: &mut Context<Self>) {
+        self.leave_new_thread(key, cx);
         self.layout.update(cx, |l, cx| l.set_stats_open(false, cx));
         self.update_workspace(key, |w| w.active_tab = Some(tab), cx);
     }

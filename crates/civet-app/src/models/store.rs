@@ -502,11 +502,11 @@ impl Store {
         Some((a.host_id.clone(), tab.focused))
     }
 
-    /// The browser tab to show: the active worktree's active tab, while the
-    /// stats view (which replaces the tab) is closed. Every other browser
+    /// The browser tab to show: the active worktree's active tab, while
+    /// nothing `covered` it (the stats view, the New thread page). Every other browser
     /// tab's web view stays alive but unpainted, which hides it.
-    pub fn shown_browser_tab(&self, stats_open: bool) -> Option<&BrowserTab> {
-        if stats_open {
+    pub fn shown_browser_tab(&self, covered: bool) -> Option<&BrowserTab> {
+        if covered {
             return None;
         }
         self.active_workspace()?.active()?.as_browser()

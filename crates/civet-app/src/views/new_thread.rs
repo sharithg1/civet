@@ -1,11 +1,12 @@
 //! The experimental threads view's "New thread" (`threadsSidebar` pref): a
-//! task-first composer docked under the thread in front, which stays in
-//! view and usable (the classic sidebar keeps the "New worktree" dialog).
+//! page in place of the work area, the chat before its first message (the
+//! classic sidebar keeps the "New worktree" dialog). Going to any thread or
+//! tab leaves it, and the draft stays.
 //!
 //! What to do goes in the box; where and how is one sentence under it,
 //! "Claude works on civet in a new worktree on This Mac.", whose underlined
-//! words are pickers: the agent (Claude / Codex / a plain terminal), the
-//! project (one entry per project, whatever hosts have it), where it runs
+//! words are pickers: the agent (once more than one has a chat,
+//! [`CHAT_AGENTS`]; the others run in tabs), the project (one entry per project, whatever hosts have it), where it runs
 //! (a new worktree, one of the project's, or its original checkout, only
 //! ever when picked) and the machine. The line under it says exactly which
 //! branch or directory that is. A folder project or a workspace has no
@@ -17,11 +18,11 @@
 //!
 //! "Options" edits the branch and its base, the startup commands, the
 //! worktree template's setup, and "Save as default for <project>" (steps
-//! and base, `create_steps` / `create_bases`). ⌘↩ or the button starts it
+//! and base, `create_steps` / `create_bases`). ↩ (⇧↩ is a new line) or the button starts it
 //! through `Store::create_worktree_with_steps`; on a disconnected machine
 //! it reconnects first.
 //!
-//! Then the panel shows the store's real stages as they start and end, with
+//! Then the page shows the store's real stages as they start and end, with
 //! the thread listed on top of the sidebar (`Layout::pending_thread`).
 //! Ready: the composer closes on the new thread, unless it was hidden
 //! meanwhile (the user is elsewhere: the thread is just listed). A failure
@@ -94,6 +95,12 @@ pub enum Destination {
     /// project's or workspace's root).
     Main,
 }
+
+/// The agents a thread can be: those Civet has a chat for.
+pub const CHAT_AGENTS: [StepKind; 1] = [StepKind::Agent];
+
+/// How wide the page's column is.
+const PAGE_WIDTH: f32 = 720.;
 
 /// The composer's agent and the steps after it: the first agent step
 /// (Claude / Codex), else a plain terminal; the rest stay in order.
@@ -323,6 +330,7 @@ pub struct NewThreadView {
     attachments: Vec<Attachment>,
     attachment_id: u64,
     focus: FocusHandle,
+    drag: kit::chrome::WindowDrag,
     _subs: Vec<Subscription>,
 }
 
@@ -390,7 +398,8 @@ impl NewThreadView {
         let state = AppState::global(cx).clone();
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .rows(3)
+                .auto_grow(4, 16)
+                .submit_on_enter(true)
                 .placeholder(TASK_HINT)
         });
         let branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("Auto-generated"));
@@ -404,9 +413,13 @@ impl NewThreadView {
                         this.touched_prompt = true;
                         cx.notify();
                     }
-                    InputEvent::PressEnter {
-                        secondary: true, ..
-                    } => this.submit(window, cx),
+                    InputEvent::PressEnter { shift: true, .. } => {}
+                    // ↩ alone starts nothing empty.
+                    InputEvent::PressEnter { secondary, .. }
+                        if *secondary || !this.prompt_text(cx).trim().is_empty() =>
+                    {
+                        this.submit(window, cx)
+                    }
                     _ => {}
                 },
             ),
@@ -472,6 +485,7 @@ impl NewThreadView {
             attachments: Vec::new(),
             attachment_id: 0,
             focus: cx.focus_handle(),
+            drag: kit::chrome::WindowDrag::new(),
             _subs: subs,
         };
         this.open(req, ask, window, cx);
@@ -945,7 +959,9 @@ impl NewThreadView {
             .into_iter()
             .map(|s| self.cmd_row(s, window, cx))
             .collect();
-        if self.ask && step_agent(self.agent).is_none() {
+        // Codex or a plain terminal (a default the dialog saved) is a tab,
+        // not a thread.
+        if !CHAT_AGENTS.contains(&self.agent) {
             self.set_agent(StepKind::Agent, cx);
             self.touched_steps = false;
         }
@@ -2023,7 +2039,7 @@ impl NewThreadView {
         self.focus(window, cx);
     }
 
-    /// Underlined words of the sentence that open a picker above them.
+    /// Underlined words of the sentence that open a picker under them.
     fn slot(
         &self,
         id: &'static str,
@@ -2048,7 +2064,7 @@ impl NewThreadView {
                     .text_color(p.body)
                     .child(words),
             )
-            .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |m: PopupMenu, _, _| {
+            .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |m: PopupMenu, _, _| {
                 let mut m = m
                     .min_w(px(PICKER_WIDTH))
                     .max_w(px(PICKER_WIDTH))
@@ -2068,11 +2084,8 @@ impl NewThreadView {
     }
 
     fn agent_choices(&self) -> Vec<Choice> {
-        STEP_KINDS
-            .iter()
-            .map(|(k, _)| *k)
-            // A question needs an agent.
-            .filter(|k| !self.ask || step_agent(*k).is_some())
+        CHAT_AGENTS
+            .into_iter()
             .map(|k| Choice {
                 pick: Pick::Agent(k),
                 lead: Lead::Agent(k),
@@ -2271,7 +2284,11 @@ impl NewThreadView {
             .text_size(kit::theme::text::BASE)
             .line_height(px(26.))
             .text_color(quiet)
-            .child(self.slot("nt-agent", agent, "Agent", agents, cx))
+            .map(|d| match agents.len() {
+                // Nothing to pick.
+                0 | 1 => d.child(agent),
+                _ => d.child(self.slot("nt-agent", agent, "Agent", agents, cx)),
+            })
             .child(verb)
             .child(self.slot("nt-project", project, "Project", projects, cx))
             .when_some(place, |d, w| {
@@ -2509,7 +2526,6 @@ impl NewThreadView {
         div()
             .debug_selector(|| "nt-options-body".into())
             .mt(px(12.))
-            .mx(px(12.))
             .px(px(14.))
             .py(px(12.))
             .flex()
@@ -2584,7 +2600,7 @@ impl NewThreadView {
         }
     }
 
-    /// Task | Ask, and Esc.
+    /// The page's name, and Task | Ask.
     fn render_top(&self, cx: &mut Context<Self>) -> Div {
         let p = cx.palette().clone();
         let seg = [("nt-task", "Task", false), ("nt-ask", "Ask", true)].map(|(id, label, ask)| {
@@ -2606,23 +2622,52 @@ impl NewThreadView {
                 }))
                 .child(label)
         });
-        let hover = p.hover_strong;
         div()
-            .pt(px(10.))
-            .pl(px(12.))
-            .pr(px(10.))
             .flex()
             .items_center()
             .justify_between()
-            .text_size(kit::theme::text::SM)
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .line_height(px(28.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.body)
+                    .child("New thread"),
+            )
             .child(
                 div()
                     .flex()
                     .p(px(2.))
                     .rounded(px(7.))
                     .bg(p.muted)
+                    .text_size(kit::theme::text::SM)
                     .children(seg),
             )
+    }
+
+    /// In place of the title bar: drags the window, closes the page.
+    fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = cx.palette().clone();
+        let hover = p.hover_strong;
+        let sidebar = self.state.layout.read(cx).sidebar_open;
+        let row = div()
+            .id("nt-bar")
+            .flex_none()
+            .h(px(super::title_bar::TITLE_BAR_HEIGHT))
+            .flex()
+            .items_center()
+            .pr(px(10.))
+            .pl(if sidebar {
+                px(12.)
+            } else {
+                kit::chrome::traffic_lights_inset(window)
+            });
+        self.drag
+            .apply(row)
+            .when(!sidebar, |d| {
+                d.child(crate::views::chrome::sidebar_toggle(false, cx))
+            })
+            .child(div().flex_1())
             .child(
                 div()
                     .id("nt-close")
@@ -2633,6 +2678,7 @@ impl NewThreadView {
                     .items_center()
                     .rounded(px(5.))
                     .cursor_pointer()
+                    .text_size(kit::theme::text::SM)
                     .text_color(p.quiet)
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(|this, _, _, cx| this.hide(cx)))
@@ -2712,7 +2758,14 @@ impl NewThreadView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(kbd("⌘↩", cx))
+                    .child(kbd(
+                        if self.prompt_text(cx).trim().is_empty() {
+                            "⌘↩"
+                        } else {
+                            "↩"
+                        },
+                        cx,
+                    ))
                     .child(
                         Button::new("nt-start")
                             .debug_selector(|| "nt-start".into())
@@ -2724,6 +2777,15 @@ impl NewThreadView {
                             .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
                     ),
             )
+    }
+
+    fn card(&self, cx: &App) -> Div {
+        let p = cx.palette();
+        div()
+            .rounded(kit::theme::radius::XL)
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.card)
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> Div {
@@ -2746,6 +2808,9 @@ impl NewThreadView {
         let away = (store.repo(&self.host_id, &self.repo).is_some()
             && !store.is_connected(&self.host_id))
         .then(|| store.host_label(&self.host_id));
+        let in_terminal = (store.is_connected(&self.host_id)
+            && !store.starts_chat(&self.host_id, step_agent(self.agent), cx))
+        .then(|| store.host_label(&self.host_id));
         div()
             .debug_selector(|| "nt-composer".into())
             .flex()
@@ -2760,24 +2825,38 @@ impl NewThreadView {
             })
             .child(self.render_top(cx))
             .child(
-                // The textarea pads its text by 10.
-                div().px(px(6.)).pt(px(5.)).pb(px(2.)).child(
-                    Textarea::new(&self.prompt)
-                        .appearance(false)
-                        .text_size(kit::theme::text::BASE)
-                        .line_height(px(21.))
-                        .on_paste(move |item, _, cx| {
-                            this.update(cx, |v, cx| v.paste(item, cx)).unwrap_or(false)
-                        }),
-                ),
+                self.card(cx)
+                    .mt(px(14.))
+                    .mb(px(14.))
+                    // The textarea pads its text by 10.
+                    .child(
+                        div().px(px(6.)).pt(px(8.)).pb(px(2.)).child(
+                            Textarea::new(&self.prompt)
+                                .appearance(false)
+                                .text_size(kit::theme::text::BASE)
+                                .line_height(px(21.))
+                                .on_paste(move |item, _, cx| {
+                                    this.update(cx, |v, cx| v.paste(item, cx)).unwrap_or(false)
+                                }),
+                        ),
+                    )
+                    .children(self.attachment_chips(cx))
+                    .child(self.render_footer(cx)),
             )
-            .children(self.attachment_chips(cx).map(|c| c.pb(px(8.))))
             .child(self.render_sentence(cx))
             .child(self.render_place(cx))
             .when(self.options_open && !self.ask, |d| {
                 d.child(self.render_options(cx))
             })
             .children(self.share_warning(cx))
+            .children(in_terminal.map(|host| {
+                notice(
+                    "nt-in-terminal",
+                    host,
+                    " runs an older Civet without chats: Claude opens in a terminal there.",
+                    cx,
+                )
+            }))
             .children(away.map(|host| {
                 notice(
                     "nt-offline",
@@ -2794,7 +2873,6 @@ impl NewThreadView {
                     .text_color(p.status_err_text)
                     .child(e)
             }))
-            .child(self.render_footer(cx))
     }
 
     fn render_progress(&self, prov: &Provision, cx: &mut Context<Self>) -> Div {
@@ -2982,11 +3060,9 @@ impl Render for NewThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
         let body = match self.provision.clone() {
-            Some(prov) => self.render_progress(&prov, cx),
+            Some(prov) => self.card(cx).child(self.render_progress(&prov, cx)),
             None => self.render_composer(cx),
         };
-        // Under the workspace, which keeps the rest of the height: a short
-        // window scrolls the panel rather than losing the thread.
         div()
             .debug_selector(|| "new-thread".into())
             .track_focus(&self.focus)
@@ -2996,24 +3072,30 @@ impl Render for NewThreadView {
                     this.escape(window, cx);
                 }
             }))
-            .flex_none()
-            .max_h(window.viewport_size().height * 0.7)
+            // The task passes ↩ on, and one nobody takes is typed.
+            .on_action(|_: &gpui_component::input::Enter, _, _| {})
+            .size_full()
             .flex()
             .flex_col()
-            .px(px(14.))
-            .pt(px(4.))
-            .pb(px(14.))
-            .bg(p.term.background)
+            .bg(p.background)
+            .child(self.render_bar(window, cx))
             .child(
+                // A short window scrolls it.
                 div()
-                    .id("nt-panel")
+                    .id("nt-page")
+                    .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .rounded(kit::theme::radius::XL)
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.card)
-                    .child(body),
+                    .px(px(24.))
+                    .pb(px(24.))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(PAGE_WIDTH))
+                            .mx_auto()
+                            .pt(window.viewport_size().height * 0.16)
+                            .child(body),
+                    ),
             )
     }
 }

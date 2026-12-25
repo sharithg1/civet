@@ -177,12 +177,12 @@ impl WorkspaceView {
         };
         let host = active.host_id;
         let connected = store.is_connected(&host);
-        let stats = AppState::global(cx).layout.read(cx).stats_open;
+        let covered = AppState::global(cx).tab_covered(cx);
         let tab = store
             .workspaces
             .get(&ws_key(&host, &active.worktree))
             .and_then(|w| w.active())
-            .filter(|_| !stats);
+            .filter(|_| !covered);
         let (host, connected, leaves, focused) = match tab {
             Some(Tab::Panes(t)) => (host, connected, t.root.leaves(), t.focused),
             // Its pane may be on another host than the worktree.
@@ -215,12 +215,12 @@ impl WorkspaceView {
     /// of one as it hides.
     fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        let stats = AppState::global(cx).layout.read(cx).stats_open;
+        let covered = AppState::global(cx).tab_covered(cx);
         let tabs: HashMap<TabId, (String, BrowserTab)> = store
             .browser_tabs_by_host()
             .map(|(h, t)| (t.id, (h.to_owned(), t.clone())))
             .collect();
-        let shown = store.shown_browser_tab(stats).cloned();
+        let shown = store.shown_browser_tab(covered).cloned();
         let connected = shown
             .as_ref()
             .and_then(|t| tabs.get(&t.id))
@@ -770,7 +770,7 @@ impl WorkspaceView {
     /// a view made in render would load only once one is drawn.
     fn sync_diff_tab(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        let stats = AppState::global(cx).layout.read(cx).stats_open;
+        let covered = AppState::global(cx).tab_covered(cx);
         let want = store.active.as_ref().and_then(|a| {
             let ws = store.workspaces.get(&ws_key(&a.host_id, &a.worktree))?;
             match ws.active()? {
@@ -778,7 +778,7 @@ impl WorkspaceView {
                     path,
                     diff: Some(target),
                     ..
-                }) if !stats => Some((
+                }) if !covered => Some((
                     a.host_id.clone(),
                     a.worktree.clone(),
                     path.clone(),

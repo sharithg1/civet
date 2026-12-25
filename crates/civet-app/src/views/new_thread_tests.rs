@@ -197,13 +197,12 @@ fn prompt_text(c: &Entity<NewThreadView>, vcx: &mut VisualTestContext) -> String
 }
 
 #[gpui::test]
-fn new_thread_docks_under_the_workspace_and_keeps_its_draft(cx: &mut TestAppContext) {
+fn new_thread_is_a_page_in_place_of_the_work_area_and_keeps_its_draft(cx: &mut TestAppContext) {
     // Selecting a worktree asks the (never connected) client for its files.
     cx.executor().allow_parking();
     let state = seeded(cx);
     let (root, vcx) = open_root(cx);
-    assert!(drawn(vcx, "workspace"));
-    assert!(drawn(vcx, "right-panel"));
+    assert!(drawn(vcx, "workspace") && drawn(vcx, "right-panel"));
 
     click(vcx, "threads-new");
     vcx.update(|_, cx| {
@@ -217,13 +216,8 @@ fn new_thread_docks_under_the_workspace_and_keeps_its_draft(cx: &mut TestAppCont
         assert_eq!(state.layout.read(cx).new_worktree, None, "no dialog");
     });
     assert!(drawn(vcx, "new-thread"));
-    assert!(drawn(vcx, "workspace"), "the thread stays in view");
-    assert!(drawn(vcx, "right-panel"));
-    let (w, n) = (
-        vcx.debug_bounds("workspace").unwrap(),
-        vcx.debug_bounds("new-thread").unwrap(),
-    );
-    assert!(w.bottom() <= n.top(), "under it, not over it");
+    assert!(!drawn(vcx, "workspace") && !drawn(vcx, "right-panel"));
+    assert!(drawn(vcx, "threads-new"), "the sidebar stays");
     let c = composer(&root, vcx);
     vcx.update(|_, cx| {
         let c = c.read(cx);
@@ -232,92 +226,79 @@ fn new_thread_docks_under_the_workspace_and_keeps_its_draft(cx: &mut TestAppCont
         assert_eq!(c.agent(), StepKind::Agent);
         assert_eq!(c.base(cx), "develop");
     });
+    assert!(!drawn(vcx, "nt-agent"), "one agent has a chat");
+
+    // ↩ starts nothing empty.
+    vcx.simulate_keystrokes("enter");
+    draw(vcx);
+    vcx.update(|_, cx| assert!(!c.read(cx).is_provisioning()));
+    assert_eq!(prompt_text(&c, vcx), "");
 
     // The task field has the focus; the task doesn't name the branch.
     let auto = vcx.update(|_, cx| c.read(cx).auto_name().to_owned());
     vcx.simulate_input("Fix the login bug");
     draw(vcx);
-    vcx.update(|_, cx| {
-        assert_eq!(
-            c.read(cx).prompt_input().read(cx).value(),
-            "Fix the login bug"
-        );
-        assert_eq!(c.read(cx).branch(cx), (auto, true));
-    });
+    vcx.update(|_, cx| assert_eq!(c.read(cx).branch(cx), (auto, true)));
     assert!(drawn(vcx, "nt-hint"));
 
-    // A thread card: that thread shows, the composer stays under it, and
-    // the keys go to the thread.
-    click(vcx, "thread:h:1");
-    assert!(drawn(vcx, "new-thread"));
-    assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
     let on_pane = |vcx: &mut VisualTestContext| {
+        assert!(!drawn(vcx, "new-thread"));
+        assert!(drawn(vcx, "workspace") && drawn(vcx, "right-panel"));
         vcx.update(|window, cx| {
+            assert_eq!(state.layout.read(cx).new_thread, None);
             let h = root.read(cx).workspace().read(cx).focused_pane_handle(cx);
-            assert!(!c.read(cx).has_focus(window, cx));
-            h.expect("a pane").is_focused(window)
+            assert!(h.expect("a pane").is_focused(window));
         })
     };
-    assert!(on_pane(vcx));
-
-    // Also from the card or the tab of the thread already in front.
-    let tab = vcx.update(|_, cx| {
-        let s = state.store.read(cx);
-        s.workspaces[&crate::models::store::ws_key("h", "a")]
-            .active()
-            .expect("a tab")
-            .id()
-    });
-    let tab: &'static str = Box::leak(format!("title-tab-{tab}").into_boxed_str());
-    for front in ["thread:h:1", tab] {
+    let again = |vcx: &mut VisualTestContext| {
         click(vcx, "threads-new");
-        vcx.update(|window, cx| assert!(c.read(cx).has_focus(window, cx)));
-        click(vcx, front);
-        assert!(on_pane(vcx), "{front}");
         assert!(drawn(vcx, "new-thread"));
+        assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
+        vcx.update(|window, cx| assert!(c.read(cx).has_focus(window, cx)));
+    };
+
+    // A thread's card leaves the page, also the one that was in front.
+    for _ in 0..2 {
+        click(vcx, "thread:h:1");
+        on_pane(vcx);
+        again(vcx);
     }
-
-    // New thread again: just the focus back, on the draft.
-    click(vcx, "threads-new");
-    vcx.update(|window, cx| assert!(c.read(cx).has_focus(window, cx)));
-
-    // Esc hides it and gives the keys back; the draft stays.
-    vcx.simulate_keystrokes("escape");
-    draw(vcx);
-    assert!(!drawn(vcx, "new-thread"));
-    vcx.update(|window, cx| {
-        assert_eq!(state.layout.read(cx).new_thread, None);
-        let h = root.read(cx).workspace().read(cx).focused_pane_handle(cx);
-        assert!(h.expect("a pane").is_focused(window));
-    });
-    click(vcx, "threads-new");
-    assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
-
-    // ⌘W closes the composer, not a pane above it.
+    // Esc and ⌘W leave it too, and close no pane.
     let panes = |vcx: &mut VisualTestContext| {
         vcx.update(|_, cx| state.store.read(cx).panes.get("h").map_or(0, |p| p.len()))
     };
     let before = panes(vcx);
-    vcx.update(|_, cx| {
-        let s = state.store.read(cx);
-        assert!(
-            s.active_workspace().and_then(|w| w.active()).is_some(),
-            "a tab ⌘W could close"
-        );
-    });
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    on_pane(vcx);
+    again(vcx);
     vcx.dispatch_action(crate::actions::CloseFocused);
     draw(vcx);
-    vcx.update(|_, cx| assert_eq!(state.layout.read(cx).new_thread, None));
-    assert!(drawn(vcx, "workspace"));
+    on_pane(vcx);
     assert_eq!(panes(vcx), before, "no pane closed");
-    click(vcx, "threads-new");
-    assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
+    again(vcx);
 
-    // Picking another worktree (⌘K, a notification…) leaves it open.
+    // As does picking another worktree (⌘K, a notification…).
     vcx.update(|_, cx| {
         state
             .store
             .update(cx, |s, cx| s.select_worktree("h", "smain", cx))
+    });
+    draw(vcx);
+    assert!(!drawn(vcx, "new-thread"));
+
+    // Something ending behind it doesn't.
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.select_worktree("h", "a", cx))
+    });
+    draw(vcx);
+    again(vcx);
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.forget_pane("h", PaneId(1), cx))
     });
     draw(vcx);
     assert!(drawn(vcx, "new-thread"));
@@ -461,6 +442,36 @@ fn the_options_edit_the_steps(cx: &mut TestAppContext) {
     });
     click(vcx, "nt-cmd-remove:0");
     vcx.update(|_, cx| assert!(c.read(cx).steps().is_empty()));
+}
+
+/// Codex and plain terminals are tabs: a project whose saved steps start
+/// one gets Claude here, and keeps its other commands.
+#[gpui::test]
+fn a_thread_is_always_an_agent_with_a_chat(cx: &mut TestAppContext) {
+    let state = seeded(cx);
+    state.prefs.update(cx, |p, cx| {
+        p.update(cx, |v| {
+            v.create_steps.insert(
+                crate::models::store::wt_key("h", "r"),
+                vec![
+                    step(StepKind::Codex, "codex"),
+                    step(StepKind::Terminal, "pnpm dev"),
+                ],
+            );
+        })
+    });
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    vcx.update(|_, cx| {
+        assert_eq!(
+            c.read(cx).steps(),
+            vec![
+                step(StepKind::Agent, "claude"),
+                step(StepKind::Terminal, "pnpm dev")
+            ]
+        );
+    });
 }
 
 #[gpui::test]
@@ -1394,7 +1405,7 @@ fn the_sentence_opens_its_pickers(cx: &mut TestAppContext) {
         vcx.debug_bounds("nt-dest:3").unwrap(),
         vcx.debug_bounds("nt-dest").unwrap(),
     );
-    assert!(menu.bottom() <= slot.top(), "above the sentence");
+    assert!(menu.top() >= slot.bottom(), "the task stays in view");
     // Esc closes the picker, not the composer.
     vcx.simulate_keystrokes("escape");
     draw(vcx);

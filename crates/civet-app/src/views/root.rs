@@ -340,17 +340,13 @@ impl RootView {
             .update(cx, |s, cx| s.open_browser_tab(&h, &w, &url, cx));
     }
 
-    /// The keys go to the composer, not to the workspace above it.
-    fn composing(&self, window: &Window, cx: &App) -> bool {
+    /// The New thread page shows, in place of the workspace.
+    fn composing(&self) -> bool {
         self.composer_shown.is_some()
-            && self
-                .composer
-                .as_ref()
-                .is_some_and(|c| c.read(cx).has_focus(window, cx))
     }
 
-    fn split(&mut self, dir: SplitDirection, window: &mut Window, cx: &mut Context<Self>) {
-        if self.blocked(cx) || self.composing(window, cx) || self.tab_target(cx).is_none() {
+    fn split(&mut self, dir: SplitDirection, _: &mut Window, cx: &mut Context<Self>) {
+        if self.blocked(cx) || self.composing() || self.tab_target(cx).is_none() {
             return cx.propagate();
         }
         self.state
@@ -359,13 +355,13 @@ impl RootView {
             .detach();
     }
 
-    fn on_close_focused(&mut self, _: &CloseFocused, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_close_focused(&mut self, _: &CloseFocused, _: &mut Window, cx: &mut Context<Self>) {
         if self.blocked(cx) {
             return cx.propagate();
         }
-        // ⌘W in the composer closes it (its draft stays), never a pane of
-        // the workspace above it.
-        if self.composing(window, cx) {
+        // ⌘W on the New thread page closes it (its draft stays), never a
+        // pane it covers.
+        if self.composing() {
             self.state
                 .layout
                 .update(cx, |l, cx| l.set_new_thread(None, cx));
@@ -520,8 +516,8 @@ impl RootView {
 
     /// Shows the composer while `layout.new_thread` is set (threads view
     /// only), making it on first use; another request while it shows moves
-    /// it to that project, or just focuses it. Picking a thread leaves it
-    /// open: it sits under whatever is in front.
+    /// it to that project, or just focuses it. Going to a thread closes it
+    /// (`Store::leave_new_thread`).
     fn sync_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let threads = self.state.prefs.read(cx).get().threads_sidebar;
         let want = {
@@ -532,9 +528,9 @@ impl RootView {
                 .map(|r| (r, l.new_thread_ask, l.new_thread_seq))
         };
         let Some((req, ask, seq)) = want else {
-            let had_keys = self.composing(window, cx);
+            let was_shown = self.composing();
             self.composer_shown = None;
-            if had_keys {
+            if was_shown {
                 self.restore_focus(window, cx);
             }
             return;
@@ -630,7 +626,7 @@ impl Render for RootView {
         };
         let hosts = self.has_hosts(cx);
         self.sync_composer(window, cx);
-        let composing = self.composer_shown.is_some();
+        let composing = self.composing();
         self.sync_connect(show_connect, window, cx);
         self.sync_focus(settings, window, cx);
         // A web page never keeps the keys under a dialog (one that doesn't
@@ -700,6 +696,10 @@ impl Render for RootView {
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
                 this.option(cx, |this, cx| {
+                    // The New thread page has none.
+                    if this.composing() {
+                        return false;
+                    }
                     this.state
                         .layout
                         .update(cx, |l, cx| l.toggle_right_panel(cx));
@@ -842,18 +842,18 @@ impl Render for RootView {
 
         root.flex()
             .when(sidebar_open, |d| d.child(self.sidebar(cx)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.title_bar.clone())
-                    .child(self.workspace.clone())
-                    .children(self.composer.clone().filter(|_| composing))
-                    .child(self.status_bar.clone()),
-            )
-            .when(right_open, |d| d.child(self.right_panel_column(cx)))
+            .child(div().flex_1().min_w_0().flex().flex_col().map(|d| {
+                match self.composer.clone().filter(|_| composing) {
+                    Some(page) => d.child(page),
+                    None => d
+                        .child(self.title_bar.clone())
+                        .child(self.workspace.clone())
+                        .child(self.status_bar.clone()),
+                }
+            }))
+            .when(right_open && !composing, |d| {
+                d.child(self.right_panel_column(cx))
+            })
             .when(settings, |d| d.child(self.settings.clone()))
             .child(self.dialogs.clone())
             .child(self.prompt_dialog.clone())

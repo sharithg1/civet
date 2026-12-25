@@ -116,6 +116,14 @@ no messages, and then it re-imports what happened there.
   A chat starts in a checkout the user added to Civet without that question,
   and "Open in terminal" may show it.
 
+## Starting one
+
+New thread (⌥N) is a page in place of the work area: the chat before its
+first message. Only agents with a chat are offered there (`CHAT_AGENTS` in
+`views/new_thread.rs`; now Claude). Codex and plain terminals are tabs, and
+agents already running in a terminal stay listed as threads. On a host whose
+daemon has no chats, the page says that Claude opens in a terminal.
+
 ## Still for the terminal
 
 Signing in, and what only Claude Code's own UI has (`/config`, `/mcp`

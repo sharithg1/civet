@@ -70,6 +70,13 @@ pub struct AppState {
 impl Global for AppState {}
 
 impl AppState {
+    /// Something shows in place of the active tab: the host's stats, or the
+    /// New thread page. Its panes are not mounted and its web page hidden.
+    pub fn tab_covered(&self, cx: &App) -> bool {
+        let l = self.layout.read(cx);
+        l.stats_open || (l.new_thread.is_some() && self.prefs.read(cx).get().threads_sidebar)
+    }
+
     /// Imports the Tauri app's localStorage once, loads prefs and saved
     /// hosts, creates the models and installs the global. `window_width`
     /// picks the right panel's default.
