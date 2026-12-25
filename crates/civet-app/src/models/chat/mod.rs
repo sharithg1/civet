@@ -54,6 +54,8 @@ pub trait ChatApi {
     fn open_in_terminal(&self, host: &str, pane: PaneId) -> ApiResult<PaneInfo>;
     /// The files' paths on the host, in order.
     fn upload(&self, host: &str, files: Vec<Attachment>) -> ApiResult<Vec<String>>;
+    /// The contents of a file on the host, to draw an image.
+    fn read_file(&self, host: &str, path: &str) -> ApiResult<Vec<u8>>;
     /// Every file of a worktree, for `@` mentions.
     fn list_files(&self, host: &str, worktree: WorktreeId) -> ApiResult<Vec<String>>;
 }
@@ -120,6 +122,11 @@ impl ChatApi for Client {
 
     fn upload(&self, host: &str, files: Vec<Attachment>) -> ApiResult<Vec<String>> {
         Box::pin(self.upload_attachments(host, files))
+    }
+
+    fn read_file(&self, host: &str, path: &str) -> ApiResult<Vec<u8>> {
+        let (host, path) = (host.to_owned(), path.to_owned());
+        Box::pin(self.call(move |h| async move { h.read_host_file(&host, path).await }))
     }
 
     fn list_files(&self, host: &str, worktree: WorktreeId) -> ApiResult<Vec<String>> {

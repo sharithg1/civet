@@ -1692,6 +1692,27 @@ impl HostManager {
         )
     }
 
+    /// The contents of the regular file at `path` on the host (absolute),
+    /// anywhere on it. `invalidArgument` when it is larger than one slice
+    /// ([`civet_proto::MAX_FILE_CHUNK_BYTES`]).
+    pub async fn read_host_file(&self, host_id: &str, path: String) -> Result<Vec<u8>, CmdError> {
+        self.check_daemon_version(host_id, civet_proto::HOST_FILE_MIN_DAEMON_VERSION)?;
+        let request = Request::ReadHostFile {
+            path,
+            cwd: None,
+            offset: 0,
+            len: civet_proto::MAX_FILE_CHUNK_BYTES,
+        };
+        let (size, data) = expect_response!(
+            self.request(host_id, request).await?,
+            Response::HostFileChunk(c) => (c.size, c.data)
+        )?;
+        if data.len() as u64 != size {
+            return Err(CmdError::new("invalidArgument", "the file is too large"));
+        }
+        Ok(data)
+    }
+
     /// Copy a file from anywhere on the host into `dir` on this Mac, under
     /// its own name or "name (2).ext"… when that is taken (nothing is
     /// replaced). A failed download leaves nothing behind. The new file.

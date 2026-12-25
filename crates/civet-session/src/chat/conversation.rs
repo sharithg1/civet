@@ -8,6 +8,7 @@ use civet_proto::{
     AgentStatus, ChatAnswer, ChatAsk, ChatAskKind, ChatBody, ChatCatalog, ChatContext,
     ChatDelivery, ChatInput, ChatItem, ChatNotice, ChatNoticeKind, ChatOutcome, ChatProcess,
     ChatState, ChatTodo, ChatTodoState, ChatTool, ChatToolDetail, ChatToolState,
+    without_image_marks,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1265,6 +1266,7 @@ fn ask_words(kind: &ChatAskKind) -> String {
 
 /// A title from a message: its first line with words, about 80 characters.
 pub(crate) fn title_from(text: &str) -> Option<String> {
+    let text = without_image_marks(text);
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     if line.chars().count() <= 80 {
         return Some(line.to_owned());

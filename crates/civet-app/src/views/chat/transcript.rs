@@ -7,11 +7,12 @@ use std::rc::Rc;
 
 use civet_proto::{
     ChatBody, ChatDelivery, ChatInput, ChatItem, ChatNotice, ChatNoticeKind, ChatOutcome,
-    ChatToolDetail,
+    ChatToolDetail, image_marks,
 };
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, ListOffset, SharedString, TextStyleRefinement, Window, div, list, px,
+    AnyElement, Context, Div, ListOffset, ObjectFit, SharedString, TextStyleRefinement, Window,
+    div, img, list, px,
 };
 use gpui_base::SelectableText;
 use gpui_component::Sizable as _;
@@ -19,9 +20,12 @@ use gpui_component::button::ButtonVariants as _;
 use gpui_component::scroll::Scrollbar;
 use gpui_component::spinner::Spinner;
 
+use super::images::Shown;
 use super::markdown::{BODY, TextKey};
 use super::parts::{COLUMN, button, copy_button, small_link};
+use super::shimmer::shimmer;
 use super::{ChatEvent, ChatView};
+use crate::logic::attachments::{Piece, pieces};
 use crate::logic::chat::rows::{text_chunk, text_cuts};
 use crate::logic::chat::words::{conversation, took, turn_text};
 use crate::logic::chat::{Applied, Body, Row, RowInput, RowKind, build_rows};
@@ -450,9 +454,68 @@ impl ChatView {
         }
     }
 
+    /// An image where the message has it; a click opens it once it is on
+    /// the host.
+    fn message_image(
+        &mut self,
+        ix: usize,
+        path: &str,
+        sent: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = cx.palette().clone();
+        let shown = if is_image_path(path) {
+            self.image(path, cx)
+        } else {
+            Shown::Failed
+        };
+        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+        let base = div()
+            .id(("image", ix))
+            .debug_selector({
+                let name = name.clone();
+                move || format!("chat-image:{name}")
+            })
+            .max_w_full()
+            .when(sent, |d| {
+                let path = path.to_owned();
+                d.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(ChatEvent::OpenFile {
+                        path: path.clone(),
+                        line: None,
+                    })
+                }))
+            });
+        match shown {
+            Shown::Ready(pic) => base
+                .role(gpui::Role::Image)
+                .aria_label(name)
+                .child(
+                    img(pic.image)
+                        .w(pic.size.width)
+                        .h(pic.size.height)
+                        .max_w_full()
+                        .rounded(radius::MD)
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element(),
+            Shown::Loading => base
+                .w(px(160.))
+                .h(px(100.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(radius::MD)
+                .bg(p.hover_strong)
+                .child(icon(IconName::FileImage, 16., p.faint))
+                .into_any_element(),
+            Shown::Failed => base.flex().child(file_chip(path, &p)).into_any_element(),
+        }
+    }
+
     /// The user's message, on the right.
     fn message(
-        &self,
+        &mut self,
         item: Option<&ChatItem>,
         input: &ChatInput,
         note: Option<&'static str>,
@@ -475,30 +538,29 @@ impl ChatView {
             SharedString::from(id.map_or("chat-sending".into(), |i| format!("chat-user:{i}")));
         let copied = whole.to_owned();
         let again = input.clone();
-        let files = input.files.iter().map(|f| {
-            let name = f.rsplit('/').next().unwrap_or(f).to_owned();
-            div()
-                .h(px(22.))
-                .max_w(px(240.))
-                .px(px(7.))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .rounded(radius::SM)
-                .bg(p.hover_strong)
-                .text_size(text::XS)
-                .text_color(p.soft)
-                .child(icon(
-                    if is_image_path(f) {
-                        IconName::FileImage
-                    } else {
-                        IconName::FileText
-                    },
-                    12.,
-                    p.quiet,
-                ))
-                .child(div().min_w_0().truncate().child(name))
-        });
+        let (parts, rest) = pieces(shown, input.files.len());
+        // What isn't in the part shown is not beside it either.
+        let hidden: Vec<usize> = if shown.len() < whole.len() {
+            let marked = image_marks(whole).into_iter().map(|m| m.1 - 1);
+            marked.collect()
+        } else {
+            Vec::new()
+        };
+        let chips: Vec<Div> = rest
+            .into_iter()
+            .filter(|i| !hidden.contains(i))
+            .map(|i| file_chip(&input.files[i], &p))
+            .collect();
+        let parts: Vec<AnyElement> = parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, part)| match part {
+                Piece::Text(t) => SelectableText::new(("text", i), t)
+                    .selection_color(p.selection)
+                    .into_any_element(),
+                Piece::File(f) => self.message_image(i, &input.files[f], id.is_some(), cx),
+            })
+            .collect();
         let bubble = div()
             .min_w_0()
             .px(px(13.))
@@ -512,11 +574,9 @@ impl ChatView {
             .text_size(px(BODY))
             .line_height(px(21.))
             .text_color(p.body)
-            .when(!shown.is_empty(), |d| {
-                d.child(SelectableText::new("text", shown.to_owned()).selection_color(p.selection))
-            })
-            .when(!input.files.is_empty(), |d| {
-                d.child(div().flex().flex_wrap().gap(px(5.)).children(files))
+            .children(parts)
+            .when(!chips.is_empty(), |d| {
+                d.child(div().flex().flex_wrap().gap(px(5.)).children(chips))
             })
             .when_some(id.filter(|_| short.is_some()), |d, id| {
                 let label = if open { "Show less" } else { "Show all" };
@@ -641,13 +701,13 @@ impl ChatView {
         let since = state.turn_started_ms.unwrap_or_else(now_ms);
         let ran = now_ms().saturating_sub(since);
         // Not a spinner: it would draw the conversation on every frame for
-        // as long as the agent works.
+        // as long as the agent works. The shimmer doesn't.
         base.child(crate::views::chrome::status_dot(
             crate::views::chrome::DotKind::Run,
             7.,
             cx,
         ))
-        .child(what)
+        .child(shimmer(what, p.body, p.quiet, p.background))
         .when(ran >= 1000, |d| {
             d.child(div().text_color(p.faint).child(took(ran)))
         })
@@ -826,6 +886,32 @@ fn shortened(text: &str) -> Option<&str> {
     let chars = text.char_indices().nth(MESSAGE_CHARS).map(|(i, _)| i);
     let end = lines.into_iter().chain(chars).min()?;
     Some(text[..end].trim_end())
+}
+
+/// A file that goes with a message, by its name.
+fn file_chip(path: &str, p: &crate::theme::Palette) -> Div {
+    let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+    div()
+        .h(px(22.))
+        .max_w(px(240.))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .rounded(radius::SM)
+        .bg(p.hover_strong)
+        .text_size(text::XS)
+        .text_color(p.soft)
+        .child(icon(
+            if is_image_path(path) {
+                IconName::FileImage
+            } else {
+                IconName::FileText
+            },
+            12.,
+            p.quiet,
+        ))
+        .child(div().min_w_0().truncate().child(name))
 }
 
 /// A row floating over the transcript.

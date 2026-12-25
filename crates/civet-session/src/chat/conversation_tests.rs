@@ -729,6 +729,9 @@ fn a_transcript_becomes_the_log() {
 fn titles() {
     assert_eq!(title_from("\n  Fix it \nplease").as_deref(), Some("Fix it"));
     assert_eq!(title_from(" \n"), None);
+    assert_eq!(title_from("[Image #1]"), None);
+    let t = title_from("[Image #1]\nMatch [Image #2] this");
+    assert_eq!(t.as_deref(), Some("Match this"));
     let t = title_from(&"word ".repeat(40)).unwrap();
     assert!(t.chars().count() <= 80 && t.ends_with("word…"), "{t}");
 }

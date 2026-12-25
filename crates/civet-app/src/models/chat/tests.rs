@@ -28,6 +28,9 @@ pub(crate) struct FakeChat {
     pub stops: RefCell<usize>,
     pub uploads: RefCell<Vec<String>>,
     pub files: RefCell<Vec<String>>,
+    /// What each file read holds, and the paths asked for.
+    pub contents: RefCell<std::collections::HashMap<String, Vec<u8>>>,
+    pub file_reads: RefCell<Vec<String>>,
     /// Fails the next calls that change something.
     pub fail: RefCell<Option<CmdError>>,
 }
@@ -111,6 +114,12 @@ impl ChatApi for FakeChat {
         self.uploads.borrow_mut().extend(paths.clone());
         let done = self.done();
         Box::pin(async move { done.await.map(|()| paths) })
+    }
+
+    fn read_file(&self, _: &str, path: &str) -> ApiResult<Vec<u8>> {
+        self.file_reads.borrow_mut().push(path.to_owned());
+        let data = self.contents.borrow().get(path).cloned();
+        Box::pin(async move { data.ok_or_else(|| CmdError::new("notFound", "")) })
     }
 
     fn list_files(&self, _: &str, _: WorktreeId) -> ApiResult<Vec<String>> {

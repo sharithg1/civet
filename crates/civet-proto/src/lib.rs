@@ -81,7 +81,8 @@ pub use chat::{
     ChatDelivery, ChatEdit, ChatInput, ChatItem, ChatLimit, ChatNotice, ChatNoticeKind, ChatOption,
     ChatOutcome, ChatPage, ChatProcess, ChatQuestion, ChatSession, ChatSetting, ChatState,
     ChatTask, ChatText, ChatTodo, ChatTodoState, ChatTool, ChatToolDetail, ChatToolState,
-    MAX_CHAT_ITEMS, MAX_CHAT_TEXT_BYTES, MAX_CHAT_WAIT_MS, StartChatRequest,
+    MAX_CHAT_ITEMS, MAX_CHAT_TEXT_BYTES, MAX_CHAT_WAIT_MS, StartChatRequest, image_mark,
+    image_marks, without_image_marks,
 };
 pub use control::{
     AgentStatusEvent, CheckState, CommandSpec, ConflictSide, ControlRequest, ControlResponse,

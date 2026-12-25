@@ -409,10 +409,9 @@ impl Chat {
     /// is ending.
     pub(crate) fn send(self: &Arc<Self>, input: ChatInput) -> Result<(), SessionError> {
         let input = check_input(input)?;
-        let (images, paths) = split_files(&input.files)?;
-        let text = claude::with_files(input.text.trim_end(), &paths);
+        let images = read_images(&input.files)?;
         let uuid = new_uuid()?;
-        let line = claude::user_message(&uuid, &text, &images);
+        let line = claude::user_message(&uuid, input.text.trim_end(), &input.files, &images);
         let mut i = self.open()?;
         if i.conv.log.state().terminal.is_some() || i.handing {
             return Err(invalid(
@@ -910,10 +909,9 @@ pub(crate) fn check_input(input: ChatInput) -> Result<ChatInput, SessionError> {
     Ok(input)
 }
 
-/// Images to show, and the paths of everything else.
-fn split_files(files: &[String]) -> Result<(Vec<Image>, Vec<&str>), SessionError> {
-    let mut images = Vec::new();
-    let mut paths = Vec::new();
+/// Each file as an image to show, None for one given by its path.
+fn read_images(files: &[String]) -> Result<Vec<Option<Image>>, SessionError> {
+    let mut images = Vec::with_capacity(files.len());
     for f in files {
         let ext = Path::new(f)
             .extension()
@@ -927,13 +925,13 @@ fn split_files(files: &[String]) -> Result<(Vec<Image>, Vec<&str>), SessionError
         };
         let meta = std::fs::metadata(f)?;
         if media_type.is_empty() || !meta.is_file() || meta.len() > MAX_IMAGE_BYTES {
-            paths.push(f.as_str());
+            images.push(None);
             continue;
         }
-        images.push(Image {
+        images.push(Some(Image {
             media_type,
             base64: base64::engine::general_purpose::STANDARD.encode(std::fs::read(f)?),
-        });
+        }));
     }
-    Ok((images, paths))
+    Ok(images)
 }

@@ -8,7 +8,7 @@ use civet_client::error::CmdError;
 use civet_client::events::{HostTarget, RepoView, TransportChoice};
 use civet_proto::{
     CommandSpec, LaunchAgentRequest, PaneId, RepoId, SpawnPaneRequest, WorktreeId, WorktreeInfo,
-    WorktreeSetup,
+    WorktreeSetup, without_image_marks,
 };
 use gpui::{Context, Task};
 
@@ -119,8 +119,9 @@ fn err(code: &str, msg: impl Into<String>) -> CmdError {
     CmdError::new(code, msg.into())
 }
 
+/// The start of a prompt, for a title.
 fn first_chars(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
+    without_image_marks(s).trim().chars().take(n).collect()
 }
 
 impl Store {
@@ -682,11 +683,9 @@ impl Store {
             let mut branch = p.branch.trim().to_owned();
             let mut launched = false;
             let title_for = |name: &str| {
-                if prompt.is_empty() {
-                    name.to_owned()
-                } else {
-                    first_chars(&prompt, 80)
-                }
+                Some(first_chars(&prompt, 80))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| name.to_owned())
             };
 
             report(&this, cx, CreateStage::Workspace, StageState::Running);
@@ -874,11 +873,10 @@ impl Store {
                 }
                 let title = (Some(i) == first_agent)
                     .then(|| {
-                        if prompt.is_empty() {
-                            (!branch.is_empty()).then(|| branch.clone())
-                        } else {
-                            Some(first_chars(&prompt, 80))
-                        }
+                        // One that is only images has no words.
+                        Some(first_chars(&prompt, 80))
+                            .filter(|t| !t.is_empty())
+                            .or_else(|| (!branch.is_empty()).then(|| branch.clone()))
                     })
                     .flatten();
                 let h = host_id.clone();

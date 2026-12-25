@@ -21,8 +21,8 @@ use civet_client::error::CmdError;
 use civet_proto::*;
 use futures::future::LocalBoxFuture;
 use gpui::{
-    ActivationPolicy, App, AppContext as _, Bounds, MouseButton, MouseDownEvent, MouseUpEvent,
-    PlatformInput, WindowBounds, WindowOptions, point, px, size,
+    ActivationPolicy, App, AppContext as _, Bounds, ClipboardItem, Image, ImageFormat, MouseButton,
+    MouseDownEvent, MouseUpEvent, PlatformInput, WindowBounds, WindowOptions, point, px, size,
 };
 use gpui_component::Root;
 
@@ -65,6 +65,10 @@ impl ChatApi for Script {
     }
     fn upload(&self, _: &str, _: Vec<Attachment>) -> ApiResult<Vec<String>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+    fn read_file(&self, _: &str, path: &str) -> ApiResult<Vec<u8>> {
+        let data = std::fs::read(path).map_err(|e| CmdError::new("io", e.to_string()));
+        Box::pin(async move { data })
     }
     fn list_files(&self, _: &str, _: WorktreeId) -> ApiResult<Vec<String>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -355,6 +359,8 @@ fn catalog() -> ChatCatalog {
     }
 }
 
+const PICTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/civet-icon.png");
+
 const NAMES: &[&str] = &[
     "empty",
     "loading",
@@ -371,6 +377,7 @@ const NAMES: &[&str] = &[
     "ended",
     "terminal",
     "composer",
+    "images",
     "commands",
     "opened",
 ];
@@ -410,6 +417,15 @@ fn fixture(name: &str) -> Result<(Items, ChatState), CmdError> {
     let mut i = Items::default();
     let state = match name {
         "empty" => state(),
+        "images" => {
+            i.add(user(
+                "The icon looks like this:\n[Image #1]\nbut it should be as light as [Image #2] is. The numbers are in the table.",
+                &[PICTURE, "/tmp/civet-uploads/gone.png", "/tmp/civet-uploads/sizes.csv"],
+                ChatDelivery::Delivered,
+            ))
+            .say("I see it: the first one is darker.");
+            state()
+        }
         "failed" => {
             return Err(CmdError::new(
                 "notFound",
@@ -655,6 +671,16 @@ async fn shot(name: &'static str, width: f32, path: PathBuf, cx: &mut gpui::Asyn
                     "composer" => {
                         v.attach_files(&["/Users/me/Desktop/upload error.png".into()], cx);
                         v.set_draft("Now do the same for downloads.\nThey fail in the same way, see the picture.", window, cx);
+                    }
+                    "images" => {
+                        v.type_text("Now make", window, cx);
+                        let picture = std::fs::read(PICTURE).expect("the picture");
+                        let picture = Image::from_bytes(ImageFormat::Png, picture);
+                        let item = ClipboardItem::new_image(&picture);
+                        v.paste(&item, window, cx);
+                        v.type_text("look like", window, cx);
+                        v.paste(&item, window, cx);
+                        v.type_text("in the sidebar and everywhere else it is drawn", window, cx);
                     }
                     "commands" => v.type_text("/", window, cx),
                     "streaming" => {

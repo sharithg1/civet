@@ -26,7 +26,7 @@ use super::new_thread::{
 };
 use crate::app_state::AppState;
 use crate::client::Client;
-use crate::logic::attachments::{Attachment, AttachmentSource};
+use crate::logic::attachments::Attachment;
 use crate::logic::worktree_view::tests::pane;
 use crate::models::layout::NewWorktreeRequest;
 use crate::models::prefs::{CreateStep, PrefValues, Prefs, StepKind, ThreadProject};
@@ -1536,34 +1536,27 @@ fn files_and_images_attach_show_as_chips_and_come_off(cx: &mut TestAppContext) {
     assert!(drawn(vcx, "nt-attachment:shot.png"));
     assert!(drawn(vcx, "nt-attachment:spec.md"));
 
-    // ⌘V of a screenshot attaches it; text pastes as text.
+    // ⌘V of a screenshot puts it at the cursor; text pastes as text.
     let png = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
-    let took =
-        vcx.update(|_, cx| c.update(cx, |c, cx| c.paste(&ClipboardItem::new_image(&png), cx)));
-    assert!(took);
-    let took = vcx.update(|_, cx| {
-        c.update(cx, |c, cx| {
-            c.paste(&ClipboardItem::new_string("hi".into()), cx)
-        })
-    });
-    assert!(!took, "text goes in the task");
-    draw(vcx);
-    let names = attached(&c, vcx);
-    assert_eq!(names.len(), 3);
+    let paste = |item: ClipboardItem, vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| c.update(cx, |c, cx| c.paste(&item, window, cx)))
+    };
+    vcx.simulate_input("Like");
+    assert!(paste(ClipboardItem::new_image(&png), vcx));
+    vcx.simulate_input("please");
     assert!(
-        names[2].starts_with("clipboard-") && names[2].ends_with(".png"),
-        "{names:?}"
+        !paste(ClipboardItem::new_string("hi".into()), vcx),
+        "text goes in the task"
     );
-    vcx.update(|_, cx| {
-        let a = &c.read(cx).attachments()[2];
-        assert!(a.is_image());
-        assert_eq!(a.source, AttachmentSource::Bytes(Arc::new(vec![1, 2, 3])));
-    });
+    draw(vcx);
+    assert_eq!(prompt_text(&c, vcx), "Like [Image #1] please");
+    assert!(drawn(vcx, "pasted-image:1"), "in the text, not under it");
+    assert_eq!(attached(&c, vcx).len(), 2);
 
     // × takes one off.
     click(vcx, "nt-attachment-remove:spec.md");
     assert!(!drawn(vcx, "nt-attachment:spec.md"));
-    assert_eq!(attached(&c, vcx).len(), 2);
+    assert_eq!(attached(&c, vcx).len(), 1);
 
     // A plain terminal gets no task: no paperclip, no chips, no pastes.
     click(vcx, "nt-options");
@@ -1571,9 +1564,7 @@ fn files_and_images_attach_show_as_chips_and_come_off(cx: &mut TestAppContext) {
     draw(vcx);
     assert!(!drawn(vcx, "nt-attach"));
     assert!(!drawn(vcx, "nt-attachments"));
-    let took =
-        vcx.update(|_, cx| c.update(cx, |c, cx| c.paste(&ClipboardItem::new_image(&png), cx)));
-    assert!(!took);
+    assert!(!paste(ClipboardItem::new_image(&png), vcx));
     // Back to an agent: they are still there.
     vcx.update(|_, cx| c.update(cx, |c, cx| c.set_agent(StepKind::Agent, cx)));
     draw(vcx);
@@ -1588,11 +1579,9 @@ fn a_failed_upload_stops_before_the_worktree_and_keeps_the_files(cx: &mut TestAp
     click(vcx, "threads-new");
     let c = composer(&root, vcx);
     vcx.simulate_input("Fix the layout");
-    vcx.update(|_, cx| {
-        c.update(cx, |c, cx| {
-            c.attach_bytes("clipboard-1.png".into(), vec![1, 2, 3], cx)
-        })
-    });
+    let png = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+    let item = ClipboardItem::new_image(&png);
+    assert!(vcx.update(|window, cx| c.update(cx, |c, cx| c.paste(&item, window, cx))));
     draw(vcx);
     vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
     draw(vcx);
@@ -1622,14 +1611,13 @@ fn a_failed_upload_stops_before_the_worktree_and_keeps_the_files(cx: &mut TestAp
         );
         assert!(p.rows[2].state.is_none(), "no worktree was made");
         let err = p.error.clone().unwrap();
-        assert!(err.starts_with("Could not upload clipboard-1.png"), "{err}");
+        assert!(err.starts_with("Could not upload clipboard-"), "{err}");
     });
     assert!(drawn(vcx, "nt-retry"));
 
     // Back to the draft: the task and its files.
     click(vcx, "nt-back");
     assert!(drawn(vcx, "nt-composer"));
-    assert_eq!(prompt_text(&c, vcx), "Fix the layout");
-    assert_eq!(attached(&c, vcx), vec!["clipboard-1.png"]);
-    assert!(drawn(vcx, "nt-attachment:clipboard-1.png"));
+    assert_eq!(prompt_text(&c, vcx), "Fix the layout [Image #1] ");
+    assert!(drawn(vcx, "pasted-image:1"));
 }

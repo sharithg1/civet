@@ -8,11 +8,12 @@ use std::time::Duration;
 use civet_client::error::CmdError;
 use civet_proto::{
     ChatBody, ChatCommand, ChatInput, ChatOption, ChatProcess, ChatSetting, ChatTodoState,
+    without_image_marks,
 };
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClipboardEntry, ClipboardItem, Context, Div, ExternalPaths, PathPromptOptions,
-    ScrollHandle, SharedString, Window, deferred, div, px, relative,
+    AnyElement, ClipboardItem, Context, Div, ExternalPaths, PathPromptOptions, ScrollHandle,
+    SharedString, Window, deferred, div, px, relative,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Textarea;
@@ -28,11 +29,11 @@ use crate::logic::chat::compose::{
     Completing, Token, complete, matching_commands, matching_files, token_at,
 };
 use crate::logic::chat::words::{local_limit_line, todo_count, took};
-use crate::logic::file_drop::clipboard_image_name;
 use crate::logic::usage::{format_tokens, format_usd};
 use crate::logic::worktree_view::now_ms;
 use crate::theme::{ActivePalette as _, ButtonDisabledExt as _, MONO_FONT, radius, text};
 use crate::views::chrome::{IconName, TooltipExt as _, file_icon, icon, icon_button};
+use crate::views::pasted_images::{Paste, PastedImages};
 
 /// How long a list of the worktree's files is good for.
 const FILES_FRESH: Duration = Duration::from_secs(30);
@@ -90,6 +91,7 @@ impl ChatView {
             i.set_value(text.to_owned(), window, cx);
             i.set_selected_range(text.len()..text.len(), cx);
         });
+        self.pasted.update(cx, |p, cx| p.sync(cx));
         self.completions = None;
         cx.notify();
     }
@@ -109,13 +111,11 @@ impl ChatView {
         if !self.can_send(cx) || !self.has_message(cx) {
             return;
         }
+        let (text, files) = self.take_message(window, cx);
         let input = ChatInput {
-            text: self.text(cx).trim_end().to_owned(),
+            text,
             files: Vec::new(),
         };
-        let files = std::mem::take(&mut self.attachments);
-        self.put_text("", window, cx);
-        cx.emit(ChatEvent::DraftChanged);
         self.send(input, files, window, cx);
     }
 
@@ -130,7 +130,16 @@ impl ChatView {
         self.next_id += 1;
         let key = self.next_id;
         let mut shown = input.clone();
-        shown.files.extend(files.iter().map(|f| f.name.clone()));
+        // Each under a name of its own until it has a path.
+        let names: Vec<String> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| format!("sending:{key}:{i}/{}", f.name))
+            .collect();
+        for (name, file) in names.iter().zip(&files) {
+            self.image_from(name, file, cx);
+        }
+        shown.files.extend(names.iter().cloned());
         let c = self.chat.read(cx);
         self.sending.push(Sending {
             key,
@@ -145,9 +154,13 @@ impl ChatView {
             let sent = async {
                 let mut message = input.clone();
                 if !files.is_empty() {
-                    message
-                        .files
-                        .extend(api.upload(&host, files.clone()).await?);
+                    let paths = api.upload(&host, files.clone()).await?;
+                    let _ = this.update(cx, |this, _| {
+                        for (name, path) in names.iter().zip(&paths) {
+                            this.image_is_at(name, path);
+                        }
+                    });
+                    message.files.extend(paths);
                 }
                 api.send(&host, pane, message).await
             }
@@ -168,7 +181,7 @@ impl ChatView {
         .detach();
     }
 
-    /// Text that could not go, before what was written since.
+    /// A message that could not go, before what was written since.
     fn give_back(
         &mut self,
         text: &str,
@@ -177,14 +190,27 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let newer = self.text(cx);
-        let text = if newer.trim().is_empty() {
-            text.to_owned()
-        } else {
-            format!("{text}\n\n{newer}")
-        };
+        let (text, files) = self
+            .pasted
+            .update(cx, |p, cx| p.give_back(text, &newer, files, cx));
         self.put_text(&text, window, cx);
         self.attachments.splice(0..0, files);
         cx.emit(ChatEvent::DraftChanged);
+    }
+
+    /// Empties the composer: its text and files, as they go.
+    fn take_message(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (String, Vec<Attachment>) {
+        let others = std::mem::take(&mut self.attachments);
+        let text = self.text(cx);
+        let message = self.pasted.read(cx).message(text.trim_end(), others);
+        self.put_text("", window, cx);
+        self.pasted.update(cx, |p, _| p.clear());
+        cx.emit(ChatEvent::DraftChanged);
+        message
     }
 
     /// Hands the message to the owner's queue, for when the agent is done.
@@ -192,10 +218,8 @@ impl ChatView {
         if !self.can_send(cx) || !self.has_message(cx) {
             return;
         }
-        let text = self.text(cx).trim().to_owned();
-        let files = std::mem::take(&mut self.attachments);
-        self.put_text("", window, cx);
-        cx.emit(ChatEvent::DraftChanged);
+        let (text, files) = self.take_message(window, cx);
+        let text = text.trim().to_owned();
         if files.is_empty() {
             return cx.emit(ChatEvent::Queue(text));
         }
@@ -284,31 +308,21 @@ impl ChatView {
         self.attach(&paths, cx);
     }
 
-    /// Files and images pasted are attached; false: it is text.
-    fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
-        for e in item.entries() {
-            if let ClipboardEntry::ExternalPaths(p) = e
-                && !p.paths().is_empty()
-            {
-                self.attach_dropped(p, cx);
-                return true;
+    /// Images pasted go in the text, other files with it; false: it is
+    /// text.
+    pub fn paste(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match self.pasted.update(cx, |p, cx| p.paste(item, window, cx)) {
+            Paste::Text => false,
+            Paste::Taken(files) => {
+                self.attach(&files, cx);
+                true
             }
         }
-        if item.text().is_some_and(|t| !t.is_empty()) {
-            return false;
-        }
-        let Some(image) = item.entries().iter().find_map(|e| match e {
-            ClipboardEntry::Image(i) => Some(i.clone()),
-            _ => None,
-        }) else {
-            return false;
-        };
-        let name = clipboard_image_name(image.format.mime_type(), std::time::SystemTime::now());
-        self.next_id += 1;
-        self.attachments
-            .push(Attachment::bytes(self.next_id, name, image.bytes));
-        cx.notify();
-        true
     }
 
     fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -457,8 +471,8 @@ impl ChatView {
             .items()
             .rev()
             .find_map(|i| match &i.body {
-                ChatBody::User { input, .. } if !input.text.trim().is_empty() => {
-                    Some(input.text.clone())
+                ChatBody::User { input, .. } => {
+                    Some(without_image_marks(&input.text)).filter(|t| !t.trim().is_empty())
                 }
                 _ => None,
             });
@@ -529,7 +543,14 @@ impl ChatView {
             .aria_label("Message")
             .on_paste({
                 let this = cx.entity().downgrade();
-                move |item, _, cx| this.update(cx, |v, cx| v.paste(item, cx)).unwrap_or(false)
+                move |item, window, cx| {
+                    this.update(cx, |v, cx| v.paste(item, window, cx))
+                        .unwrap_or(false)
+                }
+            })
+            .token({
+                let pasted = self.pasted.clone();
+                move |token, _, cx| PastedImages::render_token(&pasted, token, cx)
             });
         if self.placeholder != placeholder {
             self.placeholder = placeholder;

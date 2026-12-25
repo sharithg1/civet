@@ -16,8 +16,10 @@
 
 mod asks;
 mod composer;
+mod images;
 mod markdown;
 mod parts;
+mod shimmer;
 mod tools;
 mod transcript;
 
@@ -42,6 +44,7 @@ use gpui_component::input::{
 
 use self::asks::AskState;
 use self::composer::{Completions, Files, Sending, Strip};
+use self::images::Images;
 use self::markdown::{FenceHighlighter, TextKey, TextSlot, fence_highlighter};
 use self::parts::COLUMN;
 use self::tools::Codes;
@@ -53,6 +56,7 @@ use crate::terminal::options::UNFOCUSED_PANE_OPACITY;
 use crate::terminal::pane::{pane_dot, pane_title};
 use crate::theme::{ActivePalette as _, MONO_FONT, Palette, text};
 use crate::views::chrome::status_dot;
+use crate::views::pasted_images::PastedImages;
 
 /// Laid out above and below what shows.
 const OVERDRAW: f32 = 400.;
@@ -112,6 +116,7 @@ pub struct ChatView {
     cuts: HashMap<u64, Vec<usize>>,
     codes: Codes,
     texts: HashMap<TextKey, TextSlot>,
+    images: Images,
     fences: FenceHighlighter,
     /// Counts draws, to tell which texts are on screen.
     frame: u64,
@@ -126,6 +131,8 @@ pub struct ChatView {
     // The composer.
     sending: Vec<Sending>,
     attachments: Vec<Attachment>,
+    /// Those in the text.
+    pasted: Entity<PastedImages>,
     next_id: u64,
     completions: Option<Completions>,
     /// Where the word is whose completions were closed.
@@ -161,8 +168,10 @@ impl ChatView {
                 .submit_on_enter(true)
                 .placeholder("Message")
         });
+        let pasted = cx.new(|cx| PastedImages::new(input.clone(), cx));
         let subs = vec![
             cx.observe(&chat, |_, _, cx| cx.notify()),
+            cx.observe(&pasted, |_, _, cx| cx.notify()),
             cx.subscribe_in(&chat, window, |this, _, e: &ChatUpdate, window, cx| {
                 this.on_update(e, window, cx)
             }),
@@ -200,6 +209,7 @@ impl ChatView {
             cuts: HashMap::new(),
             codes: Codes::new(),
             texts: HashMap::new(),
+            images: Images::default(),
             fences: fence_highlighter(cx.palette()),
             frame: 0,
             tick: None,
@@ -207,6 +217,7 @@ impl ChatView {
             answered: HashSet::new(),
             sending: Vec::new(),
             attachments: Vec::new(),
+            pasted,
             next_id: 0,
             completions: None,
             dismissed: None,
@@ -224,6 +235,9 @@ impl ChatView {
 
     /// The host connected or dropped.
     pub fn set_host_connected(&mut self, connected: bool, cx: &mut Context<Self>) {
+        if connected {
+            self.images.retry();
+        }
         self.chat.update(cx, |c, cx| c.set_connected(connected, cx));
     }
 
@@ -246,9 +260,14 @@ impl ChatView {
         cx.notify();
     }
 
-    /// The unsent text.
+    /// The unsent text, without its images.
     pub fn draft(&self, cx: &App) -> String {
-        self.input.read(cx).value().to_string()
+        self.pasted.read(cx).text_only(&self.input.read(cx).value())
+    }
+
+    /// Whether nothing is being written, no image either.
+    pub fn is_blank(&self, cx: &App) -> bool {
+        self.input.read(cx).value().is_empty()
     }
 
     /// Replaces the unsent text (no [`ChatEvent::DraftChanged`]).

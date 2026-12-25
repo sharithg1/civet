@@ -29,6 +29,8 @@ pub mod markdown_view;
 pub mod new_thread;
 pub mod new_worktree_dialog;
 pub mod pane_view;
+pub mod pasted_images;
+pub mod pictures;
 pub mod ports_tab;
 pub mod remove_worktree_dialog;
 pub mod resume_chat_dialog;

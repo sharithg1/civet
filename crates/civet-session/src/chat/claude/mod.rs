@@ -12,7 +12,7 @@ pub(crate) mod transcript;
 
 use civet_proto::{
     ChatAnswer, ChatAskKind, ChatCommand, ChatContext, ChatInput, ChatLimit, ChatNoticeKind,
-    ChatOption, ChatTask, ChatToolDetail,
+    ChatOption, ChatTask, ChatToolDetail, image_marks,
 };
 use serde_json::{Value, json};
 
@@ -291,22 +291,65 @@ pub(crate) fn refuse_request(id: &str) -> String {
 }
 
 /// A message to the agent; `uuid` names it in [`Event::PromptTaken`].
-pub(crate) fn user_message(uuid: &str, text: &str, images: &[Image]) -> String {
-    let content = match images {
-        [] => Value::from(text),
-        images => {
-            let mut blocks: Vec<Value> = images
-                .iter()
-                .map(|i| {
-                    json!({"type": "image", "source": {
-                        "type": "base64", "media_type": i.media_type, "data": i.base64}})
-                })
-                .collect();
-            if !text.is_empty() {
-                blocks.push(json!({"type": "text", "text": text}));
-            }
-            blocks.into()
+/// `images` has one entry per file, None for a file given by its path. What
+/// the text marks ([`image_marks`]) goes where its mark is; other images go
+/// first, and other paths last.
+pub(crate) fn user_message(
+    uuid: &str,
+    text: &str,
+    files: &[String],
+    images: &[Option<Image>],
+) -> String {
+    let image = |i: &Image| {
+        json!({"type": "image", "source": {
+            "type": "base64", "media_type": i.media_type, "data": i.base64}})
+    };
+    let words = |s: &str| json!({"type": "text", "text": s});
+    let mut placed = vec![false; files.len()];
+    let mut blocks = Vec::new();
+    let mut part = String::new();
+    let mut at = 0;
+    for (range, n) in image_marks(text) {
+        // The mark stays: the text can name the image by it, and a text
+        // block may not be blank.
+        part.push_str(&text[at..range.end]);
+        at = range.end;
+        let Some(shown) = images.get(n - 1) else {
+            continue;
+        };
+        if std::mem::replace(&mut placed[n - 1], true) {
+            continue;
         }
+        match shown {
+            Some(i) => {
+                blocks.push(words(&std::mem::take(&mut part)));
+                blocks.push(image(i));
+            }
+            None => part.push_str(&format!("({})", files[n - 1])),
+        }
+    }
+    part.push_str(&text[at..]);
+    let rest = |i: &usize| !placed[*i];
+    let paths: Vec<&str> = (0..files.len())
+        .filter(rest)
+        .filter(|i| images[*i].is_none())
+        .map(|i| files[i].as_str())
+        .collect();
+    if !paths.is_empty() {
+        part.push_str(&format!("{ATTACHED}- {}", paths.join("\n- ")));
+    }
+    let mut content: Vec<Value> = (0..files.len())
+        .filter(rest)
+        .filter_map(|i| images[i].as_ref().map(image))
+        .collect();
+    content.append(&mut blocks);
+    let content = if content.is_empty() {
+        Value::from(part)
+    } else {
+        if !part.trim().is_empty() {
+            content.push(words(&part));
+        }
+        content.into()
     };
     json!({"type": "user", "uuid": uuid, "message": {"role": "user", "content": content}})
         .to_string()
@@ -314,14 +357,6 @@ pub(crate) fn user_message(uuid: &str, text: &str, images: &[Image]) -> String {
 
 /// Begins the list of files that goes with a message.
 const ATTACHED: &str = "\n\nAttached files:\n";
-
-/// A message's text with the paths of files the agent has to open itself.
-pub(crate) fn with_files(text: &str, files: &[&str]) -> String {
-    match files {
-        [] => text.to_owned(),
-        files => format!("{text}{ATTACHED}- {}", files.join("\n- ")),
-    }
-}
 
 /// What a tool does, as far as its name tells.
 pub(crate) fn tool_detail(name: &str) -> ChatToolDetail {

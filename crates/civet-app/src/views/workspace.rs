@@ -621,7 +621,7 @@ impl WorkspaceView {
                 cx.spawn_in(window, async move |_, cx| {
                     let Err(e) = call.await else { return };
                     let _ = view.update_in(cx, |v, window, cx| {
-                        if v.draft(cx).is_empty() {
+                        if v.is_blank(cx) {
                             v.set_draft(&text, window, cx);
                         }
                         toaster.error(cx, "Could not queue the message", &e);

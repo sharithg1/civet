@@ -46,11 +46,12 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use civet_client::events::RepoKind;
+use civet_proto::without_image_marks;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardEntry, ClipboardItem, Context, Div, Entity, ExternalPaths,
-    FocusHandle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, PathPromptOptions, SharedString,
-    Stateful, StyledText, Subscription, Window, div, px,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, ExternalPaths, FocusHandle, FontWeight,
+    HighlightStyle, Hsla, KeyDownEvent, PathPromptOptions, SharedString, Stateful, StyledText,
+    Subscription, Window, div, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -66,7 +67,6 @@ use super::sidebar::threads::{busy_task, last_thread_in, project_home};
 use crate::app_state::AppState;
 use crate::logic::attachments::{self, Attachment};
 use crate::logic::branch_name::{branch_name_error, free_branch};
-use crate::logic::file_drop::clipboard_image_name;
 use crate::logic::worktree_view::{short_path, worktree_branch};
 use crate::models::layout::{NewWorktreeRequest, PendingThread, WorktreeRef};
 use crate::models::prefs::{
@@ -80,6 +80,7 @@ use crate::theme::{ActivePalette as _, ButtonDisabledExt as _};
 use crate::views::chrome::{
     IconName, agent_logo, icon, icon_button, kbd, project_tile, ring_glyph,
 };
+use crate::views::pasted_images::{Paste, PastedImages};
 
 const TASK_HINT: &str = "What should it do?";
 const ASK_HINT: &str = "What do you want to know?";
@@ -174,6 +175,7 @@ pub fn name_list(names: &[String]) -> String {
 /// The thread's title: the task's first line (75 characters), else
 /// `fallback` (the branch).
 pub fn thread_title(prompt: &str, fallback: &str) -> String {
+    let prompt = without_image_marks(prompt);
     let first = prompt.trim().lines().next().unwrap_or("").trim();
     if first.is_empty() {
         return fallback.to_owned();
@@ -329,6 +331,8 @@ pub struct NewThreadView {
     /// The draft's attachments, and the last id given to one.
     attachments: Vec<Attachment>,
     attachment_id: u64,
+    /// The images in the task.
+    pasted: Entity<PastedImages>,
     focus: FocusHandle,
     drag: kit::chrome::WindowDrag,
     _subs: Vec<Subscription>,
@@ -402,9 +406,11 @@ impl NewThreadView {
                 .submit_on_enter(true)
                 .placeholder(TASK_HINT)
         });
+        let pasted = cx.new(|cx| PastedImages::new(prompt.clone(), cx));
         let branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("Auto-generated"));
         let base_input = cx.new(|cx| InputState::new(window, cx).placeholder("HEAD"));
         let subs = vec![
+            cx.observe(&pasted, |_, _, cx| cx.notify()),
             cx.subscribe_in(
                 &prompt,
                 window,
@@ -484,6 +490,7 @@ impl NewThreadView {
             provision: None,
             attachments: Vec::new(),
             attachment_id: 0,
+            pasted,
             focus: cx.focus_handle(),
             drag: kit::chrome::WindowDrag::new(),
             _subs: subs,
@@ -1134,55 +1141,30 @@ impl NewThreadView {
         }
     }
 
-    /// Attaches pasted data (a screenshot) as `name`.
-    pub fn attach_bytes(&mut self, name: String, data: Vec<u8>, cx: &mut Context<Self>) {
-        if self.provision.is_some() || !self.takes_attachments() || data.is_empty() {
-            return;
-        }
-        self.attachment_id += 1;
-        self.attachments
-            .push(Attachment::bytes(self.attachment_id, name, data));
-        cx.notify();
-    }
-
     pub fn remove_attachment(&mut self, id: u64, cx: &mut Context<Self>) {
         self.attachments.retain(|a| a.id != id);
         cx.notify();
     }
 
-    /// ⌘V in the task: files copied in the Finder, or an image with no
-    /// text (a screenshot), become attachments; whether it took the paste
-    /// (text pastes as text).
-    pub fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
-        if !self.takes_attachments() {
+    /// ⌘V in the task: images (a screenshot, or copied in the Finder) go
+    /// in the text at the cursor, other files with it; whether it took the
+    /// paste (text pastes as text).
+    pub fn paste(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.provision.is_some() || !self.takes_attachments() {
             return false;
         }
-        let paths: Vec<String> = item
-            .entries()
-            .iter()
-            .filter_map(|e| match e {
-                ClipboardEntry::ExternalPaths(p) => Some(p.paths().to_vec()),
-                _ => None,
-            })
-            .flatten()
-            .map(|p| p.display().to_string())
-            .collect();
-        if !paths.is_empty() {
-            self.attach_files(paths, cx);
-            return true;
+        match self.pasted.update(cx, |p, cx| p.paste(item, window, cx)) {
+            Paste::Text => false,
+            Paste::Taken(files) => {
+                self.attach_files(files, cx);
+                true
+            }
         }
-        if item.text().is_some_and(|t| !t.is_empty()) {
-            return false;
-        }
-        let Some(image) = item.entries().iter().find_map(|e| match e {
-            ClipboardEntry::Image(i) => Some(i.clone()),
-            _ => None,
-        }) else {
-            return false;
-        };
-        let name = clipboard_image_name(image.format.mime_type(), std::time::SystemTime::now());
-        self.attach_bytes(name, image.bytes, cx);
-        true
     }
 
     /// The paperclip: the system's file picker (several at once).
@@ -1225,7 +1207,12 @@ impl NewThreadView {
         } else {
             self.steps()
         };
-        let prompt = self.prompt_text(cx);
+        let (prompt, attachments) = if self.takes_attachments() {
+            let others = self.attachments.clone();
+            self.pasted.read(cx).message(&self.prompt_text(cx), others)
+        } else {
+            (self.prompt_text(cx), Vec::new())
+        };
         let key = wt_key(&self.host_id, &self.repo);
         let base = self.base(cx);
         let (save, host_id, repo) = (
@@ -1299,11 +1286,6 @@ impl NewThreadView {
                     .repo(&self.host_id, &self.repo)
                     .map_or_else(|| self.repo.clone(), |r| r.repo.name.clone()),
             )
-        };
-        let attachments = if self.takes_attachments() {
-            self.attachments.clone()
-        } else {
-            Vec::new()
         };
         let mut rows = self.progress_rows(&host_label, connected, &shown_branch, setup, &steps);
         if !attachments.is_empty() {
@@ -1758,6 +1740,7 @@ impl NewThreadView {
             });
         self.provision = None;
         self.attachments.clear();
+        self.pasted.update(cx, |p, _| p.clear());
         self.touched_prompt = false;
         self.options_open = false;
         self.set_ask(false, window, cx);
@@ -2835,8 +2818,15 @@ impl NewThreadView {
                                 .appearance(false)
                                 .text_size(kit::theme::text::BASE)
                                 .line_height(px(21.))
-                                .on_paste(move |item, _, cx| {
-                                    this.update(cx, |v, cx| v.paste(item, cx)).unwrap_or(false)
+                                .on_paste(move |item, window, cx| {
+                                    this.update(cx, |v, cx| v.paste(item, window, cx))
+                                        .unwrap_or(false)
+                                })
+                                .token({
+                                    let pasted = self.pasted.clone();
+                                    move |token, _, cx| {
+                                        PastedImages::render_token(&pasted, token, cx)
+                                    }
                                 }),
                         ),
                     )

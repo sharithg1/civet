@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 
 use civet_proto::*;
-use gpui::{Modifiers, TestAppContext, VisualTestContext, point, size};
+use gpui::{ClipboardItem, Modifiers, TestAppContext, VisualTestContext, point, size};
 use gpui_component::Root;
 
 use super::*;
@@ -865,4 +865,126 @@ fn a_long_always_is_written_out(cx: &mut TestAppContext) {
     assert!(shows("chat-always", cx) && shows("chat-always-what", cx));
     let (_, cx) = open(Vec::new(), ask("`ls` in this checkout"), false, cx);
     assert!(shows("chat-always", cx) && !shows("chat-always-what", cx));
+}
+
+/// ⌘V of a screenshot.
+fn paste_image(s: &Seen, cx: &mut VisualTestContext) {
+    let png = gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        crate::views::pictures::png(800, 400),
+    );
+    cx.write_to_clipboard(ClipboardItem::new_image(&png));
+    let input = s.view.read_with(cx, |v, _| v.input.clone());
+    cx.update(|window, cx| {
+        let focus = input.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+    });
+    cx.run_until_parked();
+}
+
+fn typed(s: &Seen, cx: &mut VisualTestContext) -> String {
+    s.view
+        .read_with(cx, |v, cx| v.input.read(cx).value().to_string())
+}
+
+#[gpui::test]
+fn a_pasted_image_is_where_it_was_pasted(cx: &mut TestAppContext) {
+    let (s, cx) = open(Vec::new(), ChatState::default(), false, cx);
+    s.view
+        .update(cx, |v, cx| v.attach_files(&["/a/b.txt".into()], cx));
+    cx.simulate_input("make");
+    paste_image(&s, cx);
+    cx.simulate_input("look like");
+    paste_image(&s, cx);
+    assert_eq!(typed(&s, cx), "make [Image #1] look like [Image #2] ");
+    assert!(shows("pasted-image:1", cx) && shows("pasted-image:2", cx));
+    assert_eq!(s.draft(cx), "make look like ", "kept without them");
+
+    // One key takes an image out, and undo brings it back.
+    cx.simulate_keystrokes("backspace backspace");
+    assert_eq!(typed(&s, cx), "make [Image #1] look like ");
+    assert!(!shows("pasted-image:2", cx));
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(gpui_component::input::Undo), cx);
+    });
+    cx.run_until_parked();
+    assert!(shows("pasted-image:2", cx));
+
+    // What fails comes back with its images, before what came since.
+    *s.api.fail.borrow_mut() = Some(CmdError::new("io", "gone"));
+    cx.simulate_keystrokes("enter");
+    paste_image(&s, cx);
+    cx.run_until_parked();
+    let back = typed(&s, cx);
+    assert!(
+        back.starts_with("make [Image #1] look like [Image #2]"),
+        "{back}"
+    );
+    assert!(shows("pasted-image:1", cx) && shows("pasted-image:2", cx));
+
+    *s.api.fail.borrow_mut() = None;
+    s.view.update_in(cx, |v, window, cx| {
+        v.set_draft("[Image #2] not [Image #1]", window, cx)
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let sent = s.api.sent.borrow().last().unwrap().clone();
+    assert_eq!(sent.text, "[Image #1] not [Image #2]", "as they come");
+    assert_eq!(sent.files.len(), 3);
+    assert!(sent.files[0].starts_with("/up/clipboard-"));
+    assert_eq!(sent.files[2], "/up/b.txt");
+}
+
+#[gpui::test]
+fn a_message_shows_its_images_in_its_text(cx: &mut TestAppContext) {
+    let (s, cx) = open(Vec::new(), ChatState::default(), false, cx);
+    let png = crate::views::pictures::png(800, 400);
+    s.api.contents.borrow_mut().insert("/up/a.png".into(), png);
+    let message = |id, text: &str, file: &str| {
+        ChatChange::Item(item(
+            id,
+            ChatBody::User {
+                input: ChatInput {
+                    text: text.into(),
+                    files: vec![file.into()],
+                },
+                state: ChatDelivery::Delivered,
+            },
+        ))
+    };
+    s.push(
+        11,
+        vec![
+            message(1, "above [Image #1] below", "/up/a.png"),
+            message(2, "[Image #1]", "/up/gone.png"),
+        ],
+        cx,
+    );
+    let image = cx.debug_bounds("chat-image:a.png").unwrap();
+    assert_eq!(image.size, size(px(360.), px(180.)));
+    let gone = cx.debug_bounds("chat-image:gone.png").unwrap();
+    assert!(gone.size.height < px(30.), "its name");
+    assert!(gone.origin.y > image.bottom(), "the row is as high as it");
+    assert_eq!(s.api.file_reads.borrow().len(), 2, "asked for once");
+    cx.simulate_click(image.center(), Modifiers::default());
+    assert!(s.has(|e| matches!(e, ChatEvent::OpenFile { path, .. } if path == "/up/a.png")));
+}
+
+#[gpui::test]
+fn the_working_line_moves_without_drawing_the_conversation(cx: &mut TestAppContext) {
+    let (s, cx) = open(vec![says(1, "On it")], working(), false, cx);
+    assert!(shows("chat-working", cx));
+    // What opening the window left for the next frame.
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    let drawn = |cx: &mut VisualTestContext| s.view.read_with(cx, |v, _| v.frame);
+    let before = drawn(cx);
+    // Less than the second after which the time is drawn again.
+    for _ in 0..5 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+        cx.run_until_parked();
+    }
+    assert_eq!(drawn(cx), before);
 }

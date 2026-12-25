@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{BufRead as _, BufReader};
 use std::path::Path;
 
-use civet_proto::ChatInput;
+use civet_proto::{ChatInput, image_marks};
 use serde_json::Value;
 
 use super::{
@@ -103,6 +103,27 @@ fn typed(text: String) -> Event {
     }
 }
 
+/// The text of a message's blocks. One that was cut only to put an image at
+/// its mark is whole again.
+fn joined(blocks: &[Value]) -> String {
+    let mut out = String::new();
+    let mut after_image = false;
+    for b in blocks {
+        if let Some(text) = opt_str(b, "text").filter(|_| str_of(b, "type") == "text") {
+            let cut = after_image
+                && image_marks(&out)
+                    .last()
+                    .is_some_and(|(r, _)| r.end == out.len());
+            if !out.is_empty() && !cut {
+                out.push('\n');
+            }
+            out.push_str(&text);
+        }
+        after_image = str_of(b, "type") == "image";
+    }
+    out
+}
+
 /// The user's message, if `content` is one.
 fn prompt(content: &Value) -> Option<Event> {
     let (text, image) = match content {
@@ -112,8 +133,7 @@ fn prompt(content: &Value) -> Option<Event> {
             if of("tool_result").next().is_some() {
                 return None;
             }
-            let text: Vec<String> = of("text").filter_map(|b| opt_str(b, "text")).collect();
-            (text.join("\n"), of("image").next().is_some())
+            (joined(blocks), of("image").next().is_some())
         }
         _ => return None,
     };
@@ -177,6 +197,13 @@ mod tests {
         assert_eq!(
             typed_text(&say(json!([{"type": "image", "source": {}}]))),
             ("[Image]", 0)
+        );
+        let text = |t: &str| json!({"type": "text", "text": t});
+        assert_eq!(
+            typed_text(&say(json!([
+                text("see [Image #1]"), {"type": "image", "source": {}}, text(" here"), text("b")
+            ]))),
+            ("see [Image #1] here\nb", 0)
         );
         assert!(matches!(
             say(json!([{"type": "text", "text": "[Request interrupted by user]"}]))[..],

@@ -3,6 +3,8 @@
 //! ([`crate::PaneInfo::is_chat`]); these are its contents. Nothing here is
 //! specific to one agent.
 
+use std::ops::Range;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{CommandSpec, PaneId, WorktreeId};
@@ -47,11 +49,52 @@ pub struct StartChatRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatInput {
-    /// The text; a leading `/command` runs one.
+    /// The text; a leading `/command` runs one. [`image_mark`] `n` in it is
+    /// where the `n`th of `files` belongs.
     pub text: String,
     /// Absolute paths on the daemon's host. Images are shown to the agent;
     /// of other files it gets the path.
     pub files: Vec<String>,
+}
+
+const MARK: &str = "[Image #";
+
+/// What stands for file `n` (from 1) of a [`ChatInput`] in its text, where
+/// it was pasted: `[Image #1]`.
+pub fn image_mark(n: usize) -> String {
+    format!("{MARK}{n}]")
+}
+
+/// Every [`image_mark`] in `text`, in order, with its number. A number can
+/// come twice, or name no file (the user may type one).
+pub fn image_marks(text: &str) -> Vec<(Range<usize>, usize)> {
+    text.match_indices(MARK)
+        .filter_map(|(start, _)| {
+            let rest = &text[start + MARK.len()..];
+            let digits = &rest[..rest.find(']')?];
+            if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let end = start + MARK.len() + digits.len() + 1;
+            Some((start..end, digits.parse().ok()?))
+        })
+        .collect()
+}
+
+/// `text` without its [`image_marks`], where only words count (a title).
+pub fn without_image_marks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (range, _) in image_marks(text) {
+        out.push_str(&text[at..range.start]);
+        at = range.end;
+        // One of the two spaces around it goes too.
+        if (out.is_empty() || out.ends_with(char::is_whitespace)) && text[at..].starts_with(' ') {
+            at += 1;
+        }
+    }
+    out.push_str(&text[at..]);
+    out
 }
 
 /// Reply to [`crate::Request::ReadChat`] and [`crate::Request::ReadChatBefore`].
@@ -583,4 +626,34 @@ pub struct ChatSession {
     pub updated_ms: u64,
     /// The chat that has it already.
     pub pane: Option<PaneId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_marks_are_found_where_they_are() {
+        let text = format!("é {} and {}", image_mark(1), image_mark(12));
+        let marks = image_marks(&text);
+        assert_eq!(marks.iter().map(|m| m.1).collect::<Vec<_>>(), [1, 12]);
+        assert_eq!(&text[marks[1].0.clone()], "[Image #12]");
+        for not in [
+            "[Image #]",
+            "[Image #0]",
+            "[Image #x]",
+            "[Image #1",
+            "[Image]",
+        ] {
+            assert!(image_marks(not).is_empty(), "{not}");
+        }
+    }
+
+    #[test]
+    fn text_without_marks_reads_on() {
+        assert_eq!(without_image_marks("see [Image #1] here"), "see here");
+        assert_eq!(without_image_marks("[Image #1] fix it"), "fix it");
+        assert_eq!(without_image_marks("a [Image #1]\nb"), "a \nb");
+        assert_eq!(without_image_marks("plain"), "plain");
+    }
 }

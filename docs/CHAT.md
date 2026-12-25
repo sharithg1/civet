@@ -73,6 +73,23 @@ Verified against claude 2.1.358:
 | Resume | `--resume <id>` keeps the id, replays nothing; an unknown id ends with a `result` whose `startup_failure_reason` is `resume_target_not_found`, exit 1 |
 | Signed out | an `assistant` message with `error: authentication_failed`, then an `is_error` result |
 
+## Images in a message
+
+A pasted image belongs where it was pasted. `ChatInput::text` has
+`[Image #n]` there, `n` counting `files` from 1 (`civet_proto::image_mark`);
+files without a mark just go with the message.
+
+- **Composer**: the mark is one unit of the field, drawn as a small picture
+  (`views/pasted_images.rs`). Undo, cut and paste move it like a character.
+  Dropped and picked files stay chips above the text.
+- **To the agent**: the content is cut after each mark and the image block
+  put there; the mark stays, so the text can name the image. An image that
+  can't be sent (its kind, or over 3.75 MB) is `[Image #n](/its/path)`, as
+  everything is for agents in a terminal and in the prompt queue.
+- **Transcript**: drawn at its mark, read with `ReadHostFile` and kept small
+  (`views/pictures.rs`). One that is gone shows its name.
+- Titles and saved drafts leave the marks out: a draft keeps only its words.
+
 ## Log
 
 The daemon turns the protocol into **items** (a message, a piece of text, a

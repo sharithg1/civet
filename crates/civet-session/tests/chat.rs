@@ -584,6 +584,30 @@ async fn files_go_with_a_message() {
     let log = f.log();
     assert!(log.contains("\"data\":\"iVBORw==\"") && log.contains("image/png"));
     assert!(log.contains(&format!("look\\n\\nAttached files:\\n- {}", txt.display())));
+
+    // Where the text marks them: the image between its words, the path in
+    // place of one that can't be shown.
+    let mut input = said("make [Image #1] like [Image #2] please");
+    input.files = [&txt, &png]
+        .map(|p| p.to_string_lossy().into_owned())
+        .to_vec();
+    f.mgr.send_chat(pane, input).await.unwrap();
+    let before = format!("make [Image #1]({}) like [Image #2]", txt.display());
+    for _ in 0..200 {
+        if f.log().contains(&before) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let log = f.log();
+    let line = log.lines().find(|l| l.contains(&before)).expect("sent");
+    let sent: serde_json::Value = serde_json::from_str(&line[line.find('{').unwrap()..]).unwrap();
+    let blocks = sent["message"]["content"].as_array().unwrap();
+    let kinds: Vec<_> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["text", "image", "text"]);
+    assert_eq!(blocks[0]["text"], before);
+    assert_eq!(blocks[2]["text"], " please");
+
     let mut missing = said("x");
     missing.files = vec!["/no/such/file".into()];
     assert!(f.mgr.send_chat(pane, missing).await.is_err());
