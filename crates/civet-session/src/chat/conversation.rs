@@ -369,7 +369,17 @@ impl Conversation {
             }
             Event::Context(c) => self.log.update_state(|s| s.context = Some(c)),
             Event::TurnEnded(t) => return self.turn_ended(now, t),
-            Event::SettingFailed(e) => self.notice(now, ChatNoticeKind::Error, e),
+            Event::SettingFailed { model, error } => {
+                if model {
+                    // Back to what is in use.
+                    self.log.update_state(|s| s.model = None);
+                    match self.full_model.clone() {
+                        Some(full) => self.set_full_model(full),
+                        None => self.refresh_modes(),
+                    }
+                }
+                self.notice(now, ChatNoticeKind::Error, error);
+            }
             Event::Prompt { input, steer } => self.imported_prompt(now, input, steer),
         }
         Vec::new()
@@ -1096,24 +1106,91 @@ impl Conversation {
         self.end_turn(ended, outcome, None, Some(duration), "");
     }
 
-    /// Replace the log by a transcript's events.
-    pub(crate) fn import(&mut self, events: impl Iterator<Item = (u64, Event)>) {
-        let state = ChatState {
-            read_only: self.read_only(),
-            ..ChatState::default()
-        };
-        let mut c = Self::new(0, state, ChatCatalog::default(), false, AgentStatus::Idle);
+    /// The conversation a transcript tells.
+    pub(crate) fn imported(events: impl Iterator<Item = (u64, Event)>) -> Self {
+        let mut c = Self::new(
+            0,
+            ChatState::default(),
+            ChatCatalog::default(),
+            false,
+            AgentStatus::Idle,
+        );
         let mut last = 0;
         for (at, event) in events {
             last = at.max(last);
             c.apply(last, event);
         }
         c.end_imported_turn(last);
-        let items: Vec<ChatItem> = c.log.items().cloned().collect();
-        self.log.replace(items);
-        self.todos = c.todos;
-        let todos = c.log.state().todos.clone();
+        c
+    }
+
+    /// Replace the log by that of an imported conversation.
+    pub(crate) fn adopt(&mut self, from: Self) {
+        self.log.replace(from.log.items().cloned().collect());
+        self.todos = from.todos;
+        let todos = from.log.state().todos.clone();
         self.log.update_state(|s| s.todos = todos);
+    }
+
+    /// A title from the first message.
+    pub(crate) fn first_prompt(&self) -> Option<String> {
+        self.log.items().find_map(|i| match &i.body {
+            ChatBody::User { input, .. } => title_from(&input.text),
+            _ => None,
+        })
+    }
+
+    // ---- a daemon restart --------------------------------------------------
+
+    /// Take what was stored (into a new conversation with the stored
+    /// state), closing what was open: its process is gone.
+    pub(crate) fn restore(&mut self, models: Vec<Model>, todos: Vec<Todo>, items: Vec<ChatItem>) {
+        self.models = models;
+        self.todos = todos;
+        self.refresh_modes();
+        self.log.restore(items);
+        let open: Vec<u64> = self.log.items().map(|i| i.id).collect();
+        for id in open {
+            self.log.update(id, |b| match b {
+                ChatBody::User { state, .. } if *state == ChatDelivery::Waiting => {
+                    *state = ChatDelivery::Lost;
+                }
+                ChatBody::Text { streaming, .. } | ChatBody::Thinking { streaming, .. } => {
+                    *streaming = false;
+                }
+                ChatBody::Tool(t)
+                    if matches!(
+                        t.state,
+                        ChatToolState::Preparing | ChatToolState::Asking | ChatToolState::Running
+                    ) =>
+                {
+                    t.state = ChatToolState::Interrupted;
+                }
+                _ => {}
+            });
+        }
+        if let Some(started_ms) = self.log.state().turn_started_ms {
+            let last = self.log.items().last().map_or(started_ms, |i| i.at_ms);
+            self.log.push(
+                None,
+                last,
+                ChatBody::TurnEnd {
+                    outcome: ChatOutcome::Interrupted,
+                    duration_ms: last.saturating_sub(started_ms),
+                },
+            );
+        }
+        self.log.update_state(|s| {
+            s.process = ChatProcess::Stopped;
+            s.turn_started_ms = None;
+            s.activity = None;
+            s.pending.clear();
+            s.background.clear();
+            s.terminal = None;
+        });
+        if matches!(self.status, AgentStatus::Running | AgentStatus::NeedsInput) {
+            self.status = AgentStatus::Idle;
+        }
     }
 }
 

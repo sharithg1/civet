@@ -1,21 +1,24 @@
 //! [`SessionManager`]: repos, worktrees, panes, input, subscriptions.
 
-use std::collections::BTreeMap;
+mod chats;
+
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use civet_proto::{
-    AgentStatus, ClientId, Event, InputMessage, KillSignal, LaunchAgentRequest, PaneId, PaneInfo,
-    ProjectInfo, ProjectKind, PromptTrigger, QueuedPrompt, RepoId, RepoInfo, ScrollbackPage,
-    ScrollbackRequest, SpawnPaneRequest, TermSize, WorkspaceInfo, WorktreeId, WorktreeInfo,
-    WorktreeSetup, WorktreeTemplate, WorktreeTemplateInfo,
+    AgentStatus, ChatInput, ClientId, Event, InputMessage, KillSignal, LaunchAgentRequest, PaneId,
+    PaneInfo, ProjectInfo, ProjectKind, PromptTrigger, QueuedPrompt, RepoId, RepoInfo,
+    ScrollbackPage, ScrollbackRequest, SpawnPaneRequest, TermSize, WorkspaceInfo, WorktreeId,
+    WorktreeInfo, WorktreeSetup, WorktreeTemplate, WorktreeTemplateInfo,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::activity::{self, ActivityStore, PaneFacts, Recorder};
+use crate::chat::{self, Chat};
 use crate::files::Scope;
 use crate::git::{
     Git, branch_dir_name, canonical_lenient, canonical_or_same, parse_worktree_porcelain,
@@ -113,6 +116,11 @@ struct Inner {
     hook_files: HookFiles,
     events: broadcast::Sender<Event>,
     panes: Mutex<BTreeMap<PaneId, Arc<Pane>>>,
+    /// Agent chats: panes without a terminal (see [`crate::chat`]).
+    chats: Mutex<BTreeMap<PaneId, Arc<Chat>>>,
+    /// Every id that is or was a chat's in this run.
+    chat_ids: Mutex<HashSet<PaneId>>,
+    chat_host: Arc<chat::Host>,
     next_pane: AtomicU64,
     repos: tokio::sync::Mutex<Vec<StoredRepo>>,
     /// Floating workspaces (`workspaces.json`, see [`crate::workspaces`]).
@@ -235,8 +243,12 @@ impl SessionManager {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let activity_dir = config.state_dir.join(activity::ACTIVITY_DIR);
         let activity = Arc::new(Mutex::new(ActivityStore::new(activity_dir.clone())));
-        let inner = Arc::new(Inner {
-            shell: default_shell(config.shell.as_deref()),
+        let shell = default_shell(config.shell.as_deref());
+        let inner = Arc::new_cyclic(|weak| Inner {
+            chat_host: chats::host(&config, &shell, &hook_files, &events, weak.clone()),
+            chats: Mutex::new(BTreeMap::new()),
+            chat_ids: Mutex::new(HashSet::new()),
+            shell,
             git: Git::new(config.git.clone()),
             hook_files,
             events,
@@ -252,6 +264,7 @@ impl SessionManager {
             activity,
             config,
         });
+        chats::restore(&inner);
         let weak = Arc::downgrade(&inner);
         std::thread::Builder::new()
             .name("civet-status-ticker".into())
@@ -1529,10 +1542,13 @@ impl SessionManager {
     // ----- panes ---------------------------------------------------------
 
     fn pane(&self, pane: PaneId) -> Result<Arc<Pane>, SessionError> {
-        lock(&self.inner.panes)
-            .get(&pane)
-            .cloned()
-            .ok_or_else(|| SessionError::NotFound(pane.to_string()))
+        if let Some(p) = lock(&self.inner.panes).get(&pane) {
+            return Ok(p.clone());
+        }
+        Err(match self.chat(pane) {
+            Ok(_) => SessionError::Unsupported(format!("{pane} is a chat: it has no terminal")),
+            Err(e) => e,
+        })
     }
 
     /// Spawn a PTY and start its reader/writer/waiter threads and status
@@ -1644,24 +1660,18 @@ impl SessionManager {
             .join(format!("{}.status", id.0));
         tokio::fs::write(&status_file, b"").await?;
 
-        let mut env: Vec<(String, String)> = vec![
-            ("TERM".into(), "xterm-256color".into()),
-            ("COLORTERM".into(), "truecolor".into()),
-            (civet_proto::ENV_PANE_ID.into(), id.0.to_string()),
-            (
-                civet_proto::ENV_STATUS_FILE.into(),
-                status_file.to_string_lossy().into_owned(),
-            ),
-        ];
-        env.extend(setup.env);
-        if let Some(w) = &req.worktree {
-            env.push((ENV_WORKTREE.into(), w.0.clone()));
-            if let Some(port) = self.worktree_port(w).await {
-                env.push((civet_proto::ENV_PORT.into(), port.to_string()));
-            }
-            if let Some(ws) = self.workspace_at(w).await {
-                env.push((civet_proto::ENV_WORKSPACE_ROOTS.into(), ws.roots_env()));
-            }
+        let mut env = pane_env(id, setup.env);
+        env.push((
+            civet_proto::ENV_STATUS_FILE.into(),
+            status_file.to_string_lossy().into_owned(),
+        ));
+        if let Some(w) = req.worktree.clone() {
+            let inner = self.inner.clone();
+            env.extend(
+                tokio::task::spawn_blocking(move || worktree_env(&Self { inner }, &w))
+                    .await
+                    .unwrap_or_default(),
+            );
         }
         env.extend(req.env.iter().cloned());
 
@@ -1741,41 +1751,61 @@ impl SessionManager {
         Ok((wt, pane))
     }
 
-    /// All panes (including exited ones), by id.
+    /// All panes (including exited ones) and chats, by id.
     pub fn list_panes(&self) -> Vec<PaneInfo> {
         let panes: Vec<_> = lock(&self.inner.panes).values().cloned().collect();
-        panes.iter().map(|p| p.info()).collect()
+        let mut list: Vec<PaneInfo> = panes.iter().map(|p| p.info()).collect();
+        list.extend(self.chats().iter().map(|c| c.info()));
+        list.sort_by_key(|p| p.id);
+        list
     }
 
     /// Running panes' root processes (pane, pid, worktree), for attributing
     /// listening ports to panes.
     pub fn pane_processes(&self) -> Vec<(PaneId, u32, Option<WorktreeId>)> {
-        lock(&self.inner.panes)
+        let mut list: Vec<_> = lock(&self.inner.panes)
             .values()
             .filter(|p| !p.is_exited())
             .filter_map(|p| Some((p.id, p.pid()?, p.worktree())))
-            .collect()
+            .collect();
+        list.extend(
+            self.chats()
+                .iter()
+                .filter_map(|c| Some((c.id, c.pid()?, c.worktree.clone()))),
+        );
+        list
     }
 
     /// One pane's info.
     pub fn pane_info(&self, pane: PaneId) -> Result<PaneInfo, SessionError> {
-        Ok(self.pane(pane)?.info())
+        match self.chat(pane) {
+            Ok(chat) => Ok(chat.info()),
+            Err(_) => Ok(self.pane(pane)?.info()),
+        }
     }
 
     /// PTY resize (TIOCSWINSZ) + terminal resize. Emits PaneResized. Last
-    /// caller wins.
+    /// caller wins. Nothing happens to a chat.
     pub fn resize_pane(&self, pane: PaneId, size: TermSize) -> Result<(), SessionError> {
+        if self.chat(pane).is_ok() {
+            return Ok(());
+        }
         self.pane(pane)?.resize(size)
     }
 
     /// Signal the process group, close the PTY, drop the pane. Emits
     /// PaneClosed. Subscriptions for it end (`next()` returns None). If the
-    /// process survives a non-SIGKILL signal for 3 s it gets SIGKILL.
+    /// process survives a non-SIGKILL signal for 3 s it gets SIGKILL. A
+    /// chat's history goes with it.
     pub fn kill_pane(&self, pane: PaneId, signal: KillSignal) -> Result<(), SessionError> {
-        let p = lock(&self.inner.panes)
-            .remove(&pane)
-            .ok_or_else(|| SessionError::NotFound(pane.to_string()))?;
-        p.kill(signal);
+        let chat = lock(&self.inner.chats).remove(&pane);
+        match chat {
+            Some(chat) => chat.kill(signal),
+            None => lock(&self.inner.panes)
+                .remove(&pane)
+                .ok_or_else(|| SessionError::NotFound(pane.to_string()))?
+                .kill(signal),
+        }
         tracing::info!(pane = pane.0, ?signal, "pane closed");
         self.emit(Event::PaneClosed { pane });
         Ok(())
@@ -1793,13 +1823,11 @@ impl SessionManager {
     /// later (the ticker does). Returns once the text is queued for the PTY,
     /// or, while the pane's previous prompt still waits for its Enter (or
     /// its PTY is backlogged), once it is set to follow. `Busy` when
-    /// [`civet_proto::MAX_QUEUED_PROMPTS`] already wait that way.
+    /// [`civet_proto::MAX_QUEUED_PROMPTS`] already wait that way. To a chat
+    /// it is a message.
     pub fn send_prompt(&self, pane: PaneId, text: &str) -> Result<(), SessionError> {
         let text = prompts::clean_prompt(text)?;
-        let p = self.pane(pane)?;
-        if p.is_exited() {
-            return Err(SessionError::InvalidArgument(format!("{pane} has exited")));
-        }
+        let p = self.prompt_target(pane)?;
         // Check and write under the queue lock (lock order: prompts, then
         // the pane's), so the ticker cannot type into the pane in between.
         // Older held prompts go first.
@@ -1808,7 +1836,8 @@ impl SessionManager {
             return q.defer(pane, text);
         }
         match p.type_prompt(&text) {
-            Ok(()) => q.submit_at(pane, Instant::now() + prompts::SUBMIT_DELAY),
+            Ok(true) => q.submit_at(pane, Instant::now() + prompts::SUBMIT_DELAY),
+            Ok(false) => {}
             // PTY backlogged: typed once it drains.
             Err(SessionError::Busy(_)) => q.defer(pane, text)?,
             Err(e) => return Err(e),
@@ -1825,10 +1854,7 @@ impl SessionManager {
         trigger: PromptTrigger,
     ) -> Result<QueuedPrompt, SessionError> {
         let text = prompts::clean_prompt(text)?;
-        let p = self.pane(pane)?;
-        if p.is_exited() {
-            return Err(SessionError::InvalidArgument(format!("{pane} has exited")));
-        }
+        let p = self.prompt_target(pane)?;
         let prompt = lock(&self.inner.prompts).push(pane, p.status(), text, trigger)?;
         self.emit_prompt_queue(pane, None);
         Ok(prompt)
@@ -1933,9 +1959,11 @@ impl SessionManager {
         Ok(Subscription::new(client, self.pane(pane)?))
     }
 
-    /// Kill all panes (SIGHUP), stop threads.
+    /// Kill all panes (SIGHUP), save the chats and end their processes, stop
+    /// threads.
     pub async fn shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
+        self.shut_down_chats().await;
         let panes: Vec<_> = std::mem::take(&mut *lock(&self.inner.panes))
             .into_values()
             .collect();
@@ -1946,9 +1974,42 @@ impl SessionManager {
     }
 }
 
+/// What every pane's environment has, chats' too: `setup` is the shell's
+/// ([`hooks::shell_setup`]).
+pub(crate) fn pane_env(id: PaneId, setup: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("TERM".into(), "xterm-256color".into()),
+        ("COLORTERM".into(), "truecolor".into()),
+        (civet_proto::ENV_PANE_ID.into(), id.0.to_string()),
+    ];
+    env.extend(setup);
+    env
+}
+
+/// What a worktree adds to its panes' environment. Blocks.
+fn worktree_env(manager: &SessionManager, w: &WorktreeId) -> Vec<(String, String)> {
+    let mut env = vec![(ENV_WORKTREE.to_owned(), w.0.clone())];
+    if let Some(port) = manager.worktree_port_blocking(w) {
+        env.push((civet_proto::ENV_PORT.into(), port.to_string()));
+    }
+    let workspaces = manager.inner.workspaces.blocking_lock();
+    if let Some(ws) = workspaces.iter().find(|ws| ws.path == w.0) {
+        env.push((civet_proto::ENV_WORKSPACE_ROOTS.into(), ws.roots_env()));
+    }
+    env
+}
+
 /// What the activity recorder needs to know about a live pane.
 fn pane_facts(weak: &Weak<Inner>, id: PaneId) -> Option<PaneFacts> {
-    let pane = lock(&weak.upgrade()?.panes).get(&id).cloned()?;
+    let inner = weak.upgrade()?;
+    if let Some(chat) = lock(&inner.chats).get(&id) {
+        return Some(PaneFacts {
+            worktree: chat.worktree.clone(),
+            is_agent: true,
+            label: "claude".into(),
+        });
+    }
+    let pane = lock(&inner.panes).get(&id).cloned()?;
     let info = pane.info();
     Some(PaneFacts {
         worktree: info.worktree,
@@ -2028,7 +2089,8 @@ fn ticker(weak: Weak<Inner>) {
             }
             p.tick(now);
         }
-        run_prompts(&inner, &panes, now);
+        let chats = chats::tick(&inner, &panes, now);
+        run_prompts(&inner, &panes, &chats, now);
         drop(inner);
     }
 }
@@ -2042,14 +2104,60 @@ fn emit_prompt_queue(inner: &Inner, pane: PaneId, sent: Option<u64>) {
     });
 }
 
+/// Where a prompt goes.
+enum Target {
+    Pane(Arc<Pane>),
+    Chat(Arc<Chat>),
+}
+
+impl Target {
+    fn is_exited(&self) -> bool {
+        match self {
+            Self::Pane(p) => p.is_exited(),
+            Self::Chat(_) => false,
+        }
+    }
+
+    fn status(&self) -> AgentStatus {
+        match self {
+            Self::Pane(p) => p.status(),
+            Self::Chat(c) => c.status(),
+        }
+    }
+
+    /// True: Enter has to follow.
+    fn type_prompt(&self, text: &str) -> Result<bool, SessionError> {
+        match self {
+            Self::Pane(p) => p.type_prompt(text).map(|()| true),
+            Self::Chat(c) => c
+                .send(ChatInput {
+                    text: text.to_owned(),
+                    files: Vec::new(),
+                })
+                .map(|()| false),
+        }
+    }
+
+    fn press_enter(&self) -> Result<(), SessionError> {
+        match self {
+            Self::Pane(p) => p.press_enter(),
+            Self::Chat(_) => Ok(()),
+        }
+    }
+}
+
 /// One ticker round of the prompt queues: drop the queues of panes that
 /// exited or closed, feed the others' status, press the Enters that are
 /// due, then type deferred and due prompts into panes with no Enter
 /// pending. All under the queue lock, so nothing is typed into a pane
 /// between a prompt and its Enter; pane writes never block (they queue
 /// for the PTY writer), so this is cheap.
-fn run_prompts(inner: &Inner, panes: &[Arc<Pane>], now: Instant) {
-    let by_id: BTreeMap<PaneId, &Arc<Pane>> = panes.iter().map(|p| (p.id, p)).collect();
+fn run_prompts(inner: &Inner, panes: &[Arc<Pane>], chats: &[Arc<Chat>], now: Instant) {
+    let by_id: BTreeMap<PaneId, Target> = panes
+        .iter()
+        .map(|p| (p.id, Target::Pane(p.clone())))
+        .chain(chats.iter().map(|c| (c.id, Target::Chat(c.clone()))))
+        .collect();
     // (pane, sent prompt id) whose queue changed, announced after the lock.
     let mut changed: Vec<(PaneId, Option<u64>)> = Vec::new();
     {
@@ -2082,9 +2190,11 @@ fn run_prompts(inner: &Inner, panes: &[Arc<Pane>], now: Instant) {
                 continue;
             };
             match p.type_prompt(&text) {
-                Ok(()) => {
+                Ok(enter) => {
                     q.take_deferred(pane);
-                    q.submit_at(pane, now + prompts::SUBMIT_DELAY);
+                    if enter {
+                        q.submit_at(pane, now + prompts::SUBMIT_DELAY);
+                    }
                 }
                 // Stays deferred: tried again next round.
                 Err(SessionError::Busy(_)) => {}
@@ -2104,10 +2214,12 @@ fn run_prompts(inner: &Inner, panes: &[Arc<Pane>], now: Instant) {
                 continue;
             }
             match p.type_prompt(&prompt.text) {
-                Ok(()) => {
+                Ok(enter) => {
                     tracing::info!(pane = pane.0, id = prompt.id, "queued prompt sent");
                     q.remove(prompt.id);
-                    q.submit_at(pane, now + prompts::SUBMIT_DELAY);
+                    if enter {
+                        q.submit_at(pane, now + prompts::SUBMIT_DELAY);
+                    }
                     changed.push((pane, Some(prompt.id)));
                 }
                 Err(SessionError::Busy(_)) => q.retry(pane, now + prompts::FIRE_RETRY),

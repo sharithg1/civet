@@ -1046,6 +1046,7 @@ dependencies = [
 name = "civet-session"
 version = "0.23.0"
 dependencies = [
+ "base64 0.22.1",
  "civet-proto",
  "civet-term",
  "dirs 7.0.0",

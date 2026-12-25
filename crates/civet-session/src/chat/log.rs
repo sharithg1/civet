@@ -97,6 +97,7 @@ impl Log {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn rev(&self) -> u64 {
         self.rev
     }
@@ -109,7 +110,7 @@ impl Log {
         &self.catalog
     }
 
-    pub(crate) fn items(&self) -> impl DoubleEndedIterator<Item = &ChatItem> {
+    pub(crate) fn items(&self) -> impl DoubleEndedIterator<Item = &ChatItem> + ExactSizeIterator {
         self.items.iter().map(|e| &e.item)
     }
 

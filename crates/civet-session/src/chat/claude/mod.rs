@@ -6,6 +6,7 @@
 //! understood is skipped (docs/CHAT.md, "Rules"). Verified against claude
 //! 2.1.358.
 
+mod args;
 mod tools;
 pub(crate) mod transcript;
 
@@ -16,6 +17,7 @@ use civet_proto::{
 use serde_json::{Value, json};
 
 use super::log::clip_noting;
+pub(crate) use args::{Command, Launch, UserCommand, is_session_id, resumed_session};
 pub(crate) use tools::{Hunk, TodoChange, place_edits};
 
 /// Something the agent said or did.
@@ -66,8 +68,11 @@ pub(crate) enum Event {
     },
     Context(ChatContext),
     TurnEnded(TurnEnd),
-    /// A setting was refused.
-    SettingFailed(String),
+    /// A setting (the model, else the mode) was refused.
+    SettingFailed {
+        model: bool,
+        error: String,
+    },
     /// The user's message (transcripts only: live ones are the daemon's).
     /// An empty one stands for work the agent began by itself.
     Prompt {
@@ -588,7 +593,7 @@ fn tagged<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
 }
 
 /// Without terminal colours and other escape sequences.
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -718,9 +723,10 @@ fn control_response(r: &Value) -> Option<Event> {
         // Without it the chat works, only offers less.
         INIT if failed => Some(Event::Ready(Catalog::default())),
         INIT => Some(Event::Ready(catalog(v))),
-        MODE | MODEL if failed => Some(Event::SettingFailed(
-            opt_str(r, "error").unwrap_or_else(|| "The setting was refused.".into()),
-        )),
+        id @ (MODE | MODEL) if failed => Some(Event::SettingFailed {
+            model: id == MODEL,
+            error: opt_str(r, "error").unwrap_or_else(|| "The setting was refused.".into()),
+        }),
         MODE => opt_str(v, "mode").map(Event::Mode),
         MODEL => opt_str(v, "model").map(Event::Model),
         CONTEXT => Some(Event::Context(ChatContext {

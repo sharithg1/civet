@@ -15,7 +15,7 @@ use super::{
 use crate::transcripts::parse_time_ms;
 
 /// A log's events, with their times.
-pub(crate) fn read(path: &Path) -> std::io::Result<impl Iterator<Item = (u64, Event)>> {
+pub(crate) fn read(path: &Path) -> std::io::Result<impl Iterator<Item = (u64, Event)> + use<>> {
     let mut file = BufReader::new(File::open(path)?);
     let mut line = Vec::new();
     let lines = std::iter::from_fn(move || {

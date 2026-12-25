@@ -686,7 +686,9 @@ fn a_transcript_becomes_the_log() {
     let mut r = Rig::new();
     r.say("replaced");
     r.result("");
-    r.c.import(claude::transcript::read(&path).unwrap());
+    let from = Conversation::imported(claude::transcript::read(&path).unwrap());
+    assert_eq!(from.first_prompt().as_deref(), Some("first"));
+    r.c.adopt(from);
     assert_eq!(
         r.log(),
         [
@@ -719,4 +721,37 @@ fn titles() {
     assert_eq!(title_from(" \n"), None);
     let t = title_from(&"word ".repeat(40)).unwrap();
     assert!(t.chars().count() <= 80 && t.ends_with("word…"), "{t}");
+}
+
+#[test]
+fn a_restart_closes_what_was_open() {
+    let mut r = Rig::new();
+    r.say("x");
+    r.init();
+    r.say("y");
+    r.call("t1", "Bash", json!({"command": "ls"}));
+    r.ask("a1", "t1", "Bash", json!({"command": "ls"}));
+    let items: Vec<_> = r.c.log.items().cloned().collect();
+    let mut c = Conversation::new(
+        2,
+        r.state().clone(),
+        ChatCatalog::default(),
+        false,
+        r.c.status(),
+    );
+    c.restore(vec![], vec![], items);
+    r.c = c;
+    assert_eq!(
+        r.log(),
+        [
+            "user x Delivered",
+            "user y Lost",
+            "Bash Interrupted -",
+            "end Interrupted"
+        ]
+    );
+    let s = r.state();
+    assert!(s.pending.is_empty() && s.turn_started_ms.is_none());
+    assert_eq!(s.session.as_deref(), Some("s1"));
+    assert_eq!(r.c.status(), AgentStatus::Idle);
 }
