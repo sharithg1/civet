@@ -1,0 +1,111 @@
+# Native agent chat
+
+Civet's own chat for Claude threads: `civetd` runs the user's installed,
+unmodified `claude` headless and the app draws the conversation natively. No
+terminal, no Agent SDK, no direct API calls. Codex keeps running in a
+terminal; the wire types name no provider, so it can join later through
+`codex app-server`.
+
+## Rules
+
+- **Credentials are Claude's own.** Civet never reads, stores, proxies or
+  asks for them. Signed out is an error the CLI reports; the app then offers
+  a terminal running Claude's own login. Of the `account` the CLI describes,
+  only the plan's name is kept.
+- The user's normal settings, CLAUDE.md, MCP servers, skills and hooks load.
+- Unknown messages, fields and tools never break a session.
+- One process per session: a chat and a terminal never run the same one.
+
+## A chat is a pane
+
+A chat shares the `PaneId` space with terminals: a pane whose `size` is 0x0
+(`PaneInfo::is_chat`) and that has no screen. Tabs, threads, unread, snooze,
+archive, names, the prompt queue, activity and `civet handoff` all key off
+panes and keep working. Pane requests on a chat:
+
+| Request | On a chat |
+|---|---|
+| `ListPanes`, `PaneCreated`, `PaneClosed`, `PaneTitle`, `AgentStatus`, `PromptQueue` | as for any pane |
+| `KillPane` | ends the process and deletes Civet's copy of the history |
+| `SendPrompt`, `QueuePrompt` | sends a message; queued ones go when the turn ends |
+| `ResizePane` | ignored |
+| `SubscribePane`, `FetchScrollback`, `SetAgentStatus` | `Unsupported` |
+
+Clients older than `CHAT_MIN_CLIENT_VERSION` are never told about chats: the
+daemon leaves them out of `ListPanes` and of events. Apps check
+`CHAT_MIN_DAEMON_VERSION` and start Claude in a terminal on older daemons.
+
+`PaneInfo::exited` stays false for a chat: a chat without a process is
+resumed by the next message. A crash is the status `Failed`
+(`AgentStatus::Failed`, reported only by chats).
+
+## The process
+
+```
+claude [the user's args] -p --input-format stream-json --output-format stream-json
+  --verbose --include-partial-messages --permission-prompt-tool stdio
+  --forward-subagent-text --thinking-display summarized
+  (--session-id <new uuid> | --resume <id>) [--permission-mode plan]
+```
+
+It starts through the login shell like a pane, with the same environment
+(worktree, port, workspace roots, shims), except `CIVET_STATUS_FILE`: without
+it the `claude` shim adds no status hooks, so status has one source, the
+protocol. It stays alive between turns. An idle one with no background work
+is stopped after 30 minutes and resumed by the next message.
+
+Verified against claude 2.1.358:
+
+| What | Shape |
+|---|---|
+| Start | `control_request` `initialize` → commands, models, account; `system/init` once per turn |
+| Message, images | `user`; content a string, or blocks with base64 `image` |
+| Steer | a `user` message during a turn (with a `uuid`) is taken at the next tool boundary: `command_lifecycle` queued → started → completed |
+| Allow / deny | `{behavior: allow, updatedInput}` / `{behavior: deny, message}` |
+| Always allow | allow + `updatedPermissions`: the request's `permission_suggestions` |
+| Question | `can_use_tool` `AskUserQuestion`; allow with `updatedInput.answers = {question: label}` |
+| Plan | `can_use_tool` `ExitPlanMode` with `plan`; allowing it leaves plan mode by itself |
+| Interrupt | `interrupt`; the turn ends with `result` `error_during_execution`, `terminal_reason: aborted_*`; the process lives on |
+| Mode, model | `set_permission_mode {mode}`, `set_model {model}`; mode changes also arrive as `system/status.permissionMode` |
+| Context | `get_context_usage` → `totalTokens`, `maxTokens` |
+| Compaction | `/compact` as a message; `system/status: compacting`, then `compact_boundary` |
+| Background work | `background_tasks_changed` lists it; when it ends Claude starts a turn by itself |
+| Resume | `--resume <id>` keeps the id, replays nothing; an unknown id exits 1 with the reason on stderr |
+| Signed out | an `assistant` message with `error: authentication_failed`, then an `is_error` result |
+
+## Log
+
+The daemon turns the protocol into **items** (a message, a piece of text, a
+tool call, a notice, a turn's end) with increasing ids. Every change gives
+its item the chat's next revision. `ReadChat {epoch, since, wait_ms}` answers
+what changed after `since`, waiting for a change if there is none yet:
+
+- a slow or far client gets fewer, larger answers instead of a backlog;
+- reconnecting, a second client and a daemon restart are all the same call
+  (`epoch` changes with the daemon, then the answer starts over: `reset`);
+- text that only grew is sent as the new tail (`ChatChange::Append`).
+
+`since: 0` answers the newest items; `ReadChatBefore` pages back. Pending
+approvals and questions are part of `ChatState`, so they wait for whoever
+connects next. A tool's text is clipped to `MAX_CHAT_TEXT_BYTES`, and a chat
+keeps `MAX_CHAT_ITEMS`.
+
+On disk: `<state>/chats/<pane>/{meta.json,log.jsonl}` (0700). After a restart
+chats come back with the same pane id and `created_at_ms` and no process; a
+turn or approval that was open is marked interrupted.
+
+## Resume, and the terminal
+
+`ListChatSessions` lists the sessions Claude keeps for a checkout
+(`~/.claude/projects`, as `usage.rs` finds them). `StartChat {resume}` imports
+that transcript as history. `OpenChatInTerminal` stops the chat's process and
+runs `claude --resume <id>` in a pane; until that pane exits, the chat takes
+no messages, and then it re-imports what happened there.
+
+## Phases
+
+1. Wire types, gates, client calls.
+2. Daemon: engine, parser, persistence, routing, fake-`claude` tests.
+3. App: transcript, cards, approvals, composer.
+4. App: New Thread, Ask, fallback, resume, terminal, notifications.
+5. Live run, screenshots, docs.
