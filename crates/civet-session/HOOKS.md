@@ -10,6 +10,11 @@ Every Civet pane gets these environment variables:
 | `PATH` | `$CIVET_SHIM_DIR` first, then the daemon's PATH |
 | `TERM_PROGRAM` | `civet` (and `LC_TERMINAL=civet` if the daemon had one), so agents do not emit another terminal's private escape codes |
 
+Agent chats (docs/CHAT.md) get the same environment without
+`CIVET_STATUS_FILE`, so the `claude` shim adds no hooks: their status comes
+from Claude's stream-json protocol. A chat's session opened in a terminal is
+an ordinary pane, with hooks.
+
 `civetd` polls that file (mtime + length, every 250 ms). Whenever it changes,
 the whole file is parsed with `civet_proto::parse_status_file` and the pane's
 agent status is set with source `Hook`. The first hook report turns any pane

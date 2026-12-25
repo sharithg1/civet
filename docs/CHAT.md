@@ -70,7 +70,7 @@ Verified against claude 2.1.358:
 | Context | `get_context_usage` → `totalTokens`, `maxTokens` |
 | Compaction | `/compact` as a message; `system/status: compacting`, then `compact_boundary` |
 | Background work | `background_tasks_changed` lists it; when it ends Claude starts a turn by itself |
-| Resume | `--resume <id>` keeps the id, replays nothing; an unknown id exits 1 with the reason on stderr |
+| Resume | `--resume <id>` keeps the id, replays nothing; an unknown id ends with a `result` whose `startup_failure_reason` is `resume_target_not_found`, exit 1 |
 | Signed out | an `assistant` message with `error: authentication_failed`, then an `is_error` result |
 
 ## Log

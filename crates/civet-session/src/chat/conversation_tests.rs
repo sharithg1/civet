@@ -680,6 +680,10 @@ fn a_transcript_becomes_the_log() {
             10,
             json!([{"type": "text", "text": "[Request interrupted by user]"}]),
         ),
+        json!({"type": "system", "subtype": "compact_boundary", "timestamp": at(12),
+            "compactMetadata": {"preTokens": 9000, "postTokens": 1000}}),
+        user(11, json!("<command-name>/compact</command-name>")),
+        user(13, json!("third")),
     ];
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     std::fs::write(&path, text + "{\"half\": ").unwrap();
@@ -698,6 +702,9 @@ fn a_transcript_becomes_the_log() {
             "text Edited.",
             "end Completed",
             "user second Delivered",
+            "end Interrupted",
+            "Compacted: Summarized the conversation so far (9k → 1k tokens)",
+            "user third Delivered",
             "end Interrupted",
         ]
     );

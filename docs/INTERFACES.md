@@ -151,6 +151,7 @@ map. Everything is re-exported from the crate root.
 | Files by host path (file links in panes; appended in 0.6.2 within protocol 1, after `TurnDiff`: clients check `HOST_FILE_MIN_DAEMON_VERSION` first) | `ReadHostFile{path, cwd, offset, len}`→`HostFileChunk(HostFileChunk { path, size, data })`: up to `len` bytes (at most `MAX_FILE_CHUNK_BYTES`) of a regular file anywhere on the host from `offset`; `len` 0 only checks that it is there. `path` is absolute, `~/…`, or relative to `cwd` (an absolute directory; without one a relative path is `invalidArgument`); the reply's `path` is canonical. Not limited to worktrees (a client can already read any file through a pane). `notFound` when nothing is there, `invalidArgument` for a directory, fifo or device |
 | Floating workspaces (ad-hoc tasks across repos and files; appended in 0.6.3 within protocol 1, after `ReadHostFile`: clients check `WORKSPACES_MIN_DAEMON_VERSION` first) | `ListWorkspaces`→`Workspaces(Vec<WorkspaceInfo { id: RepoId, name, path, roots: Vec<WorkspaceRoot { path, name, is_dir, missing }> }>)`, in the order created. `CreateWorkspace{name, roots}`→`Workspace(WorkspaceInfo)`: the daemon makes the directory `<state>/workspaces/<slug of name>` (numbered if taken; `id` is the hash of its canonical path) and a symlink in it to each root, a path anywhere on the host (absolute or `~/…`, canonicalized, repeats dropped; a repository, worktree, folder or single file). A root's link `name` is its last component, numbered (`app-2`) if another root or an entry of the directory has it. `InvalidArgument` for an empty or over-long name, a root that does not exist, is relative or lies inside the workspace directory, or more than `MAX_WORKSPACE_ROOTS`; `AlreadyExists` for a name in use. `SetWorkspaceRoots{workspace, roots}`→`Workspace`: replaces the list (dropped roots lose their link, kept ones keep their name); panes already running keep their environment. `RemoveRepo{repo: id}` removes a workspace: its links, and the directory if that leaves it empty (files a task wrote there stay); roots are never touched. All three emit `ReposChanged`. To every other request a workspace is a folder project: `ListWorktrees{repo: id}` answers one worktree, the workspace directory, where `SpawnPane` runs (with `CIVET_WORKSPACE_ROOTS`) and the file requests work; those also follow the links into the roots (a path may resolve inside the directory or inside a root, nothing else), list a directory root's link as a directory, apply git's ignore rules inside a root that is in a repository, and `ListAllFiles` lists each directory root under its link name. Git requests, `CreateWorktree` and `LaunchAgent` are `Unsupported`. `ListRepos` and `ListProjects` leave workspaces out, so clients that predate them never see one |
 | Saving files (file tabs are editable; appended in 0.11.0 within protocol 1, after `SetWorkspaceRoots`: clients check `SAVE_FILE_MIN_DAEMON_VERSION` first and keep file tabs read-only before it) | `SaveFile{worktree, path, data, expected}`→`FileSaved(FileSaveResult::{Saved{hash, size}, Changed{hash}})`. `expected` is `content_hash` (SHA-256, lower-case hex) of the contents the client started from: if the file's bytes no longer hash to it, or it is gone, nothing is written and the reply is `Changed` with the current hash (None: deleted). Without `expected` the data is written regardless, creating a missing file (its directory must exist). Path rules as `FileOp` (nothing in `.git`); a symlink is followed to its file, which must be a regular file inside the worktree. The data (at most `MAX_UPLOAD_BYTES`) goes to a temporary file next to the target that is renamed over it, keeping the target's permission bits (in place when the directory is not writable). The check and the write are not atomic together: a change landing between them is overwritten |
+| Agent chats (Claude run headless and drawn by the client; appended in 0.23.0 within protocol 1: clients check `CHAT_MIN_DAEMON_VERSION` first; design in [CHAT.md](CHAT.md), types in `civet_proto::chat`) | `StartChat(StartChatRequest)`→`PaneSpawned` (a `PaneInfo` of size 0x0, `is_chat()`; its `state` is 1 while it has a process, else 0). `ReadChat{pane, epoch, since, wait_ms}`→`Chat(ChatPage)`: a long poll, at most 200 items or about 2 MiB; a full page ends early (its `rev` says where to go on) and leaves `state` / `catalog` to the last one. `ReadChatBefore{pane, before}`→`Chat`. `SendChat`, `InterruptChat`, `AnswerChat`, `SetChatOption`, `StopChat`→`Ok`, carried out in the order one connection sent them. `ListChatSessions{worktree}`→`ChatSessions`, at most 200, newest first. `OpenChatInTerminal{pane, size}`→`PaneSpawned`. `NotFound`: no such chat, an ask that no longer waits, a session without a transcript; `Unsupported`: a terminal, or another agent than claude; `AlreadyExists`: a chat or terminal has the session; `InvalidArgument` for a message while a terminal has it. Clients older than `CHAT_MIN_CLIENT_VERSION` get no chat in `ListPanes` or `ListQueuedPrompts` and no event about one |
 | Info | `RepoInfo`, `ProjectInfo { repo, kind: Git \| Folder }`, `WorkspaceInfo`, `WorktreeInfo`, `PaneInfo { id, worktree, cwd, command, title, size, agent, status, exit_code, exited, created_at_ms, state }`, `DaemonInfo`, `SubscribeInfo { pane, state, size, history_lines, last_input_seq }` |
 | Events (pushed to every client) | `Event::{PaneCreated(PaneInfo), PaneExited{pane, exit_code}, PaneClosed{pane}, PaneTitle{pane, title}, PaneResized{pane, size}, AgentStatus(AgentStatusEvent), Bell{pane}, ReposChanged, WorktreesChanged{repo}, Clipboard{pane, text}, PromptQueue{pane, prompts, sent}}`, `Event::pane()`. `PromptQueue` (a pane's whole queue after a change; `sent` = the id just sent, if that was the change; appended in 0.4.4) only goes to clients whose `client_version` is at least `PROMPT_QUEUE_EVENT_MIN_CLIENT_VERSION`; a lagging client's resync includes one per live pane. `Clipboard` (OSC 52 set, appended in 0.1.1 within protocol 1) is the exception: only sent to clients subscribed to the pane whose `client_version` is at least `CLIPBOARD_EVENT_MIN_CLIENT_VERSION` (older clients cannot decode it), at most `MAX_CLIPBOARD_BYTES` (1 MiB), never replayed on resume / Full |
 | Terminal | `TermSize { cols, rows, pixel_width, pixel_height }` (`sanitized()` clamps to 1x1..=`MAX_TERM_COLS` x `MAX_TERM_ROWS` = 1000 x 500), `InputMessage { pane, seq, data }`, `ScreenUpdate { pane, state, base_state, kind: UpdateKind::{Full, Diff}, acked_input_seq, size, history_lines, history_start, payload }`, `ScreenAck { pane, state }` |
@@ -1130,6 +1131,13 @@ pub struct SessionConfig {
     /// Target of the `hooks/bin/civet` pane shim (the daemon's binary).
     /// None = no shim. Default None.
     pub cli_program: Option<std::path::PathBuf>,
+    /// A chat's idle process is stopped after this long. Default 30 min.
+    pub chat_idle_stop: std::time::Duration,
+    /// A chat's process that ignores an interrupt this long is ended.
+    /// Default 10 s.
+    pub chat_interrupt_grace: std::time::Duration,
+    /// Claude Code's sessions. Default `transcripts::claude_projects_dir()`.
+    pub claude_projects: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1267,6 +1275,24 @@ impl SessionManager {
     pub fn cancel_queued_prompt(&self, id: u64) -> Result<(), SessionError>;
     pub fn queued_prompts(&self) -> Vec<QueuedPrompt>;
     pub fn queued_prompts_of(&self, pane: PaneId) -> Vec<QueuedPrompt>;
+
+    // ----- agent chats (docs/CHAT.md) -----
+    // Chats are in list_panes / pane_info / pane_processes; kill_pane,
+    // send_prompt and queue_prompt work on them, resize_pane does nothing,
+    // everything else about a terminal is Unsupported.
+    /// Emits PaneCreated. The process starts with the first message.
+    pub async fn start_chat(&self, req: StartChatRequest) -> Result<PaneInfo, SessionError>;
+    pub async fn read_chat(&self, pane: PaneId, epoch: u64, since: u64, wait_ms: u32) -> Result<ChatPage, SessionError>;
+    pub fn read_chat_before(&self, pane: PaneId, before: u64) -> Result<ChatPage, SessionError>;
+    pub async fn send_chat(&self, pane: PaneId, input: ChatInput) -> Result<(), SessionError>;
+    pub fn interrupt_chat(&self, pane: PaneId) -> Result<(), SessionError>;
+    pub fn answer_chat(&self, pane: PaneId, ask: &str, answer: &ChatAnswer) -> Result<(), SessionError>;
+    pub fn set_chat_option(&self, pane: PaneId, setting: ChatSetting) -> Result<(), SessionError>;
+    pub fn stop_chat(&self, pane: PaneId) -> Result<(), SessionError>;
+    pub async fn list_chat_sessions(&self, worktree: &WorktreeId) -> Result<Vec<ChatSession>, SessionError>;
+    pub async fn open_chat_in_terminal(&self, pane: PaneId, size: TermSize) -> Result<PaneInfo, SessionError>;
+    /// Whether the id is, or in this run was, a chat's (for filtering events).
+    pub fn is_chat(&self, pane: PaneId) -> bool;
 
     // ----- input -----
     /// Apply `msg` iff `msg.seq > last_input_seq(client, pane)`, then record
@@ -1411,6 +1437,17 @@ shim execs the real `claude --settings <claude-settings.json>` unless
 `claude` (or the `claude` agent hint on another launcher) get `--settings`
 appended to argv. Details: `crates/civet-session/HOOKS.md`.
 
+Chats (`chat/`): `claude/` parses Claude Code's stream-json into events and
+builds its command line and input, `conversation` turns events into the log
+and the state, `log` keeps revisions and pages, `store` persists, `process`
+runs the child with a thread each for its input, output and errors. The
+process gets a pane's environment without `CIVET_STATUS_FILE`; status comes
+from the protocol, with source `Hook`: `Running` with the message as text
+when a turn begins, `NeedsInput` with what is asked, then `Done` with the
+last words, `Failed` with the error, or `Idle` when the user stopped it (so
+that a queued prompt does not follow). `shutdown` ends turns, saves, and
+gives the processes 700 ms before SIGKILL.
+
 Worktrees: `create_worktree` validates `base` with `git rev-parse --verify
 --quiet --end-of-options <base>^{commit}` and passes `--` before the path; a
 newly created branch gets only `branch.<b>.remote=origin` /
@@ -1471,6 +1508,7 @@ civetd install-skills [--claude] [--codex]
   probed when no healthy daemon is advertised, and never while waiting for
   a just-started `serve`, which could otherwise lose the lock race). The
   printed line also carries `available_version` (this binary), `live_panes`
+  (chats count only while they have a process)
   and `upgrade_available` (an older compatible daemon was kept because it
   has panes; `--replace` restarts it). `--bind IP` is passed to a `serve`
   it starts (local clients use 127.0.0.1). If that daemon's
@@ -1500,6 +1538,8 @@ civetd install-skills [--claude] [--codex]
   `{repo, worktree, branch, base, pane, title, agent, carriedChanges,
   setupPane, port, copied, warnings}`.
   See `docs/HANDOFF.md`.
+  From a chat, `claude` is started as a chat too (`StartChat`); any other
+  agent or program gets a terminal.
 - **install-skills**: write the embedded `civet-handoff` `SKILL.md` to
   `~/.claude/skills/civet-handoff/` and/or
   `${CODEX_HOME:-~/.codex}/skills/civet-handoff/`; prints the paths.
@@ -1539,7 +1579,8 @@ Per accepted connection (QUIC or unix socket, same code):
 4. For each `ServerIncoming`:
    - `Request` → dispatch to `SessionManager`, reply `ControlResponse`. Run
      slow ones (git, spawn) in spawned tasks so input is never stuck behind
-     them.
+     them. `ReadChat` waits in its own task and is dropped with the
+     connection.
    - `SubscribePane { pane, known_state }` → get or create the
      `Subscription`, `reset_baseline(known_state)`, (re)start its send task
      (`open_screen_stream(pane)` then loop `next()` → `ScreenStream::send` or
@@ -2101,6 +2142,7 @@ Remote/host side (`~/.civet`, or `$CIVET_STATE_DIR`):
 | `worktrees/<repo>/<branch>/` | the git worktrees Civet creates (`/` in the branch as `-`), unless a path is given; ones made by older daemons stay in `<repo>-worktrees/` next to the repo |
 | `status/<pane>.status` | per-pane hook file (`CIVET_STATUS_FILE`) |
 | `activity/<hash>.json` | agent activity timeline of one worktree (`{ worktree, nextId, turns }`; hash = first 8 bytes of SHA-256 of the worktree id, hex); written on every turn change; files untouched for 30 days and all but the newest 200 are deleted at daemon start; a turn still open is closed as `unknown` when read back |
+| `chats/<pane>/` (0700) | an agent chat: `meta.json` (what it is, its state) and `log.jsonl` (a line per new or changed item, the last of an id counts), both 0600; restored with the same pane id, deleted by `KillPane` |
 | `trash/<id>/` | files deleted from the desktop's Files tab (`item` + `meta.json`), restorable with `FileOp::Restore`; purged after 3 days / beyond 200 entries |
 | `hooks/claude-settings.json` | generated Claude Code hook settings |
 | `hooks/civet-status-hook.sh` | status hook helper |
@@ -2126,7 +2168,7 @@ by the shipped clients), `ssh/` (ssh ControlPath sockets, 0700), `dist/`
 | `CIVET_LOG` | all | tracing env-filter (default `info`) |
 | `CIVET_DIST_DIR` | cli, desktop | directory of `civetd-<triple>` binaries |
 | `CIVET_PANE_ID` | panes | pane id |
-| `CIVET_STATUS_FILE` | panes | hook file path |
+| `CIVET_STATUS_FILE` | panes (not chats) | hook file path |
 | `CIVET_WORKTREE` | panes | worktree path (if any) |
 | `CIVET_PORT` | panes in a worktree | the worktree's port block start (41000, 41010, …; see WORKTREE_TEMPLATES.md) |
 | `CIVET_WORKSPACE_ROOTS` | panes in a floating workspace | absolute paths of its roots that exist, one per line; the `claude` / `codex` shims pass each directory as `--add-dir` |
@@ -2157,6 +2199,8 @@ by the shipped clients), `ssh/` (ssh ControlPath sockets, 0700), `dist/`
 | Max pane size | 1000 cols x 500 rows | `civet_proto::{MAX_TERM_COLS, MAX_TERM_ROWS}` |
 | Snapshot ring per pane | 2 | `civet_term::DEFAULT_SNAPSHOT_RING` |
 | Scrollback retained per pane | 10 000 lines | `TermConfig` / `SessionConfig` |
+| Chat: one text / items kept / longest read | 64 KiB / 5000 / 60 s | `civet_proto::{MAX_CHAT_TEXT_BYTES, MAX_CHAT_ITEMS, MAX_CHAT_WAIT_MS}` |
+| Chat: coalescing / idle stop / interrupt grace | 40 ms / 30 min / 10 s | civet-session, `SessionConfig` |
 | UDP port range | 60001–60999 | civetd |
 | Pre-auth frame limits (StreamOpen / hello) | 64 B / 64 KiB | `civet_proto::{MAX_STREAM_OPEN_LEN, MAX_HELLO_LEN}` |
 | Concurrent unauthenticated handshakes | 32 per listener | `civetd::daemon::MAX_PENDING_HANDSHAKES` |

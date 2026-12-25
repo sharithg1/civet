@@ -1086,6 +1086,15 @@ impl Conversation {
             return;
         }
         self.end_imported_turn(now);
+        // Transcripts name this command after what it did.
+        let last = self.log.items().rev().map(|i| &i.body);
+        let compacted = last
+            .skip_while(|b| matches!(b, ChatBody::TurnEnd { .. }))
+            .take(1)
+            .any(|b| matches!(b, ChatBody::Notice(n) if n.kind == ChatNoticeKind::Compacted));
+        if compacted && input.text.starts_with("/compact") {
+            return;
+        }
         if input == ChatInput::default() {
             self.begin_turn(now, Turn::default(), None);
         } else {
