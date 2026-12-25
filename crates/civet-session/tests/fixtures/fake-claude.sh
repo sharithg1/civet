@@ -57,6 +57,10 @@ while IFS= read -r line; do
       reply init '{"models":[{"value":"default","displayName":"Default","resolvedModel":"claude-fake-1","supportsAutoMode":true},{"value":"small","displayName":"Small","resolvedModel":"claude-fake-2"}],"commands":[{"name":"compact","description":"Compact","argumentHint":""}],"account":{"subscriptionType":"Claude Fake"}}'
       ;;
     *'"subtype":"get_context_usage"'*) reply context '{"totalTokens":1000,"maxTokens":200000}' ;;
+    *'"subtype":"generate_session_title"'*)
+      id=${line#*'"request_id":"'}
+      case "$line" in *'name me'*) reply "${id%%'"'*}" '{"title":"A good name"}' ;; esac
+      ;;
     *'"subtype":"set_model"'*) reply model '{"model":"claude-fake-2"}' ;;
     *'"subtype":"set_permission_mode"'*)
       mode=${line#*'"mode":"'}
@@ -83,10 +87,23 @@ while IFS= read -r line; do
         result steered
         continue
       fi
+      case "$line" in
+        *'"content":"/clear"'*)
+          say '{"type":"conversation_reset","new_conversation_id":"c1","trigger":"clear"}'
+          session=cleared-1
+          init
+          result ""
+          continue
+          ;;
+      esac
       init
       case "$line" in
         *'please wait'*) waiting=1 ;;
         *'be stuck'*) waiting=stuck ;;
+        *'/rename'*)
+          say '{"type":"system","subtype":"session_title_changed","title":"My own"}'
+          result renamed
+          ;;
         *'write it'*)
           tool t1 Write '{"file_path":"/x","content":"1"}'
           ask t1 Write '{"file_path":"/x","content":"1"}'

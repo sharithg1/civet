@@ -58,7 +58,8 @@ impl AgentStart {
             command: self.command.command,
             env: self.command.env,
             agent: self.agent.map_or("claude", AgentKind::as_str).to_owned(),
-            title: self.title,
+            // From its first message, until the agent names the session.
+            title: self.title.filter(|_| input.text.trim().is_empty()),
             input: (input != ChatInput::default()).then_some(input),
             read_only: self.read_only,
             resume: None,

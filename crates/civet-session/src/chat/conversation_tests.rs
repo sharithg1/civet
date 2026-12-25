@@ -726,6 +726,32 @@ fn a_transcript_becomes_the_log() {
 }
 
 #[test]
+fn a_clear_keeps_only_what_waits() {
+    let mut r = Rig::new();
+    r.say("first");
+    r.init();
+    r.call("t1", "Bash", json!({"command": "ls"}));
+    r.say("/clear");
+    r.say("next");
+    r.done("t1", "ok");
+    r.result("done");
+    r.line(json!({"type": "command_lifecycle", "command_uuid": "u-/clear", "state": "started"}));
+    r.line(json!({"type": "conversation_reset", "trigger": "clear"}));
+    r.init();
+    assert_eq!(
+        r.log(),
+        ["Info: Started a new conversation", "user next Waiting"]
+    );
+    r.result("");
+    r.init();
+    assert!(r.c.in_turn());
+    assert_eq!(r.log()[1], "user next Delivered");
+    r.result("yes");
+    assert_eq!(r.log()[2..], ["text yes", "end Completed"]);
+    assert_eq!(r.c.status(), AgentStatus::Done);
+}
+
+#[test]
 fn titles() {
     assert_eq!(title_from("\n  Fix it \nplease").as_deref(), Some("Fix it"));
     assert_eq!(title_from(" \n"), None);

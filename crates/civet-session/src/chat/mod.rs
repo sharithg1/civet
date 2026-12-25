@@ -27,6 +27,7 @@ use civet_proto::{
     AgentStatus, AgentStatusEvent, AgentStatusSource, ChatAnswer, ChatInput, ChatPage, ChatProcess,
     ChatSession, ChatSetting, ChatState, ClientId, CommandSpec, Event, KillSignal,
     MAX_CHAT_WAIT_MS, MAX_PROMPT_BYTES, PaneId, PaneInfo, TermSize, WorktreeId, now_ms,
+    without_image_marks,
 };
 use tokio::sync::{broadcast, watch};
 
@@ -113,6 +114,10 @@ struct Inner {
     conv: Conversation,
     title: String,
     titled: bool,
+    /// See [`Meta::named`].
+    named: bool,
+    /// The agent is making a name.
+    naming: bool,
     established: bool,
     model: Option<String>,
     process: Option<Process>,
@@ -188,6 +193,8 @@ impl Chat {
             inner: Mutex::new(Inner {
                 conv,
                 titled: title.is_some(),
+                named: title.is_some(),
+                naming: false,
                 title: title.unwrap_or_else(|| "claude".into()),
                 established: new.resume.is_some(),
                 model: None,
@@ -243,6 +250,8 @@ impl Chat {
                 conv,
                 title: meta.title,
                 titled: meta.titled,
+                named: meta.named,
+                naming: false,
                 established: meta.established,
                 model: meta.model,
                 process: None,
@@ -427,19 +436,70 @@ impl Chat {
         if !i.titled
             && let Some(title) = title_from(&input.text)
         {
-            i.titled = true;
+            self.set_title(&mut i, title);
+        }
+        let naming = self.ask_name(&mut i, &input.text);
+        self.with(&mut i, |c| {
+            let mut effects = c.prompt(now_ms(), &uuid, input);
+            effects.push(Effect::Send(line));
+            effects.extend(naming.map(Effect::Send));
+            ((), effects)
+        });
+        Ok(())
+    }
+
+    fn set_title(&self, i: &mut Inner, title: String) {
+        i.titled = true;
+        if i.title != title {
             i.title.clone_from(&title);
             self.emit(Event::PaneTitle {
                 pane: self.id,
                 title,
             });
         }
-        self.with(&mut i, |c| {
-            let mut effects = c.prompt(now_ms(), &uuid, input);
-            effects.push(Effect::Send(line));
-            ((), effects)
-        });
-        Ok(())
+    }
+
+    /// The line that asks for a name after this message, if there is none:
+    /// until it comes, the message is the title. A command says too little.
+    fn ask_name(&self, i: &mut Inner, text: &str) -> Option<String> {
+        let text = without_image_marks(text);
+        let text = text.trim();
+        if i.named || i.naming || text.is_empty() || text.starts_with('/') {
+            return None;
+        }
+        let session = i.conv.log.state().session.as_deref()?;
+        let line = claude::generate_title(session, text);
+        i.naming = true;
+        Some(line)
+    }
+
+    /// What `e` says about the chat's name.
+    fn on_name(&self, i: &mut Inner, e: &claude::Event) {
+        let title = match e {
+            claude::Event::Cleared => {
+                // The next message names the new conversation.
+                (i.titled, i.named, i.naming) = (false, false, false);
+                return;
+            }
+            claude::Event::Named { title, .. } => title,
+            claude::Event::TitleMade { session, title } => {
+                // Not one for what was cleared, or renamed meanwhile.
+                if !i.naming || i.conv.log.state().session.as_ref() != Some(session) {
+                    return;
+                }
+                i.naming = false;
+                match title {
+                    Some(t) if !i.named => t,
+                    // The next message asks again.
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        if let Some(title) = title_from(title) {
+            i.named = true;
+            self.set_title(i, title);
+        }
     }
 
     /// As [`Self::send`], after a process that is ending.
@@ -499,6 +559,7 @@ impl Chat {
         p.send(claude::initialize());
         i.process = Some(p);
         i.idle_since = None;
+        i.naming = false;
         i.conv.set_process(ChatProcess::Starting);
         Ok(())
     }
@@ -600,6 +661,7 @@ impl Chat {
             return;
         }
         for e in events {
+            self.on_name(&mut i, &e);
             match &e {
                 claude::Event::TurnStarted { .. } => i.established = true,
                 claude::Event::SettingFailed { model: true, .. } => i.model = None,
@@ -684,6 +746,7 @@ impl Chat {
             created_at_ms: self.created_at_ms,
             title: i.title.clone(),
             titled: i.titled,
+            named: i.named,
             worktree: self.worktree.clone(),
             cwd: self.cwd.to_string_lossy().into_owned(),
             command: self.spec.clone(),
@@ -783,11 +846,17 @@ impl Chat {
         let mut i = lock(&self.inner);
         let found = imported.is_some();
         i.handing = false;
-        if !i.titled
+        let name = imported.as_ref().and_then(|c| c.name.clone());
+        if let Some((name, by_user)) = name
+            && (by_user || !i.named)
+            && let Some(title) = title_from(&name)
+        {
+            i.named = true;
+            self.set_title(&mut i, title);
+        } else if !i.titled
             && let Some(title) = imported.as_ref().and_then(|c| c.first_prompt())
         {
-            i.titled = true;
-            i.title = title;
+            self.set_title(&mut i, title);
         }
         self.with(&mut i, |c| {
             if let Some(from) = imported {

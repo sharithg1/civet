@@ -69,6 +69,8 @@ Verified against claude 2.1.358:
 | Mode, model | `set_permission_mode {mode}`, `set_model {model}`; mode changes also arrive as `system/status.permissionMode` |
 | Context | `get_context_usage` → `totalTokens`, `maxTokens` |
 | Compaction | `/compact` as a message; `system/status: compacting`, then `compact_boundary` |
+| Clear | `/clear` as a message; `conversation_reset`, then `system/init` with a new session id. The chat drops its items and goes on in that session; the old one can still be resumed |
+| Name | `generate_session_title {description, persist}` → `title`, kept in the transcript; `/rename` sends `system/session_title_changed` |
 | Background work | `background_tasks_changed` lists it; when it ends Claude starts a turn by itself |
 | Resume | `--resume <id>` keeps the id, replays nothing; an unknown id ends with a `result` whose `startup_failure_reason` is `resume_target_not_found`, exit 1 |
 | Signed out | an `assistant` message with `error: authentication_failed`, then an `is_error` result |
@@ -89,6 +91,13 @@ files without a mark just go with the message.
 - **Transcript**: drawn at its mark, read with `ReadHostFile` and kept small
   (`views/pictures.rs`). One that is gone shows its name.
 - Titles and saved drafts leave the marks out: a draft keeps only its words.
+
+## Its title
+
+A headless session gets no name by itself, so the daemon asks for one with
+the first message that isn't a command. The message is the title until the
+name comes. `/rename` always wins; a title given when starting it stays.
+`/clear` begins again.
 
 ## Log
 

@@ -236,7 +236,12 @@ async fn run(
         agent,
         template.and_then(|t| t.agent.as_deref()),
     )?;
-    let prompt = with_prompt_prefix(template.and_then(|t| t.prompt.as_deref()), prompt);
+    let prefix = template.and_then(|t| t.prompt.as_deref());
+    // A chat takes its session's name, unless it was given one; the first
+    // line of a template would not do until then.
+    let given = opts.title.as_ref().is_some_and(|t| !t.trim().is_empty())
+        || prefix.is_some_and(|p| !p.trim().is_empty());
+    let prompt = with_prompt_prefix(prefix, prompt);
     let (program, args) = argv.split_first().expect("non-empty");
     let mut command = CommandSpec::new(program.clone(), args.iter().cloned());
     // A chat hands off to a chat, if it is the same agent. Another program
@@ -249,7 +254,7 @@ async fn run(
             command,
             env: Vec::new(),
             agent: agent.clone(),
-            title: Some(title.to_owned()),
+            title: given.then(|| title.to_owned()),
             input: Some(ChatInput {
                 text: prompt,
                 files: Vec::new(),

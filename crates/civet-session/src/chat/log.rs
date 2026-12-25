@@ -233,6 +233,7 @@ impl Log {
     /// Replace every item by `items` (their ids are assigned anew, after
     /// the old ones); every reader starts over.
     pub(crate) fn replace(&mut self, items: Vec<ChatItem>) {
+        self.dirty.extend(self.items.iter().map(|e| e.item.id));
         self.items.clear();
         self.removed.clear();
         let skip = items.len().saturating_sub(MAX_CHAT_ITEMS);
@@ -626,6 +627,7 @@ mod tests {
 
         let last = l.items().last().unwrap().id;
         let before = l.rev();
+        l.take_dirty(true);
         l.replace(vec![ChatItem {
             id: 1,
             parent: None,
@@ -636,6 +638,10 @@ mod tests {
         let page = l.read(7, before);
         assert!(page.reset);
         assert_eq!(page.changes.len(), 1);
+        // The stored log hears of what went.
+        let dirty = l.take_dirty(true);
+        assert_eq!(dirty.len(), MAX_CHAT_ITEMS + 1);
+        assert!(dirty.contains(&(last, None)));
     }
 
     #[test]

@@ -28,6 +28,9 @@ pub(crate) struct Meta {
     pub(crate) title: String,
     /// The title is the user's or the first message's, not a stand-in.
     pub(crate) titled: bool,
+    /// It is the session's name, or was given: messages don't change it.
+    #[serde(default)]
+    pub(crate) named: bool,
     pub(crate) worktree: Option<WorktreeId>,
     pub(crate) cwd: String,
     pub(crate) command: CommandSpec,
@@ -241,6 +244,7 @@ mod tests {
             created_at_ms: 5,
             title: "t".into(),
             titled: true,
+            named: false,
             worktree: None,
             cwd: "/".into(),
             command: CommandSpec {

@@ -54,6 +54,8 @@ struct Turn {
     noticed: bool,
     /// The user stopped it, at.
     interrupted_ms: Option<u64>,
+    /// It was a `/clear`: nothing of it is left to end.
+    cleared: bool,
 }
 
 /// A block still being written.
@@ -88,6 +90,8 @@ pub(crate) struct Conversation {
     pub(crate) log: Log,
     pub(crate) models: Vec<Model>,
     pub(crate) todos: Vec<Todo>,
+    /// The name a transcript gives the session, and whether the user chose it.
+    pub(crate) name: Option<(String, bool)>,
     /// The session wakes up by itself; its process must stay.
     pub(crate) loops: bool,
     status: AgentStatus,
@@ -143,6 +147,7 @@ impl Conversation {
             log: Log::new(epoch, state, catalog),
             models: Vec::new(),
             todos: Vec::new(),
+            name: None,
             loops: false,
             status,
             bypass,
@@ -398,6 +403,14 @@ impl Conversation {
             }
             Event::Context(c) => self.log.update_state(|s| s.context = Some(c)),
             Event::TurnEnded(t) => return self.turn_ended(now, t),
+            Event::Cleared => self.cleared(now),
+            Event::Named { title, by_user } => {
+                if by_user || self.name.as_ref().is_none_or(|n| !n.1) {
+                    self.name = Some((title, by_user));
+                }
+            }
+            // The chat's title is not part of the conversation.
+            Event::TitleMade { .. } => {}
             Event::SettingFailed { model, error } => {
                 if model {
                     // Back to what is in use.
@@ -984,6 +997,45 @@ impl Conversation {
         out
     }
 
+    /// The agent forgot everything: so does the log, except for messages it
+    /// has not taken yet.
+    fn cleared(&mut self, now: u64) {
+        let waiting: Vec<ChatItem> = self
+            .waiting
+            .iter()
+            .filter_map(|(_, item)| self.log.get(*item).cloned())
+            .collect();
+        self.log.replace(Vec::new());
+        self.blocks.clear();
+        self.tools.clear();
+        self.launched.clear();
+        self.refused.clear();
+        self.asks.clear();
+        self.mode_after = None;
+        self.todos.clear();
+        self.tokens = None;
+        self.loops = false;
+        self.log.update_state(|s| {
+            s.pending.clear();
+            s.todos.clear();
+            s.context = None;
+        });
+        if let Some(t) = &mut self.turn {
+            t.cleared = true;
+            t.prompt = None;
+            t.said = None;
+            // What waits is for the turns after this one.
+            t.leftover = false;
+        }
+        self.notice(now, ChatNoticeKind::Info, "Started a new conversation");
+        for item in waiting {
+            let id = self.log.push(item.parent, item.at_ms, item.body);
+            if let Some(w) = self.waiting.iter_mut().find(|w| w.1 == item.id) {
+                w.1 = id;
+            }
+        }
+    }
+
     fn lose_prompt(&mut self) {
         if let Some(item) = self.turn.as_ref().and_then(|t| t.prompt) {
             self.delivery(item, ChatDelivery::Lost);
@@ -1011,7 +1063,7 @@ impl Conversation {
             s.activity = None;
         });
         let said = turn.as_ref().and_then(|t| t.said.clone());
-        if let Some(t) = &turn {
+        if let Some(t) = turn.as_ref().filter(|t| !t.cleared) {
             self.log.push(
                 None,
                 now,

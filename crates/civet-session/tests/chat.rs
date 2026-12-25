@@ -709,6 +709,74 @@ async fn a_daemon_restart_keeps_chats() {
 }
 
 #[tokio::test]
+async fn a_chat_has_the_name_of_its_session() {
+    let mut f = fixture();
+    let mut rx = f.mgr.subscribe_events();
+    let titled = |want: &'static str| move |e: &Event| matches!(e, Event::PaneTitle { title, .. } if title == want);
+    let pane = f.start("[Image #1] name me please").await;
+    event(&mut rx, titled("name me please")).await;
+    event(&mut rx, titled("A good name")).await;
+    let asked = |f: &Fixture| f.log().matches("generate_session_title").count();
+    f.mgr.send_chat(pane, said("name me again")).await.unwrap();
+    f.mgr.send_chat(pane, said("/rename My own")).await.unwrap();
+    event(&mut rx, titled("My own")).await;
+    assert_eq!(asked(&f), 1);
+
+    // Kept over a restart; one that got no name asks with the next message.
+    let other = f.start("hello").await;
+    let mut r = Reader::default();
+    r.until(&f.mgr, other, Reader::ended).await;
+    f.mgr.shutdown().await;
+    drop(std::mem::replace(
+        &mut f.mgr,
+        SessionManager::new(config(&f.root)).unwrap(),
+    ));
+    let mut rx = f.mgr.subscribe_events();
+    assert_eq!(info(&f.mgr, pane).title, "My own");
+    assert_eq!(info(&f.mgr, other).title, "hello");
+    f.mgr.send_chat(other, said("now name me")).await.unwrap();
+    event(&mut rx, titled("A good name")).await;
+
+    // A title that was given stays.
+    let mut req = f.req(Some("name me"));
+    req.title = Some("Given".into());
+    let given = f.mgr.start_chat(req).await.unwrap().id;
+    let mut r = Reader::default();
+    r.until(&f.mgr, given, Reader::ended).await;
+    assert_eq!(info(&f.mgr, given).title, "Given");
+    assert_eq!(asked(&f), 3);
+}
+
+#[tokio::test]
+async fn clearing_starts_over() {
+    let mut f = fixture();
+    let pane = f.start("hello").await;
+    let mut r = Reader::default();
+    r.until(&f.mgr, pane, Reader::ended).await;
+    f.mgr.send_chat(pane, said("/clear")).await.unwrap();
+    let cleared = ["Info Started a new conversation"];
+    r.until(&f.mgr, pane, |r| {
+        r.state.turn_started_ms.is_none() && r.short() == cleared
+    })
+    .await;
+    assert_eq!(r.state.session.as_deref(), Some("cleared-1"));
+
+    // Also on disk, and the next message goes to the new session.
+    f.mgr.shutdown().await;
+    drop(std::mem::replace(
+        &mut f.mgr,
+        SessionManager::new(config(&f.root)).unwrap(),
+    ));
+    r.until(&f.mgr, pane, |_| true).await;
+    assert_eq!(r.short(), cleared);
+    f.mgr.send_chat(pane, said("other work")).await.unwrap();
+    r.until(&f.mgr, pane, |r| r.ended() && r.items.len() == 4)
+        .await;
+    assert!(f.log().contains("--resume cleared-1"));
+    assert_eq!(info(&f.mgr, pane).title, "other work");
+}
+
+#[tokio::test]
 async fn resuming_and_listing_sessions() {
     let f = fixture();
     f.transcript("abc-1", &["First thing", "Done that"]);
@@ -816,7 +884,14 @@ async fn a_session_goes_to_a_terminal_and_back() {
     f.mgr.shutdown().await;
     f.mgr = SessionManager::new(config(&f.root)).unwrap();
     let mut r = Reader::default();
-    r.until(&f.mgr, pane, |r| r.items.len() == 6).await;
+    // What was stored, then what the terminal left.
+    r.until(&f.mgr, pane, |r| {
+        r.short()
+            .get(3)
+            .is_some_and(|s| s == "user from the terminal Delivered")
+    })
+    .await;
+    assert_eq!(r.items.len(), 6);
     assert_eq!(r.state.terminal, None);
     f.mgr.send_chat(pane, said("back")).await.unwrap();
     r.until(&f.mgr, pane, |r| r.ended() && r.items.len() == 9)
@@ -867,6 +942,15 @@ async fn live_claude() {
     println!("{:#?}\n{:#?}", r.items, r.state);
     assert!(answered > 0, "it asked");
     assert!(work.path().join("a.txt").exists());
+    let first = r.items.iter().find_map(|i| match &i.body {
+        ChatBody::User { input, .. } => Some(input.text.clone()),
+        _ => None,
+    });
+    until("a name", || {
+        first.as_ref() != Some(&info(&f.mgr, pane).title)
+    })
+    .await;
+    println!("NAME {}", info(&f.mgr, pane).title);
 }
 
 /// As [`live_claude`]: on in the agent's own terminal, and back.

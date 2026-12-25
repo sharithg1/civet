@@ -68,6 +68,14 @@ fn events(v: &Value) -> Vec<Event> {
             }
             _ => Vec::new(),
         },
+        kind @ ("custom-title" | "ai-title") => {
+            let by_user = kind == "custom-title";
+            let key = if by_user { "customTitle" } else { "aiTitle" };
+            opt_str(v, key)
+                .map(|title| Event::Named { title, by_user })
+                .into_iter()
+                .collect()
+        }
         // A message taken during a turn.
         "attachment" => {
             let a = &v["attachment"];
@@ -85,6 +93,10 @@ fn events(v: &Value) -> Vec<Event> {
 /// `/command args` the user ran.
 fn typed_command(text: &str) -> Option<Event> {
     let name = tagged(text, "command-name").filter(|_| text.trim_start().starts_with('<'))?;
+    if name.trim() == "/clear" {
+        // Begins the session it made; what was cleared is another's.
+        return None;
+    }
     let args = tagged(text, "command-args").unwrap_or_default().trim();
     Some(typed(format!("{} {args}", name.trim()).trim().to_owned()))
 }
@@ -194,6 +206,7 @@ mod tests {
             ))),
             ("/compact short", 0)
         );
+        assert!(say(json!("<command-name>/clear</command-name>")).is_empty());
         assert_eq!(
             typed_text(&say(json!([{"type": "image", "source": {}}]))),
             ("[Image]", 0)

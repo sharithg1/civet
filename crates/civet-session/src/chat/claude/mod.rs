@@ -73,6 +73,20 @@ pub(crate) enum Event {
     },
     Context(ChatContext),
     TurnEnded(TurnEnd),
+    /// `/clear`: it forgot the conversation and goes on in a new session,
+    /// which the next [`Event::TurnStarted`] names.
+    Cleared,
+    /// The answer to [`generate_title`] for this session; no title: it
+    /// could not.
+    TitleMade {
+        session: String,
+        title: Option<String>,
+    },
+    /// The session has a name; `by_user`: they gave it (`/rename`).
+    Named {
+        title: String,
+        by_user: bool,
+    },
     /// A setting (the model, else the mode) was refused.
     SettingFailed {
         model: bool,
@@ -255,6 +269,10 @@ const INIT: &str = "init";
 const CONTEXT: &str = "context";
 const MODE: &str = "mode";
 const MODEL: &str = "model";
+/// Before the session it is for.
+const TITLE: &str = "title:";
+/// Most characters of a message a title is made from.
+const MAX_TITLE_SOURCE: usize = 2000;
 
 fn request(id: &str, request: &Value) -> String {
     json!({"type": "control_request", "request_id": id, "request": request}).to_string()
@@ -271,6 +289,16 @@ pub(crate) fn interrupt() -> String {
 
 pub(crate) fn get_context() -> String {
     request(CONTEXT, &json!({"subtype": "get_context_usage"}))
+}
+
+/// Ask for a name for `session`, whose user wrote `text`; the agent keeps it
+/// with the session. One the user gave stays, and is the answer.
+pub(crate) fn generate_title(session: &str, text: &str) -> String {
+    let about: String = text.chars().take(MAX_TITLE_SOURCE).collect();
+    request(
+        &format!("{TITLE}{session}"),
+        &json!({"subtype": "generate_session_title", "description": about, "persist": true}),
+    )
 }
 
 pub(crate) fn set_mode(mode: &str) -> String {
@@ -439,6 +467,7 @@ pub(crate) fn parse(line: &str) -> Vec<Event> {
             "started" | "completed" => opt_str(&v, "command_uuid").map(Event::PromptTaken),
             _ => None,
         },
+        "conversation_reset" => Some(Event::Cleared),
         "rate_limit_event" => limits(&v["rate_limit_info"]),
         other => {
             tracing::debug!(kind = other, "chat: a message of an unknown type");
@@ -475,6 +504,10 @@ fn system(v: &Value) -> Option<Event> {
             let m = &v["compact_metadata"];
             Some(compacted(&m["pre_tokens"], &m["post_tokens"]))
         }
+        "session_title_changed" => Some(Event::Named {
+            title: opt_str(v, "title")?,
+            by_user: true,
+        }),
         "task_notification" => Some(Event::TaskEnded {
             call: opt_str(v, "tool_use_id")?,
             failed: str_of(v, "status") != "completed",
@@ -800,7 +833,10 @@ fn control_response(r: &Value) -> Option<Event> {
             used: v["totalTokens"].as_u64()?,
             max: v["maxTokens"].as_u64()?,
         })),
-        _ => None,
+        id => Some(Event::TitleMade {
+            session: id.strip_prefix(TITLE)?.to_owned(),
+            title: opt_str(v, "title").filter(|_| !failed),
+        }),
     }
 }
 
