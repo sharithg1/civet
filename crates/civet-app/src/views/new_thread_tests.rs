@@ -810,6 +810,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
                     base: None,
                     steps: vec![step(StepKind::Terminal, "echo again")],
                     prompt: String::new(),
+                    files: Vec::new(),
                     setup: false,
                     auto_branch: false,
                     reuse: Some(new_id.clone()),
@@ -887,7 +888,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
     vcx.update(|_, cx| {
         state.prefs.update(cx, |p, cx| {
             p.update(cx, |v| {
-                v.agent_command = format!("/bin/sh {}", script.display());
+                v.codex_command = format!("/bin/sh {}", script.display());
             })
         });
         state.layout.update(cx, |l, cx| {
@@ -903,8 +904,10 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
     draw(vcx);
     vcx.update(|window, cx| {
         c.update(cx, |c, cx| {
-            // The agent again (the draft before ran a terminal).
+            // An agent in a terminal (the draft before ran a plain one;
+            // Claude would be a chat).
             c.pick("local", &repo_id, window, cx);
+            c.set_agent(StepKind::Codex, cx);
             c.prompt_input()
                 .update(cx, |p, cx| p.set_value("Describe the image", window, cx));
             c.attach_files(vec![image.display().to_string()], cx);
@@ -944,7 +947,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
             .clone();
         let panes = s.panes_of_worktree("local", &w);
         assert_eq!(panes.len(), 1, "one agent");
-        assert_eq!(panes[0].agent.as_deref(), Some("claude"));
+        assert_eq!(panes[0].agent.as_deref(), Some("codex"));
     });
 
     // Hidden while it is prepared: the thread is made, and the user stays

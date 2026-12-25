@@ -673,6 +673,22 @@ impl NewThreadView {
         }
     }
 
+    /// The checkout whose past conversations "Resume" lists: the one the
+    /// thread would run in, else the original one. None when its Claude
+    /// wouldn't be a chat.
+    pub fn resume_target(&self, cx: &App) -> Option<WorktreeRef> {
+        let store = self.state.store.read(cx);
+        if self.ask || !store.starts_chat(&self.host_id, step_agent(self.agent), cx) {
+            return None;
+        }
+        Some(WorktreeRef {
+            host_id: self.host_id.clone(),
+            worktree: self
+                .target_worktree(cx)
+                .or_else(|| project_home(store, &self.host_id, &self.repo))?,
+        })
+    }
+
     /// Another Task working in the target checkout: (where, its title).
     pub fn shared_checkout(&self, cx: &App) -> Option<(String, String)> {
         // An Ask changes nothing; a folder has no worktree to go to instead.
@@ -1251,6 +1267,7 @@ impl NewThreadView {
             base: (new && !base.is_empty()).then_some(base),
             steps: steps.clone(),
             prompt: prompt.clone(),
+            files: Vec::new(),
             setup,
             auto_branch: auto,
             reuse: self.target_worktree(cx),
@@ -1490,8 +1507,8 @@ impl NewThreadView {
         }
     }
 
-    /// Uploads the attachments to the host, then ends the task with their
-    /// paths there and launches; a failure stops before the worktree.
+    /// Uploads the attachments to the host, then launches with their paths
+    /// there; a failure stops before the worktree.
     fn upload(
         &mut self,
         host_id: &str,
@@ -1506,8 +1523,7 @@ impl NewThreadView {
             let _ = this.update_in(cx, |this, window, cx| match r {
                 Ok(paths) => {
                     if let Some(p) = this.provision.as_mut() {
-                        p.prompt = attachments::prompt_with(&p.prompt, &paths);
-                        p.params.prompt = p.prompt.clone();
+                        p.params.files = paths.clone();
                         p.uploaded = Some(paths);
                     }
                     this.set_row(RowKey::Attachments, StageState::Done(None));
@@ -1588,7 +1604,8 @@ impl NewThreadView {
         self.set_row(step, StageState::Running);
         let worktree = params.reuse.clone().unwrap_or_default();
         let task = self.state.store.update(cx, |s, cx| {
-            s.start_ask(&params.host_id, &worktree, kind, &params.prompt, cx)
+            let files = params.files.clone();
+            s.start_ask(&params.host_id, &worktree, kind, &params.prompt, files, cx)
         });
         cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
@@ -1676,10 +1693,10 @@ impl NewThreadView {
                 .all_steps
                 .iter()
                 .position(|s| step_agent(s.kind).is_some());
-            p.params.prompt = if first_agent.is_some_and(|f| left.contains(&f)) {
-                p.prompt.clone()
+            (p.params.prompt, p.params.files) = if first_agent.is_some_and(|f| left.contains(&f)) {
+                (p.prompt.clone(), p.uploaded.clone().unwrap_or_default())
             } else {
-                String::new()
+                (String::new(), Vec::new())
             };
             p.params.steps = left.iter().map(|&i| p.all_steps[i].clone()).collect();
             p.step_map = left;
@@ -2674,6 +2691,19 @@ impl NewThreadView {
                         self.options_open,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_options(cx))),
+                )
+            })
+            .when_some(self.resume_target(cx), |d, target| {
+                d.child(
+                    tool("nt-resume", IconName::RotateCcwClock, "Resume", false)
+                        .tooltip(crate::views::chrome::tooltip(
+                            "Go on with one of Claude's past conversations here",
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state
+                                .layout
+                                .update(cx, |l, cx| l.set_resume_chat(Some(target.clone()), cx))
+                        })),
                 )
             })
             .child(div().flex_1())

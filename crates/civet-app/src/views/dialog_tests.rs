@@ -958,3 +958,67 @@ fn add_project_and_workspace_close_with_their_x(cx: &mut TestAppContext) {
     click(vcx, "workspace-close");
     vcx.update(|_, cx| assert!(state.floating.read(cx).request.is_none()));
 }
+
+#[gpui::test]
+fn past_conversations_are_filtered_and_resumed(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    state.store.update(cx, |s, cx| {
+        let mut p = pane(7);
+        p.info.worktree = Some(WorktreeId("a".into()));
+        (p.info.size.cols, p.info.size.rows) = (0, 0);
+        s.panes.entry("h".into()).or_default().insert(PaneId(7), p);
+        cx.notify();
+    });
+    let (root, vcx) = open_root(cx);
+    vcx.update(|_, cx| {
+        state.layout.update(cx, |l, cx| {
+            l.set_resume_chat(
+                Some(WorktreeRef {
+                    host_id: "h".into(),
+                    worktree: "a".into(),
+                }),
+                cx,
+            )
+        })
+    });
+    draw(vcx);
+    let dialog = vcx.update(|_, cx| {
+        root.read(cx)
+            .dialogs()
+            .read(cx)
+            .resume_chat()
+            .cloned()
+            .unwrap()
+    });
+    let session = |id: &str, title: &str, pane| civet_proto::ChatSession {
+        id: id.into(),
+        title: title.into(),
+        updated_ms: 1,
+        pane,
+    };
+    dialog.update(vcx, |d, cx| {
+        d.loaded(
+            Ok(vec![
+                session("s1", "Fix the login", None),
+                session("s2", "Write the docs", Some(PaneId(7))),
+            ]),
+            cx,
+        )
+    });
+    draw(vcx);
+    assert!(vcx.debug_bounds(sel("resume-1")).is_some());
+    vcx.simulate_input("docs");
+    draw(vcx);
+    assert_eq!(dialog.read_with(vcx, |d, cx| d.shown(cx).len()), 1);
+    // A thread has it already: that one shows, and the dialog closes.
+    vcx.simulate_keystrokes("enter");
+    draw(vcx);
+    vcx.update(|_, cx| {
+        assert!(state.layout.read(cx).resume_chat.is_none());
+        assert_eq!(
+            state.store.read(cx).focused_pane(),
+            Some(("h".to_owned(), PaneId(7)))
+        );
+    });
+}

@@ -573,9 +573,29 @@ fn the_thread_menu_fits_the_thread() {
         archived: false,
         pin: None,
         kind: ThreadKind::Task,
+        chat: false,
+        resume: false,
         pr: None,
         branch: None,
     };
+    // A chat: Ask or Task is what it was started as, and its host has past
+    // conversations to resume.
+    let chat = ThreadMenuCtx {
+        chat: true,
+        resume: true,
+        ..main.clone()
+    };
+    assert_eq!(
+        labels(&thread_menu(&chat))[4..],
+        [
+            "---",
+            "Archive thread",
+            "---",
+            "Resume a conversation…",
+            "---",
+            "Delete thread"
+        ]
+    );
     // The main checkout: no branch to copy, no worktree to remove.
     assert_eq!(
         labels(&thread_menu(&main)),

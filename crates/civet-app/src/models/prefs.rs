@@ -235,6 +235,9 @@ pub struct PrefValues {
     /// Threads the user renamed: their names, by thread key.
     #[serde(default)]
     pub thread_titles: BTreeMap<String, String>,
+    /// What is typed but not sent in a chat, by thread key.
+    #[serde(default)]
+    pub chat_drafts: BTreeMap<String, String>,
     /// What Run starts for a project's threads, by `wtKey(host, repo)`
     /// (`models::servers`).
     #[serde(default)]
@@ -309,6 +312,7 @@ impl Default for PrefValues {
             pinned_threads: Vec::new(),
             archived_threads: BTreeMap::new(),
             thread_titles: BTreeMap::new(),
+            chat_drafts: BTreeMap::new(),
             servers: BTreeMap::new(),
             live_servers: None,
             server_leftovers: Vec::new(),
@@ -412,17 +416,20 @@ impl PrefValues {
             + self.thread_activity.len()
             + self.pinned_threads.len()
             + self.archived_threads.len()
-            + self.thread_titles.len();
+            + self.thread_titles.len()
+            + self.chat_drafts.len();
         self.thread_kinds.retain(|k, _| !stale(k));
         self.thread_activity.retain(|k, _| !stale(k));
         self.pinned_threads.retain(|k| !stale(k));
         self.archived_threads.retain(|k, _| !stale(k));
         self.thread_titles.retain(|k, _| !stale(k));
+        self.chat_drafts.retain(|k, _| !stale(k));
         let after = self.thread_kinds.len()
             + self.thread_activity.len()
             + self.pinned_threads.len()
             + self.archived_threads.len()
-            + self.thread_titles.len();
+            + self.thread_titles.len()
+            + self.chat_drafts.len();
         after != before
     }
 
@@ -440,6 +447,7 @@ impl PrefValues {
             pinned_threads: self.pinned_threads.clone(),
             archived_threads: self.archived_threads.clone(),
             thread_titles: self.thread_titles.clone(),
+            chat_drafts: self.chat_drafts.clone(),
             servers: self.servers.clone(),
             live_servers: self.live_servers.clone(),
             server_leftovers: self.server_leftovers.clone(),

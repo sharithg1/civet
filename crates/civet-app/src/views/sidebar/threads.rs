@@ -1007,6 +1007,8 @@ impl Sidebar {
             archived: f.archived.is_some(),
             pin: pin_moves,
             kind: c.kind,
+            chat: self.state.store.read(cx).is_chat(&c.host_id, c.pane),
+            resume: self.state.store.read(cx).has_chats(&c.host_id),
             pr: c.pull.clone(),
             branch: c.linked.then(|| c.branch.clone()),
         })));

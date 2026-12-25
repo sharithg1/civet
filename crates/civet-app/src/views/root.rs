@@ -195,6 +195,7 @@ impl RootView {
             || l.new_worktree.is_some()
             || l.add_project.is_some()
             || l.remove_worktree.is_some()
+            || l.resume_chat.is_some()
             || self.state.floating.read(cx).request.is_some()
             || self.cleanup.read(cx).is_open()
             || self.state.prompts.read(cx).dialog().is_some()

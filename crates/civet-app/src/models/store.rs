@@ -29,6 +29,7 @@
 //! Keys are the TS's strings: [`ws_key`] `host\0worktree`, [`wt_key`]
 //! `host\0repo` (the same keys the prefs use).
 
+mod chats;
 mod events;
 mod hosts;
 mod sync;

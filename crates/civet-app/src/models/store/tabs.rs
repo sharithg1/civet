@@ -804,10 +804,7 @@ impl Store {
         let host = host_id.to_owned();
         let req = ConfirmRequest {
             title: "Stop running agent?".into(),
-            body: format!(
-                "{} is still working. Closing sends SIGHUP to it.",
-                titles.join(", ")
-            ),
+            body: format!("{} is still working. Closing ends it.", titles.join(", ")),
             confirm_label: "Close anyway".into(),
             on_confirm: Rc::new(move |_, cx| {
                 if let Some(store) = crate::app_state::AppState::try_store(cx) {

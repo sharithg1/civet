@@ -29,6 +29,7 @@ pub mod new_thread;
 pub mod new_worktree_dialog;
 pub mod ports_tab;
 pub mod remove_worktree_dialog;
+pub mod resume_chat_dialog;
 pub mod right_panel;
 pub mod root;
 pub mod servers;
