@@ -693,11 +693,16 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
         .enable_all()
         .build()
         .unwrap();
-    let mut opts = civetd::daemon::DaemonOptions::new(&state_dir);
-    opts.bind_ip = std::net::IpAddr::from([127, 0, 0, 1]);
-    opts.port_range = 0..=0;
-    opts.shell = Some("/bin/sh".into());
-    let _daemon = rt.block_on(civetd::daemon::Daemon::start(opts)).unwrap();
+    let options = || {
+        let mut opts = civetd::daemon::DaemonOptions::new(&state_dir);
+        opts.bind_ip = std::net::IpAddr::from([127, 0, 0, 1]);
+        opts.port_range = 0..=0;
+        opts.shell = Some("/bin/sh".into());
+        opts
+    };
+    let daemon = rt
+        .block_on(civetd::daemon::Daemon::start(options()))
+        .unwrap();
     let connector = Arc::new(DirConnector {
         state_dir: state_dir.clone(),
         client_id: ClientId::generate().unwrap(),
@@ -1016,6 +1021,107 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
         assert_eq!(s.panes_of_worktree("local", &here).len(), 2);
         assert_eq!(s.focused_pane(), front);
     });
+
+    // Claude gets a chat: the task is its first message, an approval is
+    // given in it, and it is there after the daemon restarted.
+    let claude = tmp.path().join("claude");
+    std::fs::write(
+        &claude,
+        include_str!("../../../civet-session/tests/fixtures/fake-claude.sh"),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    vcx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| v.agent_command = claude.display().to_string())
+        });
+    });
+    click(vcx, "threads-new");
+    vcx.update(|window, cx| {
+        c.update(cx, |c, cx| {
+            c.pick("local", &repo_id, window, cx);
+            c.set_agent(StepKind::Agent, cx);
+            c.prompt_input()
+                .update(cx, |p, cx| p.set_value("write it, please", window, cx));
+        })
+    });
+    draw(vcx);
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
+    wait_for(vcx, "the chat's thread", |cx| {
+        cx.update(|_, cx| {
+            let l = state.layout.read(cx);
+            l.new_thread.is_none() && l.pending_thread.is_none()
+        })
+    });
+    let (_, pane) = vcx
+        .update(|_, cx| state.store.read(cx).focused_pane())
+        .expect("it is in front");
+    let status = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            state
+                .store
+                .read(cx)
+                .pane("local", pane)
+                .unwrap()
+                .info
+                .status
+        })
+    };
+    let text = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            let w = root.read(cx).workspace().read(cx);
+            let v = w.chat_view("local", pane).expect("a chat");
+            v.read(cx).conversation_text(cx)
+        })
+    };
+    vcx.update(|_, cx| assert!(state.store.read(cx).is_chat("local", pane)));
+    wait_for(vcx, "the approval", |vcx| {
+        draw(vcx);
+        drawn(vcx, "chat-allow")
+    });
+    assert_eq!(status(vcx), AgentStatus::NeedsInput);
+    // Not in its first moment, so that a key meant for the text can't.
+    std::thread::sleep(Duration::from_millis(600));
+    click(vcx, "chat-allow");
+    wait_for(vcx, "its answer", |vcx| text(vcx).contains("went ahead"));
+    wait_for(vcx, "the end", |vcx| {
+        draw(vcx);
+        status(vcx) != AgentStatus::NeedsInput && !drawn(vcx, "chat-ask")
+    });
+    assert!(text(vcx).contains("write it, please"));
+
+    // The daemon ends and starts again.
+    rt.block_on(daemon.shutdown("test"));
+    wait_for(vcx, "the host to be lost", |cx| {
+        cx.update(|_, cx| !state.store.read(cx).is_connected("local"))
+    });
+    let daemon = rt
+        .block_on(civetd::daemon::Daemon::start(options()))
+        .unwrap();
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.reconnect_host("local", cx))
+            .detach()
+    });
+    wait_for(vcx, "the host again", |cx| {
+        cx.update(|_, cx| {
+            let s = state.store.read(cx);
+            s.is_connected("local") && s.is_chat("local", pane)
+        })
+    });
+    draw(vcx);
+    assert!(text(vcx).contains("went ahead"));
+    vcx.update(|window, cx| {
+        let v = root.read(cx).workspace().read(cx);
+        let v = v.chat_view("local", pane).expect("the same chat").clone();
+        v.update(cx, |v, cx| v.set_draft("and hi", window, cx));
+    });
+    draw(vcx);
+    click(vcx, "chat-send");
+    wait_for(vcx, "it to go on", |vcx| text(vcx).contains("Hello"));
+    drop(daemon);
     drop(rt);
 }
 
