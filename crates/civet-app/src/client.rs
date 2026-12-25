@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use civet_client::batch::RecordSink;
 use civet_client::connect::SshConnector;
+use civet_client::error::CmdError;
 use civet_client::events::{
     AgentAttentionEvent, BootstrapProgressEvent, ClipboardWrite, DaemonEventPayload, ForwardsEvent,
     HostStateEvent, PortsEvent, UiEvents,
@@ -22,6 +23,7 @@ use civet_client::hosts::{Connector, HostManager, ManagerConfig};
 use civet_proto::PaneId;
 use futures::channel::mpsc;
 
+use crate::logic::attachments::{Attachment, AttachmentSource};
 use crate::terminal::io::{ClientPane, PaneIo};
 
 /// What the client core reports, on the GPUI thread.
@@ -173,6 +175,46 @@ impl Client {
                 ))
             })
         }
+    }
+
+    /// Makes `files` readable on `host` and returns their paths there, in
+    /// order: a file on This Mac is used where it is, others (and pasted
+    /// data) are uploaded. The first failure ends it, naming its file.
+    pub fn upload_attachments(
+        &self,
+        host: &str,
+        files: Vec<Attachment>,
+    ) -> impl std::future::Future<Output = Result<Vec<String>, CmdError>> + 'static + use<> {
+        let host = host.to_owned();
+        self.call(move |h| async move {
+            let mut out = Vec::with_capacity(files.len());
+            for f in files {
+                let sent = match f.source {
+                    AttachmentSource::Local(path) => h
+                        .prepare_file_drop(&host, vec![path.clone()])
+                        .await
+                        .and_then(|dropped| match dropped.into_iter().next() {
+                            Some(d) if d.path.is_some() => Ok(d.path.unwrap_or_default()),
+                            d => Err(CmdError::new(
+                                "io",
+                                d.and_then(|d| d.error)
+                                    .unwrap_or_else(|| format!("could not read {path}")),
+                            )),
+                        }),
+                    AttachmentSource::Bytes(data) => {
+                        h.upload_file(&host, f.name.clone(), data.to_vec()).await
+                    }
+                };
+                match sent {
+                    Ok(path) => out.push(path),
+                    Err(e) if e.message.starts_with(&f.name) => return Err(e),
+                    Err(e) => {
+                        return Err(CmdError::new(e.code, format!("{}: {}", f.name, e.message)));
+                    }
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// Attach `pane` on `host`: the returned receiver gets its channel

@@ -12,6 +12,7 @@ pub mod axis_lock;
 pub mod branch_tab;
 pub mod browser;
 pub mod changes_tab;
+pub mod chat;
 pub mod chrome;
 pub mod cleanup_worktrees_dialog;
 pub mod confirm;
