@@ -14,18 +14,48 @@
 //!   ([`ChatEvent::DraftChanged`] says when);
 //! - `cx.subscribe_in(&view, window, …)` for [`ChatEvent`].
 
+mod asks;
+mod composer;
+mod markdown;
+mod parts;
+mod tools;
+mod transcript;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 use civet_client::error::CmdError;
-use civet_proto::{ChatBody, ChatInput, PaneId, PaneInfo, QueuedPrompt};
+use civet_proto::{PaneId, PaneInfo, QueuedPrompt};
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Window, div, px,
+    App, Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FollowMode,
+    KeyDownEvent, ListAlignment, ListState, MouseButton, Pixels, Subscription, Task, Window,
+    canvas, div, px,
 };
-use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::input::{
+    Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, TextareaState,
+};
 
-use crate::models::chat::{Chat, ChatApi};
-use crate::theme::ActivePalette as _;
+use self::asks::AskState;
+use self::composer::{Completions, Files, Sending, Strip};
+use self::markdown::{FenceHighlighter, TextKey, TextSlot, fence_highlighter};
+use self::parts::COLUMN;
+use self::tools::Codes;
+use crate::actions::Dismiss;
+use crate::logic::attachments::Attachment;
+use crate::logic::chat::Row;
+use crate::models::chat::{Chat, ChatApi, ChatUpdate};
+use crate::terminal::options::UNFOCUSED_PANE_OPACITY;
+use crate::terminal::pane::{pane_dot, pane_title};
+use crate::theme::{ActivePalette as _, MONO_FONT, Palette, text};
+use crate::views::chrome::status_dot;
+
+/// Laid out above and below what shows.
+const OVERDRAW: f32 = 400.;
 
 /// What a chat asks of its owner.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +95,41 @@ pub struct ChatView {
     multi_pane: bool,
     queued: Vec<QueuedPrompt>,
     input: Entity<TextareaState>,
+    placeholder: &'static str,
+
+    /// The pane's width, as last laid out.
+    width: Pixels,
+
+    // The transcript.
+    list: ListState,
+    rows: Vec<Row>,
+    /// Items and runs of quiet calls the user opened.
+    open: HashSet<u64>,
+    open_groups: HashSet<u64>,
+    /// Where each text is cut into rows.
+    cuts: HashMap<u64, Vec<usize>>,
+    codes: Codes,
+    texts: HashMap<TextKey, TextSlot>,
+    fences: FenceHighlighter,
+    /// Counts draws, to tell which texts are on screen.
+    frame: u64,
+    /// Redraws the time the turn has taken.
+    tick: Option<Task<()>>,
+
+    // What waits for the user.
+    ask: Option<AskState>,
+    /// Asks answered that the state still lists.
+    answered: HashSet<String>,
+
+    // The composer.
+    sending: Vec<Sending>,
+    attachments: Vec<Attachment>,
+    next_id: u64,
+    completions: Option<Completions>,
+    /// Where the word is whose completions were closed.
+    dismissed: Option<usize>,
+    files: Files,
+    strip: Option<Strip>,
     _subs: Vec<Subscription>,
 }
 
@@ -96,17 +161,26 @@ impl ChatView {
         });
         let subs = vec![
             cx.observe(&chat, |_, _, cx| cx.notify()),
-            cx.subscribe_in(
-                &input,
-                window,
-                |this, _, e: &InputEvent, window, cx| match e {
-                    InputEvent::Change => cx.emit(ChatEvent::DraftChanged),
-                    InputEvent::Focus => cx.emit(ChatEvent::Focus),
-                    InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                    _ => {}
-                },
-            ),
+            cx.subscribe_in(&chat, window, |this, _, e: &ChatUpdate, window, cx| {
+                this.on_update(e, window, cx)
+            }),
+            cx.subscribe_in(&input, window, |this, _, e: &InputEvent, window, cx| {
+                this.on_input(e, window, cx)
+            }),
+            cx.observe_global::<Palette>(|this, cx| this.recolour(cx)),
         ];
+        let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW));
+        list.set_follow_mode(FollowMode::Tail);
+        list.set_scroll_handler({
+            let this = cx.entity().downgrade();
+            // Whether "Jump to latest" shows.
+            move |_, _, cx| {
+                let this = this.clone();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                });
+            }
+        });
         Self {
             chat,
             info,
@@ -114,6 +188,27 @@ impl ChatView {
             multi_pane: false,
             queued: Vec::new(),
             input,
+            placeholder: "",
+            width: px(0.),
+            list,
+            rows: Vec::new(),
+            open: HashSet::new(),
+            open_groups: HashSet::new(),
+            cuts: HashMap::new(),
+            codes: Codes::new(),
+            texts: HashMap::new(),
+            fences: fence_highlighter(cx.palette()),
+            frame: 0,
+            tick: None,
+            ask: None,
+            answered: HashSet::new(),
+            sending: Vec::new(),
+            attachments: Vec::new(),
+            next_id: 0,
+            completions: None,
+            dismissed: None,
+            files: Files::default(),
+            strip: None,
             _subs: subs,
         }
     }
@@ -155,35 +250,101 @@ impl ChatView {
 
     /// Replaces the unsent text (no [`ChatEvent::DraftChanged`]).
     pub fn set_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.input
-            .update(cx, |i, cx| i.set_value(text.to_owned(), window, cx));
+        self.put_text(text, window, cx);
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.draft(cx);
-        if text.trim().is_empty() {
+    /// Attaches files of this Mac to the message being written.
+    pub fn attach_files(&mut self, paths: &[String], cx: &mut Context<Self>) {
+        self.attach(paths, cx);
+    }
+
+    /// Types `text` at the cursor, as the user would.
+    pub fn type_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |i, cx| i.insert(text.to_owned(), window, cx));
+    }
+
+    fn on_update(&mut self, e: &ChatUpdate, window: &mut Window, cx: &mut Context<Self>) {
+        match e {
+            ChatUpdate::Items(applied) => self.items_changed(applied, cx),
+            ChatUpdate::Older => self.sync_rows(cx),
+            ChatUpdate::State => {
+                self.sync_ask(window, cx);
+                self.sync_rows(cx);
+                self.sync_tick(cx);
+                self.update_completions(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Redraws once a second while a turn runs.
+    fn sync_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.chat.read(cx).working() {
+            self.tick = None;
+        } else if self.tick.is_none() {
+            self.tick = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        return;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn recolour(&mut self, cx: &mut Context<Self>) {
+        self.fences = fence_highlighter(cx.palette());
+        for c in self.codes.values_mut() {
+            c.recolour();
+        }
+        if let Some(a) = &mut self.ask {
+            a.recolour();
+        }
+        cx.notify();
+    }
+
+    fn on_input(&mut self, e: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match e {
+            InputEvent::Change => {
+                self.update_completions(cx);
+                cx.emit(ChatEvent::DraftChanged);
+                cx.notify();
+            }
+            InputEvent::Focus => cx.emit(ChatEvent::Focus),
+            InputEvent::PressEnter { shift: true, .. } => {}
+            InputEvent::PressEnter {
+                secondary: true, ..
+            } => self.confirm(window, cx),
+            InputEvent::PressEnter { .. } => self.submit(window, cx),
+            InputEvent::Blur => {
+                self.completions = None;
+                cx.notify();
+            }
+        }
+    }
+
+    /// ⌘↩: allows what the agent asks; without one, queues the message while
+    /// it works and sends it otherwise.
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.key_allow(window, cx) {
             return;
         }
-        let send = {
-            let c = self.chat.read(cx);
-            let input = ChatInput {
-                text: text.clone(),
-                files: Vec::new(),
-            };
-            c.api().send(c.host(), c.pane(), input)
-        };
-        self.set_draft("", window, cx);
-        cx.emit(ChatEvent::DraftChanged);
-        cx.emit(ChatEvent::Submitted);
-        cx.spawn_in(window, async move |this, cx| {
-            if let Err(e) = send.await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.set_draft(&text, window, cx);
-                    cx.emit(ChatEvent::Error("Could not send".into(), e));
-                });
-            }
-        })
-        .detach();
+        if self.chat.read(cx).working() {
+            self.queue(window, cx);
+        } else {
+            self.submit(window, cx);
+        }
+    }
+
+    /// Esc: what is open closes, then the ask is refused, then the turn
+    /// stops.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let used = self.close_completions(cx) || self.key_deny(window, cx) || self.interrupt(cx);
+        if !used {
+            cx.propagate();
+        }
     }
 }
 
@@ -194,30 +355,153 @@ impl Focusable for ChatView {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.frame += 1;
+        self.trim_texts();
         let p = cx.palette().clone();
-        let items = self.chat.read(cx).transcript().items().map(|i| {
-            div().child(match &i.body {
-                ChatBody::User { input, .. } => input.text.clone(),
-                ChatBody::Text { text, .. } => text.clone(),
-                b => format!("{b:?}"),
-            })
-        });
-        div()
-            .size_full()
+        let ring = p.ring;
+        let pad = px(self.pad() - 8.);
+        let column = |d: Div| {
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px(pad)
+                .child(d.w_full().min_w_0().max_w(px(COLUMN + 16.)))
+        };
+        let bottom = div()
+            .flex_none()
             .flex()
             .flex_col()
+            .gap(px(8.))
+            .pb(px(12.))
+            .children(self.render_strips(cx).map(column))
+            .children(self.render_ask(window, cx).map(column))
+            .child(column(self.render_composer(window, cx)));
+        div()
+            .id("chat-pane")
+            .key_context("ChatPane")
+            .group("pane")
+            .relative()
+            .size_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
             .bg(p.background)
             .text_color(p.body)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if !this.focused {
+                        cx.emit(ChatEvent::Focus);
+                    }
+                }),
+            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.attach_dropped(paths, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                if this.step_completion(true, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                let composing = this.input.focus_handle(cx).is_focused(window);
+                if composing && (this.step_completion(false, cx) || this.recall(window, cx)) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, e: &Enter, window, cx| {
+                if !e.secondary && !e.shift && this.take_completion(None, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if this.take_completion(None, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            // A field that submits passes ↩ on, and one nobody takes is
+            // typed: a line break in what is left there.
+            .on_action(|_: &Enter, _, _| {})
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.escape(window, cx)))
+            // ⌘↩ with the keyboard outside the fields.
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "enter"
+                    && e.keystroke.modifiers.platform
+                    && this.key_allow(window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .when(self.multi_pane, |d| {
+                let dot = pane_dot(&self.info, self.chat.read(cx).connected());
+                d.child(
+                    div()
+                        .h(px(22.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(12.))
+                        .font_family(MONO_FONT)
+                        .text_size(text::XXS)
+                        .text_color(p.faint)
+                        .child(status_dot(dot, 6., cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .when(self.focused, |d| d.text_color(p.quiet))
+                                .child(pane_title(Some(&self.info), self.info.id)),
+                        ),
+                )
+            })
             .child(
                 div()
-                    .id("chat-list")
                     .flex_1()
                     .min_h_0()
-                    .p(px(16.))
-                    .overflow_y_scroll()
-                    .children(items),
+                    .flex()
+                    .flex_col()
+                    .when(self.multi_pane && !self.focused, |d| {
+                        d.opacity(UNFOCUSED_PANE_OPACITY)
+                    })
+                    .child(self.render_transcript(cx))
+                    .child(bottom),
             )
-            .child(div().p(px(12.)).child(Textarea::new(&self.input)))
+            .child({
+                let this = cx.entity().downgrade();
+                let laid_out = self.width;
+                canvas(
+                    move |bounds, _, cx| {
+                        let width = bounds.size.width;
+                        if width != laid_out {
+                            cx.defer(move |cx| {
+                                let _ = this.update(cx, |v, cx| {
+                                    v.width = width;
+                                    cx.notify();
+                                });
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full()
+            })
+            // Files dragged over the pane.
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .border_2()
+                    .border_color(gpui::transparent_black())
+                    .group_drag_over::<ExternalPaths>("pane", move |s| {
+                        s.border_color(ring).bg(ring.opacity(0.08))
+                    }),
+            )
     }
 }
