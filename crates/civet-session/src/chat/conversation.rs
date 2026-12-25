@@ -99,6 +99,8 @@ pub(crate) struct Conversation {
     asks: Vec<Ask>,
     blocks: Vec<OpenBlock>,
     tools: HashMap<String, OpenTool>,
+    /// Calls whose subagent runs in the background.
+    launched: HashMap<String, OpenTool>,
     /// Calls the user (or a read-only chat) refused.
     refused: HashSet<String>,
     /// Messages the agent has not taken yet: (uuid, item).
@@ -141,6 +143,7 @@ impl Conversation {
             asks: Vec::new(),
             blocks: Vec::new(),
             tools: HashMap::new(),
+            launched: HashMap::new(),
             refused: HashSet::new(),
             waiting: Vec::new(),
             mode_after: None,
@@ -357,7 +360,25 @@ impl Conversation {
                 }
             }
             Event::UnknownRequest(id) => return vec![Effect::Send(claude::refuse_request(&id))],
-            Event::Background(tasks) => self.log.update_state(|s| s.background = tasks),
+            Event::TaskEnded { call, failed } => {
+                if let Some(open) = self.launched.remove(&call) {
+                    let state = if failed {
+                        ChatToolState::Failed
+                    } else {
+                        ChatToolState::Done
+                    };
+                    self.launch_ended(now, open, state);
+                }
+            }
+            Event::Background(tasks) => {
+                if tasks.is_empty() {
+                    // Any whose end was not told.
+                    for (_, open) in std::mem::take(&mut self.launched) {
+                        self.launch_ended(now, open, ChatToolState::Done);
+                    }
+                }
+                self.log.update_state(|s| s.background = tasks);
+            }
             Event::Limits { limits, warning } => {
                 self.log.update_state(|s| s.limits = limits);
                 if self.warned != warning {
@@ -809,6 +830,15 @@ impl Conversation {
         ChatToolDetail::Todos(list)
     }
 
+    fn launch_ended(&mut self, now: u64, open: OpenTool, state: ChatToolState) {
+        self.log.update(open.item, |b| {
+            if let ChatBody::Tool(t) = b {
+                t.state = state;
+                t.duration_ms = Some(now.saturating_sub(open.since_ms));
+            }
+        });
+    }
+
     fn tool_result(&mut self, now: u64, r: ToolResult) -> Vec<Effect> {
         let mut out = Vec::new();
         if let Some(i) = self
@@ -840,6 +870,10 @@ impl Conversation {
         let Some(open) = self.tools.remove(&r.call) else {
             return out;
         };
+        if r.launched && !r.failed {
+            self.launched.insert(r.call, open);
+            return out;
+        }
         let state = match (r.failed, self.interrupted_ms().is_some()) {
             _ if refused || r.denied => ChatToolState::Denied,
             (true, true) => ChatToolState::Interrupted,
@@ -1061,6 +1095,9 @@ impl Conversation {
             s.background.clear();
             s.activity = None;
         });
+        for (_, open) in std::mem::take(&mut self.launched) {
+            self.launch_ended(now, open, ChatToolState::Interrupted);
+        }
         self.loops = false;
         self.warned = None;
         if self.turn.as_ref().is_some_and(|t| !t.confirmed) {

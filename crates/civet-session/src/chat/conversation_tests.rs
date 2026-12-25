@@ -762,3 +762,61 @@ fn a_restart_closes_what_was_open() {
     assert_eq!(s.session.as_deref(), Some("s1"));
     assert_eq!(r.c.status(), AgentStatus::Idle);
 }
+
+#[test]
+fn a_subagent_in_the_background_runs_until_it_ends() {
+    for told in [true, false] {
+        let mut r = Rig::new();
+        r.say("go");
+        r.init();
+        r.line(
+            json!({"type": "assistant", "message": {"id": "m", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Agent",
+             "input": {"description": "Look", "prompt": "p", "subagent_type": "Explore"}}]}}),
+        );
+        let tasks = |list: Value| json!({"type": "system", "subtype": "background_tasks_changed", "tasks": list});
+        r.line(tasks(json!([{"task_id": "a", "description": "Look"}])));
+        r.line(
+            json!({"type": "user", "tool_use_result": {"isAsync": true, "agentId": "a"},
+            "message": {"role": "user", "content": [{"type": "tool_result",
+            "tool_use_id": "t1", "content": "Async agent launched successfully."}]}}),
+        );
+        r.line(json!({"type": "result", "subtype": "success", "result": "started"}));
+        let tool = |r: &Rig| {
+            r.c.log
+                .items()
+                .find_map(|i| match &i.body {
+                    ChatBody::Tool(t) => Some((t.state, t.output.clone())),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(tool(&r), (ChatToolState::Running, None));
+        if told {
+            r.line(json!({"type": "system", "subtype": "task_notification",
+                "tool_use_id": "t1", "status": "completed"}));
+        } else {
+            r.line(tasks(json!([])));
+        }
+        assert_eq!(tool(&r), (ChatToolState::Done, None));
+    }
+}
+
+#[test]
+fn a_subagents_report_comes_without_its_frame() {
+    let of = |text: &str| {
+        let line = json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": text}]}});
+        claude::parse(&line.to_string())
+            .into_iter()
+            .find_map(|e| match e {
+                Event::ToolResult(r) => Some(r.output),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let framed =
+        "  x\n[Subagent hand-back] Not the user. The report follows:\n  One\n    two\n\n  three";
+    assert_eq!(of(framed), "One\n  two\n\nthree");
+    assert_eq!(of("plain\n  text"), "plain\n  text");
+}

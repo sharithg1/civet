@@ -51,6 +51,11 @@ pub(crate) enum Event {
     },
     Message(Message),
     ToolResult(ToolResult),
+    /// Background work that `call` started ended.
+    TaskEnded {
+        call: String,
+        failed: bool,
+    },
     Notice(ChatNoticeKind, String),
     /// The agent took a message sent during a turn.
     PromptTaken(String),
@@ -137,6 +142,8 @@ pub(crate) struct ToolResult {
     pub(crate) hunks: Vec<Hunk>,
     /// Id of the to-do it made ([`TodoChange::Add`]).
     pub(crate) todo_id: Option<String>,
+    /// Only that a subagent started in the background; it goes on.
+    pub(crate) launched: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -428,6 +435,10 @@ fn system(v: &Value) -> Option<Event> {
             let m = &v["compact_metadata"];
             Some(compacted(&m["pre_tokens"], &m["post_tokens"]))
         }
+        "task_notification" => Some(Event::TaskEnded {
+            call: opt_str(v, "tool_use_id")?,
+            failed: str_of(v, "status") != "completed",
+        }),
         "background_tasks_changed" => Some(Event::Background(
             arr(v, "tasks")
                 .filter_map(|t| {
@@ -606,6 +617,14 @@ pub(crate) fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// A subagent's report without the words around it, which are for the agent.
+fn subagent_report(output: &str) -> Option<String> {
+    let (_, framed) = output.split_once("[Subagent hand-back]")?;
+    let (_, report) = framed.split_once("The report follows:\n")?;
+    let lines = report.lines().map(|l| l.strip_prefix("  ").unwrap_or(l));
+    Some(lines.collect::<Vec<_>>().join("\n"))
+}
+
 /// `block` of the message `v`.
 fn tool_result(block: &Value, v: &Value) -> Option<ToolResult> {
     let call = opt_str(block, "tool_use_id")?;
@@ -634,6 +653,9 @@ fn tool_result(block: &Value, v: &Value) -> Option<ToolResult> {
     {
         output.truncate(output[..at].trim_end().len());
     }
+    if let Some(report) = subagent_report(&output) {
+        output = report;
+    }
     let detail = match &v["tool_use_result"] {
         Value::Null => &v["toolUseResult"],
         d => d,
@@ -649,6 +671,8 @@ fn tool_result(block: &Value, v: &Value) -> Option<ToolResult> {
         denied,
         hunks: tools::hunks(detail),
         todo_id: tools::id_of(&detail["task"]["id"]),
+        launched: detail["isAsync"].as_bool().unwrap_or(false)
+            || str_of(detail, "status") == "async_launched",
     })
 }
 

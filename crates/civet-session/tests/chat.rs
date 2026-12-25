@@ -136,7 +136,9 @@ impl Reader {
                 },
                 ChatChange::Append { id, at, text } => {
                     let item = self.items.iter_mut().find(|i| i.id == id).unwrap();
-                    let ChatBody::Text { text: t, .. } = &mut item.body else {
+                    let (ChatBody::Text { text: t, .. } | ChatBody::Thinking { text: t, .. }) =
+                        &mut item.body
+                    else {
                         panic!("append to {item:?}")
                     };
                     assert_eq!(t.len() as u64, at);
@@ -804,7 +806,12 @@ async fn a_session_goes_to_a_terminal_and_back() {
 #[ignore = "runs the real claude"]
 async fn live_claude() {
     let claude = std::env::var("CIVET_LIVE_CLAUDE").expect("CIVET_LIVE_CLAUDE");
-    let f = fixture_with(|c| c.claude_projects = None);
+    let f =
+        fixture_with(|c| c.claude_projects = SessionConfig::new(PathBuf::new()).claude_projects);
+    // Inside the checkout: `claude` in a terminal asks whether to trust a
+    // folder it does not know, and this must not answer that.
+    let target = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target");
+    let work = tempfile::tempdir_in(std::fs::canonicalize(target).unwrap()).unwrap();
     let mut req = f.req(Some(
         "Do exactly this, nothing else: 1) Write a.txt containing hi with the Write tool. \
          2) Start one Explore subagent (foreground) whose whole task is: run no more than one \
@@ -813,6 +820,7 @@ async fn live_claude() {
     ));
     req.command = CommandSpec::new(claude, ["--model", "haiku"]);
     req.env.clear();
+    req.worktree = Some(WorktreeId(work.path().to_string_lossy().into_owned()));
     let pane = f.mgr.start_chat(req).await.unwrap().id;
     let mut r = Reader::default();
     let mut answered = 0;
@@ -834,8 +842,31 @@ async fn live_claude() {
     }
     println!("{:#?}\n{:#?}", r.items, r.state);
     assert!(answered > 0, "it asked");
-    assert!(f.root.join("work/a.txt").exists());
+    assert!(work.path().join("a.txt").exists());
+}
 
+/// As [`live_claude`]: on in the agent's own terminal, and back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real claude"]
+async fn live_claude_in_a_terminal_and_back() {
+    let claude = std::env::var("CIVET_LIVE_CLAUDE").expect("CIVET_LIVE_CLAUDE");
+    let f =
+        fixture_with(|c| c.claude_projects = SessionConfig::new(PathBuf::new()).claude_projects);
+    let target = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target");
+    let work = tempfile::tempdir_in(std::fs::canonicalize(target).unwrap()).unwrap();
+    let mut req = f.req(Some("Reply with just: ok"));
+    req.command = CommandSpec::new(claude, ["--model", "haiku"]);
+    req.env.clear();
+    req.worktree = Some(WorktreeId(work.path().to_string_lossy().into_owned()));
+    let pane = f.mgr.start_chat(req).await.unwrap().id;
+    let mut r = Reader::default();
+    r.until(&f.mgr, pane, |r| r.ended()).await;
+    let turns = |r: &Reader| {
+        r.items
+            .iter()
+            .filter(|i| matches!(i.body, ChatBody::TurnEnd { .. }))
+            .count()
+    };
     // On in the agent's own terminal, and back.
     let term = f
         .mgr
@@ -852,13 +883,12 @@ async fn live_claude() {
         .unwrap();
     assert!(f.mgr.send_chat(pane, said("no")).await.is_err());
     tokio::time::sleep(Duration::from_secs(5)).await;
-    // "Do you trust the files in this folder?"
-    f.mgr.send_prompt(term.id, "1").unwrap();
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    println!("{:#?}", f.mgr.screen_text(term.id));
     f.mgr
         .send_prompt(term.id, "Reply with just: ZEBRA")
         .unwrap();
     tokio::time::sleep(Duration::from_secs(10)).await;
+    println!("{:#?}", f.mgr.screen_text(term.id));
     f.mgr.kill_pane(term.id, KillSignal::Hangup).unwrap();
     let end = Instant::now() + Duration::from_secs(20);
     loop {
