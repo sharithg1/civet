@@ -1022,3 +1022,78 @@ fn past_conversations_are_filtered_and_resumed(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+fn a_chat_mounts_in_its_tab_and_keeps_its_draft(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    let chat = |id, wt: &str| {
+        let mut p = pane(id);
+        p.info.worktree = Some(WorktreeId(wt.into()));
+        p.info.agent = Some("claude".into());
+        (p.info.size.cols, p.info.size.rows) = (0, 0);
+        p
+    };
+    state.store.update(cx, |s, cx| {
+        let m = s.panes.get_mut("h").unwrap();
+        m.insert(PaneId(7), chat(7, "main"));
+        for id in 20..30 {
+            let wt = format!("w{id}");
+            s.worktrees
+                .get_mut(&wt_key("h", "r"))
+                .unwrap()
+                .push(crate::models::store::tests::wt(&wt, "r", false));
+            let m = s.panes.get_mut("h").unwrap();
+            m.insert(PaneId(id), chat(id, &wt));
+        }
+        cx.notify();
+    });
+    let (root, vcx) = open_root(cx);
+    let select = |wt: &str, vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            state
+                .store
+                .update(cx, |s, cx| s.select_worktree("h", wt, cx))
+        });
+        draw(vcx);
+    };
+    let ws = vcx.update(|_, cx| root.read(cx).workspace().clone());
+    select("main", vcx);
+    let view = ws
+        .read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).cloned())
+        .expect("mounted");
+    assert_eq!(ws.read_with(vcx, |w, _| w.pane_views().count()), 0);
+    // It has the keys.
+    vcx.simulate_input("half a thought");
+    let draft = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            let v = state.prefs.read(cx).get();
+            v.chat_drafts.values().next().cloned()
+        })
+    };
+    assert_eq!(draft(vcx).as_deref(), Some("half a thought"));
+    // Another tab and back: the same view.
+    select("w20", vcx);
+    select("main", vcx);
+    let same = ws.read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).cloned());
+    assert_eq!(same.as_ref(), Some(&view));
+    // Many others later it was dropped; the draft comes back with it.
+    for id in 20..30 {
+        select(&format!("w{id}"), vcx);
+    }
+    assert!(ws.read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).is_none()));
+    select("main", vcx);
+    ws.read_with(vcx, |w, cx| {
+        let v = w.chat_view("h", PaneId(7)).unwrap();
+        assert_eq!(v.read(cx).draft(cx), "half a thought");
+    });
+    // Its pane closed: gone, with its draft.
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.forget_pane("h", PaneId(7), cx))
+    });
+    draw(vcx);
+    assert!(ws.read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).is_none()));
+    assert_eq!(draft(vcx), None);
+}

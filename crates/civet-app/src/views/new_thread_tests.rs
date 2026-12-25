@@ -965,6 +965,8 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
         })
     });
     draw(vcx);
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_agent(StepKind::Codex, cx)));
+    draw(vcx);
     vcx.simulate_input("Do it quietly");
     let quiet = vcx.update(|_, cx| c.read(cx).branch(cx).0);
     vcx.update(|window, cx| {
@@ -995,6 +997,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
     vcx.simulate_input("Right here");
     vcx.update(|window, cx| {
         c.update(cx, |c, cx| {
+            c.set_agent(StepKind::Codex, cx);
             c.set_existing(&here, cx);
             if c.shared_checkout(cx).is_some() {
                 c.start_anyway(window, cx);

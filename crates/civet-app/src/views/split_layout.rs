@@ -8,13 +8,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{
-    AnyElement, App, Bounds, Entity, MouseButton, Pixels, Point, SharedString, canvas, div, px,
-};
+use gpui::{AnyElement, App, Bounds, MouseButton, Pixels, Point, SharedString, canvas, div, px};
 
 use crate::logic::pane_tree::{NodePath, PaneNode, Side, SplitDirection};
-use crate::terminal::TerminalPane;
 use crate::theme::ActivePalette as _;
+use crate::views::pane_view::PaneView;
 
 /// The divider's hit area (`DIVIDER_HIT_PX`).
 pub const DIVIDER_HIT_PX: f32 = 6.;
@@ -52,7 +50,7 @@ pub type OnPaneDown = Rc<dyn Fn(civet_proto::PaneId, &mut gpui::Window, &mut App
 
 /// What a split layout needs from its owner.
 pub struct SplitCtx<'a> {
-    pub panes: &'a HashMap<civet_proto::PaneId, Entity<TerminalPane>>,
+    pub panes: &'a HashMap<civet_proto::PaneId, PaneView>,
     pub bounds: SplitBounds,
     pub dragging: Option<&'a NodePath>,
     /// Pressing a divider.
@@ -86,7 +84,7 @@ pub fn split_layout(node: &PaneNode, path: NodePath, cx: &SplitCtx<'_>, app: &Ap
                     down(pane, window, app)
                 });
             if let Some(view) = cx.panes.get(&pane) {
-                el = el.child(view.clone());
+                el = el.child(view.element());
             }
             el.into_any_element()
         }
