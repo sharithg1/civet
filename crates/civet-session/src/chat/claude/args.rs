@@ -97,6 +97,24 @@ fn without(args: Vec<String>, flag: &str, value: Option<bool>) -> Vec<String> {
     out
 }
 
+/// Turns every permission check off, whatever mode is named beside it.
+const SKIP: &str = "--dangerously-skip-permissions";
+/// Only lets that be picked.
+const ALLOW_SKIP: &str = "--allow-dangerously-skip-permissions";
+
+/// The permission mode `args` name; the last one counts.
+fn named_mode<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let end = args.iter().position(|a| *a == "--").unwrap_or(args.len());
+    let args = &args[..end];
+    args.iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, a)| match a.strip_prefix("--permission-mode")? {
+            "" => args.get(i + 1).copied(),
+            rest => rest.strip_prefix('='),
+        })
+}
+
 /// Session ids go on a command line and into file names.
 pub(crate) fn is_session_id(id: &str) -> bool {
     !id.is_empty()
@@ -208,19 +226,40 @@ impl UserCommand {
         if let Some(mode) = mode {
             flag("--permission-mode", mode);
         }
+        // Another mode than bypassing has to hold: the user's flag for that
+        // would win over it.
+        let checks = |named: Option<&str>| {
+            mode.or(named)
+                .is_some_and(|m| m.trim_matches(['\'', '"']) != "bypassPermissions")
+        };
         if let Some(model) = launch.model {
             flag("--model", model);
         }
         match &self.command {
             // The last of a flag given twice counts.
-            Command::Line(l) => Command::Line(
-                std::iter::once(l.clone())
-                    .chain(add.iter().map(|a| sh_quote(a)))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
+            Command::Line(l) => {
+                let words: Vec<&str> = l.split_whitespace().collect();
+                let line = match checks(named_mode(&words)) {
+                    true => l.replace(SKIP, ALLOW_SKIP),
+                    false => l.clone(),
+                };
+                Command::Line(
+                    std::iter::once(line)
+                        .chain(add.iter().map(|a| sh_quote(a)))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )
+            }
             Command::Argv(argv) => {
                 let mut argv = argv.clone();
+                let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+                if checks(named_mode(&words)) {
+                    for a in argv.iter_mut().take_while(|a| *a != "--") {
+                        if a == SKIP {
+                            ALLOW_SKIP.clone_into(a);
+                        }
+                    }
+                }
                 if mode.is_some() {
                     argv = without(argv, "--permission-mode", Some(false));
                 }
@@ -340,6 +379,46 @@ mod tests {
         let line = |s: &str| resumed_session(&[s.to_owned()]);
         assert_eq!(line("claude '--resume' 'abc'").as_deref(), Some("abc"));
         assert_eq!(line("claude --resume --chrome"), None);
+    }
+
+    #[test]
+    fn a_mode_holds_against_the_flag_that_skips_permissions() {
+        let skip = "claude --dangerously-skip-permissions";
+        let allow = "claude --allow-dangerously-skip-permissions";
+        let in_mode = |mode| Launch {
+            mode: Some(mode),
+            ..LAUNCH
+        };
+        for mode in ["default", "acceptEdits", "plan"] {
+            assert_eq!(
+                terminal(skip, false, in_mode(mode)),
+                format!("{allow} --session-id abc-1 --permission-mode {mode}")
+            );
+            // A new chat's is in its command.
+            assert_eq!(
+                terminal(&format!("{skip} --permission-mode {mode}"), false, LAUNCH),
+                format!("{allow} --permission-mode {mode} --session-id abc-1")
+            );
+            assert_eq!(
+                terminal(&format!("A='b' {skip}"), false, in_mode(mode)),
+                format!("A='b' {allow} '--session-id' 'abc-1' '--permission-mode' '{mode}'")
+            );
+        }
+        // The last mode named counts.
+        let two = "claude --permission-mode bypassPermissions --dangerously-skip-permissions \
+                   --permission-mode=default";
+        assert!(terminal(two, false, LAUNCH).contains("--allow-dangerously"));
+        // Picked, or nothing else said: as the user has it.
+        assert_eq!(
+            terminal(skip, false, in_mode("bypassPermissions")),
+            format!("{skip} --session-id abc-1 --permission-mode bypassPermissions")
+        );
+        assert_eq!(
+            terminal(skip, false, LAUNCH),
+            format!("{skip} --session-id abc-1")
+        );
+        // It can still be picked.
+        assert!(UserCommand::new(&spec(allow), false).unwrap().bypass());
     }
 
     #[test]

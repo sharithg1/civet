@@ -31,6 +31,8 @@ pub(crate) struct FakeChat {
     /// What each file read holds, and the paths asked for.
     pub contents: RefCell<std::collections::HashMap<String, Vec<u8>>>,
     pub file_reads: RefCell<Vec<String>>,
+    /// The next upload waits for this.
+    pub hold_upload: RefCell<Option<oneshot::Receiver<()>>>,
     /// Fails the next calls that change something.
     pub fail: RefCell<Option<CmdError>>,
 }
@@ -113,7 +115,13 @@ impl ChatApi for FakeChat {
         let paths: Vec<String> = files.iter().map(|f| format!("/up/{}", f.name)).collect();
         self.uploads.borrow_mut().extend(paths.clone());
         let done = self.done();
-        Box::pin(async move { done.await.map(|()| paths) })
+        let held = self.hold_upload.borrow_mut().take();
+        Box::pin(async move {
+            if let Some(held) = held {
+                let _ = held.await;
+            }
+            done.await.map(|()| paths)
+        })
     }
 
     fn read_file(&self, _: &str, path: &str) -> ApiResult<Vec<u8>> {

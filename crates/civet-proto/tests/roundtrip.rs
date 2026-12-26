@@ -1756,6 +1756,7 @@ fn chat_messages() {
         Request::StopChat { pane },
         Request::ListChatSessions {
             worktree: WorktreeId::from("/w"),
+            env: vec![("CLAUDE_CONFIG_DIR".into(), "/c".into())],
         },
         Request::OpenChatInTerminal {
             pane,

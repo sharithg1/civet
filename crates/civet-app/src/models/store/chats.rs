@@ -143,10 +143,15 @@ impl Store {
         &self,
         host_id: &str,
         worktree: &str,
+        cx: &App,
     ) -> impl Future<Output = Result<Vec<ChatSession>, CmdError>> + 'static + use<> {
         let (h, w) = (host_id.to_owned(), WorktreeId::from(worktree));
+        // As `resume_chat` starts it: it can say where they are kept.
+        let env = self
+            .claude_command(cx)
+            .map_or_else(|_| Vec::new(), |c| c.env);
         self.client
-            .call(move |m| async move { m.list_chat_sessions(&h, w).await })
+            .call(move |m| async move { m.list_chat_sessions(&h, w, env).await })
     }
 
     /// Goes on with a past conversation: the thread that has it, else a new

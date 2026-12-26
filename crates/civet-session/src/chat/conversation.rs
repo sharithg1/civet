@@ -95,6 +95,9 @@ pub(crate) struct Conversation {
     /// The session wakes up by itself; its process must stay.
     pub(crate) loops: bool,
     status: AgentStatus,
+    /// What the status is, and why, once nothing is asked any more (a
+    /// background subagent can ask across turns); None: as the turn has it.
+    under_asks: Option<(AgentStatus, Option<String>)>,
     /// The user's command lets the agent skip permissions.
     bypass: bool,
     /// Full name of the model in use.
@@ -150,6 +153,7 @@ impl Conversation {
             name: None,
             loops: false,
             status,
+            under_asks: None,
             bypass,
             full_model: None,
             turn: None,
@@ -239,9 +243,28 @@ impl Conversation {
             ..turn
         });
         self.log.update_state(|s| s.turn_started_ms = Some(now));
+        if !self.asks.is_empty() {
+            return self
+                .rest_on(AgentStatus::Running, message)
+                .into_iter()
+                .collect();
+        }
+        self.under_asks = None;
         // Also when a self-started turn follows one: activity counts turns.
         self.status = AgentStatus::Running;
         vec![Effect::Status(AgentStatus::Running, message)]
+    }
+
+    /// Set the status a turn leaves; while something is asked, that comes
+    /// first.
+    fn rest_on(&mut self, status: AgentStatus, message: Option<String>) -> Option<Effect> {
+        if self.asks.is_empty() {
+            self.under_asks = None;
+            return self.set_status(status, message);
+        }
+        self.under_asks = Some((status, message));
+        let first = brief(&ask_words(&self.asks[0].kind));
+        self.set_status(AgentStatus::NeedsInput, first)
     }
 
     /// Stop the turn; None if none runs.
@@ -303,11 +326,12 @@ impl Conversation {
     /// The status once an ask is gone.
     fn settle_status(&mut self) -> Option<Effect> {
         if self.asks.is_empty() && self.status == AgentStatus::NeedsInput {
-            let status = match self.in_turn() {
+            let turn = match self.in_turn() {
                 true => AgentStatus::Running,
                 false => AgentStatus::Done,
             };
-            return self.set_status(status, None);
+            let (status, message) = self.under_asks.take().unwrap_or((turn, None));
+            return self.set_status(status, message);
         }
         None
     }
@@ -1101,7 +1125,7 @@ impl Conversation {
             ChatOutcome::Interrupted => (AgentStatus::Idle, None),
             ChatOutcome::Failed => (AgentStatus::Failed, brief(&error.unwrap_or_default())),
         };
-        self.set_status(status, message).into_iter().collect()
+        self.rest_on(status, message).into_iter().collect()
     }
 
     /// Nothing is being written, run or asked any more (except background
@@ -1126,7 +1150,8 @@ impl Conversation {
         }
         let background = !self.log.state().background.is_empty();
         let log = &mut self.log;
-        self.tools.retain(|_, open| {
+        let mut ended = HashSet::new();
+        self.tools.retain(|call, open| {
             let subagents = log.get(open.item).is_some_and(|i| i.parent.is_some());
             if background && subagents {
                 return true;
@@ -1138,12 +1163,15 @@ impl Conversation {
                     t.state = ChatToolState::Interrupted;
                 }
             });
+            ended.insert(call.clone());
             false
         });
-        if !background {
-            self.asks.clear();
-            self.log.update_state(|s| s.pending.clear());
-        }
+        // The turn's own go with it.
+        let waits =
+            |call: &Option<String>| background && !call.as_ref().is_some_and(|c| ended.contains(c));
+        self.asks.retain(|a| waits(&a.call));
+        self.log
+            .update_state(|s| s.pending.retain(|p| waits(&p.call)));
         self.refused.clear();
         self.mode_after = None;
     }

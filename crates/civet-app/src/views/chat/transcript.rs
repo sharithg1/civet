@@ -666,7 +666,7 @@ impl ChatView {
                                     .text_size(text::XXS)
                                     .line_height(text::XXS_LINE)
                                     .on_click(cx.listener(move |this, _, w, cx| {
-                                        this.send(again.clone(), Vec::new(), w, cx);
+                                        this.send_again(again.clone(), w, cx);
                                     })),
                             )
                         }),

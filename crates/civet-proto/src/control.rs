@@ -1591,6 +1591,10 @@ pub enum Request {
     ListChatSessions {
         /// Worktree.
         worktree: WorktreeId,
+        /// Environment of the agent's command, as
+        /// [`crate::chat::StartChatRequest::env`]: it can say where the
+        /// agent keeps them.
+        env: Vec<(String, String)>,
     },
     /// Hand a chat's session to the agent's own terminal UI →
     /// [`Response::PaneSpawned`], the terminal. The chat waits until that

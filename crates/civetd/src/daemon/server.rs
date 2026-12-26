@@ -613,7 +613,12 @@ impl Server {
                 let this = self.clone();
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    let result = this.slow_request(slow).await;
+                    let mut result = this.slow_request(slow).await;
+                    if let Ok(r) = &mut result
+                        && !ctx.chats_ok
+                    {
+                        without_failed(r);
+                    }
                     this.reply(&ctx, id, result).await;
                 });
                 return;
@@ -842,8 +847,8 @@ impl Server {
             Request::ReadChatBefore { pane, before } => s
                 .read_chat_before(pane, before)
                 .map(|p| Response::Chat(Box::new(p))),
-            Request::ListChatSessions { worktree } => s
-                .list_chat_sessions(&worktree)
+            Request::ListChatSessions { worktree, env } => s
+                .list_chat_sessions(&worktree, &env)
                 .await
                 .map(Response::ChatSessions),
             Request::OpenChatInTerminal { pane, size } => s
@@ -1018,6 +1023,18 @@ struct EventFilter {
     prompts_ok: bool,
     /// Anything about a chat.
     chats_ok: bool,
+}
+
+/// [`civet_proto::AgentStatus::Failed`], which chats' turns can end in, as a
+/// status that clients which don't know chats can decode.
+fn without_failed(response: &mut Response) {
+    if let Response::AgentActivity(a) = response {
+        for t in &mut a.turns {
+            if t.status == civet_proto::AgentStatus::Failed {
+                t.status = civet_proto::AgentStatus::Unknown;
+            }
+        }
+    }
 }
 
 /// The panes a client is told about: no chats unless it knows them.

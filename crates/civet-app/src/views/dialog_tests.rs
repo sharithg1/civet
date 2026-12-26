@@ -1087,6 +1087,16 @@ fn a_chat_mounts_in_its_tab_and_keeps_its_draft(cx: &mut TestAppContext) {
         let v = w.chat_view("h", PaneId(7)).unwrap();
         assert_eq!(v.read(cx).draft(cx), "half a thought");
     });
+    // With a file it stays: only the text is saved.
+    let view = ws
+        .read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).cloned())
+        .unwrap();
+    view.update(vcx, |v, cx| v.attach_files(&["/a/b.txt".into()], cx));
+    for id in 20..30 {
+        select(&format!("w{id}"), vcx);
+    }
+    let kept = ws.read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).cloned());
+    assert_eq!(kept.as_ref(), Some(&view));
     // Its pane closed: gone, with its draft.
     vcx.update(|_, cx| {
         state

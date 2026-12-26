@@ -223,6 +223,12 @@ impl PastedImages {
         self.images.clear();
     }
 
+    /// Whether one of the images is in `text`.
+    pub fn any_in(&self, text: &str) -> bool {
+        let known = self.images.len();
+        known > 0 && image_marks(text).iter().any(|(_, n)| *n <= known)
+    }
+
     /// `text` as it can be kept without the images.
     pub fn text_only(&self, text: &str) -> String {
         if self.images.is_empty() {

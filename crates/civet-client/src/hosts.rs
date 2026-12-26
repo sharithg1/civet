@@ -2107,13 +2107,15 @@ impl HostManager {
         expect_response!(self.chat_request(host_id, req).await?, Response::Ok => ())
     }
 
-    /// Past conversations in a worktree, newest first.
+    /// Past conversations in a worktree, newest first; `env` is that of the
+    /// agent's command.
     pub async fn list_chat_sessions(
         &self,
         host_id: &str,
         worktree: WorktreeId,
+        env: Vec<(String, String)>,
     ) -> Result<Vec<civet_proto::ChatSession>, CmdError> {
-        let req = Request::ListChatSessions { worktree };
+        let req = Request::ListChatSessions { worktree, env };
         expect_response!(self.chat_request(host_id, req).await?, Response::ChatSessions(s) => s)
     }
 

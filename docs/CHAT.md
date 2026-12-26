@@ -123,7 +123,8 @@ turn or approval that was open is marked interrupted.
 ## Resume, and the terminal
 
 `ListChatSessions` lists the sessions Claude keeps for a checkout
-(`~/.claude/projects`, as `usage.rs` finds them). `StartChat {resume}` imports
+(`~/.claude/projects`, as `usage.rs` finds them, or under the
+`CLAUDE_CONFIG_DIR` the agent's command sets). `StartChat {resume}` imports
 that transcript as history. `OpenChatInTerminal` stops the chat's process and
 runs `claude --resume <id>` in a pane; until that pane exits, the chat takes
 no messages, and then it re-imports what happened there.
@@ -155,6 +156,11 @@ new and resumed chats start in it: the app adds `--permission-mode` to the
 command. Not kept: Plan, which is for the task at hand. Picking Bypass goes
 back to what the command says. An on-create step whose own command names a
 mode keeps that one, and an Ask always plans.
+
+`--dangerously-skip-permissions` in the user's command wins over any
+`--permission-mode` beside it. When a chat has another mode than Bypass, the
+daemon passes `--allow-dangerously-skip-permissions` instead: the mode holds,
+and Bypass can still be picked.
 
 ## What the transcript shows
 

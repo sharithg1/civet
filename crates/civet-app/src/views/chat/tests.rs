@@ -658,6 +658,72 @@ fn enter_sends_and_what_fails_comes_back(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn messages_go_in_the_order_they_were_sent(cx: &mut TestAppContext) {
+    let (s, cx) = open(Vec::new(), ChatState::default(), false, cx);
+    let (up, held) = futures::channel::oneshot::channel();
+    *s.api.hold_upload.borrow_mut() = Some(held);
+    s.view
+        .update(cx, |v, cx| v.attach_files(&["/a/design.png".into()], cx));
+    cx.simulate_input("the design");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("implement it");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(s.sent().is_empty(), "its file is still going up");
+    assert!(s.view.read_with(cx, |v, cx| v.holds_unsent(cx)));
+    up.send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(s.sent(), ["the design", "implement it"]);
+
+    // One that fails holds nothing up.
+    let (up, held) = futures::channel::oneshot::channel();
+    *s.api.hold_upload.borrow_mut() = Some(held);
+    *s.api.fail.borrow_mut() = Some(CmdError::new("io", "gone"));
+    s.view
+        .update(cx, |v, cx| v.attach_files(&["/a/b.txt".into()], cx));
+    cx.simulate_keystrokes("enter");
+    *s.api.fail.borrow_mut() = None;
+    cx.simulate_input("go on");
+    cx.simulate_keystrokes("enter");
+    up.send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(s.sent().last().unwrap(), "go on");
+    assert!(shows("chat-attachment:b.txt", cx), "back again");
+}
+
+#[gpui::test]
+fn sending_again_keeps_the_files(cx: &mut TestAppContext) {
+    let input = ChatInput {
+        text: "like [Image #1]".into(),
+        files: vec!["/up/a.png".into()],
+    };
+    let lost = put(
+        1,
+        ChatBody::User {
+            input: input.clone(),
+            state: ChatDelivery::Lost,
+        },
+    );
+    let (s, cx) = open(vec![lost], ChatState::default(), false, cx);
+    let again = |cx: &mut VisualTestContext| {
+        s.view
+            .update_in(cx, |v, w, cx| v.send_again(input.clone(), w, cx));
+        cx.run_until_parked();
+    };
+    *s.api.fail.borrow_mut() = Some(CmdError::new("io", "gone"));
+    again(cx);
+    assert!(s.has(|e| matches!(e, ChatEvent::Error(t, _) if t == "Could not send")));
+    // No words without their image: the message is still in the conversation.
+    assert_eq!(typed(&s, cx), "");
+    s.view.read_with(cx, |v, _| {
+        assert_eq!(v.rows.last().unwrap().kind, RowKind::User(1));
+    });
+    *s.api.fail.borrow_mut() = None;
+    again(cx);
+    assert_eq!(s.api.sent.borrow().last(), Some(&input));
+}
+
+#[gpui::test]
 fn up_in_an_empty_composer_recalls_the_last_message(cx: &mut TestAppContext) {
     let (s, cx) = open(
         vec![user(1, "before"), says(2, "ok")],
@@ -1104,6 +1170,18 @@ fn a_message_shows_its_images_in_its_text(cx: &mut TestAppContext) {
     assert!(gone.size.height < px(30.), "its name");
     assert!(gone.origin.y > image.bottom(), "the row is as high as it");
     assert_eq!(s.api.file_reads.borrow().len(), 2, "asked for once");
+    let link = |up: bool, cx: &mut VisualTestContext| {
+        s.view.update(cx, |v, cx| {
+            v.set_host_connected(up, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    link(true, cx);
+    assert_eq!(s.api.file_reads.borrow().len(), 2, "nothing came back");
+    link(false, cx);
+    link(true, cx);
+    assert_eq!(s.api.file_reads.borrow().len(), 3, "the one that failed");
     cx.simulate_click(image.center(), Modifiers::default());
     assert!(s.has(|e| matches!(e, ChatEvent::OpenFile { path, .. } if path == "/up/a.png")));
 }

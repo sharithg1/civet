@@ -125,6 +125,8 @@ struct Inner {
     generation: u64,
     changed: Instant,
     saved: Instant,
+    /// The last save failed.
+    unsaved: bool,
     idle_since: Option<Instant>,
     /// The session is being handed to a terminal, or read back from one.
     handing: bool,
@@ -202,6 +204,7 @@ impl Chat {
                 generation: 0,
                 changed: now,
                 saved: now,
+                unsaved: false,
                 idle_since: None,
                 handing: false,
                 closed: false,
@@ -258,6 +261,7 @@ impl Chat {
                 generation: 0,
                 changed: now,
                 saved: now,
+                unsaved: false,
                 idle_since: None,
                 handing: false,
                 closed: false,
@@ -731,7 +735,7 @@ impl Chat {
             }
             _ => {}
         }
-        if i.changed > i.saved && now.duration_since(i.saved) >= SAVE_EVERY {
+        if (i.changed > i.saved || i.unsaved) && now.duration_since(i.saved) >= SAVE_EVERY {
             self.save(&mut i, false);
         }
     }
@@ -760,8 +764,14 @@ impl Chat {
             todos: i.conv.todos.clone(),
         };
         let changed = i.conv.log.take_dirty(all);
-        if let Err(e) = i.store.save(&meta, changed, i.conv.log.items()) {
-            tracing::warn!(pane = self.id.0, error = %e, "a chat could not be saved");
+        let saved = i.store.save(&meta, &changed, i.conv.log.items());
+        let failed_before = std::mem::replace(&mut i.unsaved, saved.is_err());
+        if let Err(e) = saved {
+            // The ticker tries again.
+            i.conv.log.still_dirty(changed.into_iter().map(|c| c.0));
+            if !failed_before {
+                tracing::warn!(pane = self.id.0, error = %e, "a chat could not be saved");
+            }
         }
     }
 
@@ -822,12 +832,7 @@ impl Chat {
     // ---- sessions and terminals --------------------------------------------
 
     fn projects(&self) -> Option<PathBuf> {
-        self.env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
-            .map(|(_, v)| Path::new(v).join("projects"))
-            .or_else(|| self.host.projects.clone())
+        projects_dir(&self.env, self.host.projects.as_deref())
     }
 
     /// Replace the log by the session's transcript. False if there is none.
@@ -937,6 +942,17 @@ impl Chat {
     pub(crate) fn env(&self) -> &[(String, String)] {
         &self.env
     }
+}
+
+/// Where Claude started with `env` keeps its sessions; `default` is where
+/// it does without.
+pub(crate) fn projects_dir(env: &[(String, String)], default: Option<&Path>) -> Option<PathBuf> {
+    env.iter()
+        .rev()
+        .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(_, v)| Path::new(v).join("projects"))
+        .or_else(|| default.map(Path::to_owned))
 }
 
 /// The sessions Claude keeps for `cwd`, newest first; `pane` tells which

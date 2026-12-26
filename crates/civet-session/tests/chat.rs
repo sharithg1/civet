@@ -810,7 +810,7 @@ async fn resuming_and_listing_sessions() {
     std::fs::rename(projects.join("any"), projects.join(slug)).unwrap();
     let list = async |dir: &std::path::Path| {
         let w = WorktreeId(dir.to_string_lossy().into_owned());
-        f.mgr.list_chat_sessions(&w).await.unwrap()
+        f.mgr.list_chat_sessions(&w, &[]).await.unwrap()
     };
     let got = list(&work).await;
     assert_eq!(got.len(), 1);
@@ -819,6 +819,44 @@ async fn resuming_and_listing_sessions() {
         ("abc-1", "First thing", Some(pane))
     );
     assert!(list(&f.root).await.is_empty());
+
+    // The command's own directory, as when it is resumed.
+    let other = f.root.join("other");
+    std::fs::rename(f.root.join("claude"), &other).unwrap();
+    assert!(list(&work).await.is_empty());
+    let env = |dir: &str| [("CLAUDE_CONFIG_DIR".to_owned(), dir.to_owned())];
+    let w = WorktreeId(work.to_string_lossy().into_owned());
+    let own = env(&other.to_string_lossy());
+    assert_eq!(f.mgr.list_chat_sessions(&w, &own).await.unwrap().len(), 1);
+    let unset = f.mgr.list_chat_sessions(&w, &env("")).await.unwrap();
+    assert!(unset.is_empty());
+}
+
+#[tokio::test]
+async fn what_could_not_be_saved_is_saved_later() {
+    let mut f = fixture();
+    let pane = f.mgr.start_chat(f.req(None)).await.unwrap().id;
+    let dir = f.root.join(format!("state/chats/{}", pane.0));
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    f.mgr.send_chat(pane, said("hello")).await.unwrap();
+    let mut r = Reader::default();
+    r.until(&f.mgr, pane, Reader::ended).await;
+    let want = r.short();
+    // Past a save, which fails.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    mode(0o700);
+    // Nothing changes any more: it is tried again by itself.
+    let log = dir.join("log.jsonl");
+    until("the log", || {
+        std::fs::read_to_string(&log).is_ok_and(|l| l.contains("hello"))
+    })
+    .await;
+    f.mgr.shutdown().await;
+    f.mgr = SessionManager::new(config(&f.root)).unwrap();
+    let mut r = Reader::default();
+    r.until(&f.mgr, pane, |_| true).await;
+    assert_eq!(r.short(), want);
 }
 
 #[tokio::test]

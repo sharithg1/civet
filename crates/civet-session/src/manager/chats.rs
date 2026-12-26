@@ -275,12 +275,15 @@ impl SessionManager {
         self.only_chat(pane)?.stop()
     }
 
-    /// The conversations Claude keeps for a checkout, newest first.
+    /// The conversations Claude keeps for a checkout, newest first, when
+    /// started with `env` (as [`StartChatRequest::env`]).
     pub async fn list_chat_sessions(
         &self,
         worktree: &WorktreeId,
+        env: &[(String, String)],
     ) -> Result<Vec<ChatSession>, SessionError> {
-        let Some(projects) = self.inner.config.claude_projects.clone() else {
+        let default = self.inner.config.claude_projects.as_deref();
+        let Some(projects) = chat::projects_dir(env, default) else {
             return Ok(Vec::new());
         };
         let (this, cwd) = (self.clone(), worktree.0.clone());

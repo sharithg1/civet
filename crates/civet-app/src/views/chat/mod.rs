@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use civet_client::error::CmdError;
 use civet_proto::{PaneId, PaneInfo, QueuedPrompt};
+use futures::channel::oneshot;
 use gpui::prelude::*;
 use gpui::{
     App, Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FollowMode,
@@ -141,6 +142,11 @@ pub struct ChatView {
 
     // The composer.
     sending: Vec<Sending>,
+    /// Ends when the last message is with the daemon (or failed): the next
+    /// one waits for it.
+    last_send: Option<oneshot::Receiver<()>>,
+    /// Messages for the queue whose files are going up.
+    queueing: usize,
     attachments: Vec<Attachment>,
     /// Those in the text.
     pasted: Entity<PastedImages>,
@@ -228,6 +234,8 @@ impl ChatView {
             ask: None,
             answered: HashSet::new(),
             sending: Vec::new(),
+            last_send: None,
+            queueing: 0,
             attachments: Vec::new(),
             pasted,
             next_id: 0,
@@ -247,7 +255,8 @@ impl ChatView {
 
     /// The host connected or dropped.
     pub fn set_host_connected(&mut self, connected: bool, cx: &mut Context<Self>) {
-        if connected {
+        // Told at every change of anything, not only of the link.
+        if connected && !self.chat.read(cx).connected() {
             self.images.retry();
         }
         self.chat.update(cx, |c, cx| c.set_connected(connected, cx));
@@ -280,6 +289,16 @@ impl ChatView {
     /// Whether nothing is being written, no image either.
     pub fn is_blank(&self, cx: &App) -> bool {
         self.input.read(cx).value().is_empty()
+    }
+
+    /// Whether something would be lost with this view: files or images of a
+    /// message being written (the owner only keeps its text), or a message
+    /// on its way, which comes back if it fails.
+    pub fn holds_unsent(&self, cx: &App) -> bool {
+        !self.attachments.is_empty()
+            || !self.sending.is_empty()
+            || self.queueing > 0
+            || self.pasted.read(cx).any_in(&self.input.read(cx).value())
     }
 
     /// Replaces the unsent text (no [`ChatEvent::DraftChanged`]).

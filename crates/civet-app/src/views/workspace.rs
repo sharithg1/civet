@@ -482,11 +482,13 @@ impl WorkspaceView {
                 this.on_chat_event(&host, pane, view, e, window, cx)
             });
             self.chats.push((key.clone(), view, sub));
-            // The oldest hidden ones go; their drafts are saved.
+            // The oldest hidden ones go; their drafts are saved. Not those
+            // with more than that to lose.
             let mut over = self.chats.len().saturating_sub(KEPT_CHATS);
             let shown = &self.panes;
-            self.chats.retain(|(k, _, _)| {
-                let drop = over > 0 && k != key && !shown.contains_key(k);
+            self.chats.retain(|(k, v, _)| {
+                let drop =
+                    over > 0 && k != key && !shown.contains_key(k) && !v.read(cx).holds_unsent(cx);
                 over -= usize::from(drop);
                 !drop
             });

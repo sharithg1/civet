@@ -835,6 +835,71 @@ fn a_subagent_in_the_background_runs_until_it_ends() {
 }
 
 #[test]
+fn a_background_subagents_ask_outlasts_the_turn() {
+    let rig = || {
+        let mut r = Rig::new();
+        r.say("go");
+        r.init();
+        r.line(
+            json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+            {"task_id": "a", "description": "Look"}]}),
+        );
+        r.line(
+            json!({"type": "assistant", "parent_tool_use_id": "t1", "message": {"id": "s",
+            "content": [{"type": "tool_use", "id": "w", "name": "Write",
+                         "input": {"file_path": "/a", "content": "1"}}]}}),
+        );
+        let input = json!({"file_path": "/a", "content": "1"});
+        r.ask("q", "w", "Write", input);
+        r
+    };
+    let allow = ChatAnswer::Allow {
+        always: false,
+        mode: None,
+    };
+    // The turn ends: it still waits for the user, and is done after that.
+    let mut r = rig();
+    assert_eq!(status(&r.result("started")), None);
+    assert_eq!(r.c.status(), AgentStatus::NeedsInput);
+    assert_eq!(r.state().pending.len(), 1);
+    let out = r.c.answer(5000, "q", &allow).unwrap();
+    assert_eq!(status(&out), Some((AgentStatus::Done, Some("started"))));
+
+    // One begins meanwhile: the same, then it runs.
+    let mut r = rig();
+    r.result("started");
+    assert_eq!(status(&r.say("more")), None);
+    assert_eq!(r.c.status(), AgentStatus::NeedsInput);
+    let out = r.c.answer(5000, "q", &allow).unwrap();
+    assert_eq!(status(&out), Some((AgentStatus::Running, Some("more"))));
+
+    // What the user stopped is not done once that is answered.
+    let mut r = rig();
+    r.c.interrupt(4000);
+    r.line(
+        json!({"type": "result", "subtype": "error_during_execution",
+        "is_error": true, "terminal_reason": "aborted_tools"}),
+    );
+    assert_eq!(r.c.status(), AgentStatus::NeedsInput);
+    let out = r.c.answer(5000, "q", &allow).unwrap();
+    assert_eq!(status(&out), Some((AgentStatus::Idle, None)));
+
+    // An ask of the turn itself ends with it.
+    let mut r = rig();
+    r.c.answer(4000, "q", &allow).unwrap();
+    r.call("own", "Write", json!({"file_path": "/b", "content": "1"}));
+    r.ask(
+        "o",
+        "own",
+        "Write",
+        json!({"file_path": "/b", "content": "1"}),
+    );
+    r.result("");
+    assert!(r.state().pending.is_empty());
+    assert_eq!(r.c.status(), AgentStatus::Done);
+}
+
+#[test]
 fn a_subagents_report_comes_without_its_frame() {
     let of = |text: &str| {
         let line = json!({"type": "user", "message": {"role": "user", "content": [

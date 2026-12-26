@@ -55,7 +55,7 @@ impl ResumeChatDialog {
         let list = state
             .store
             .read(cx)
-            .chat_sessions(&target.host_id, &target.worktree);
+            .chat_sessions(&target.host_id, &target.worktree, cx);
         cx.spawn(async move |this, cx| {
             let r = list.await;
             let _ = this.update(cx, |this, cx| this.loaded(r.map_err(|e| e.message), cx));

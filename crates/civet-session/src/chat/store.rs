@@ -64,6 +64,8 @@ pub(crate) struct Store {
     /// None: opened with the next write.
     log: Option<File>,
     lines: usize,
+    /// A write to the log failed, maybe halfway: it is written anew.
+    broken: bool,
     /// What `meta.json` holds.
     meta: Vec<u8>,
 }
@@ -99,6 +101,7 @@ impl Store {
             dir,
             log: None,
             lines: 0,
+            broken: false,
             meta: Vec::new(),
         })
     }
@@ -151,6 +154,7 @@ impl Store {
             dir,
             log: None,
             lines,
+            broken: false,
             meta: data,
         };
         if damaged {
@@ -160,18 +164,19 @@ impl Store {
         Ok((store, meta, items))
     }
 
-    /// Write what changed; `all` are the chat's items now.
+    /// Write what changed; `all` are the chat's items now. After an error
+    /// `changed` has to come again.
     pub(crate) fn save<'a>(
         &mut self,
         meta: &Meta,
-        changed: Vec<(u64, Option<ChatItem>)>,
+        changed: &[(u64, Option<ChatItem>)],
         all: impl ExactSizeIterator<Item = &'a ChatItem>,
     ) -> std::io::Result<()> {
-        if self.lines + changed.len() > 2 * all.len() + SLACK_LINES {
+        if self.broken || self.lines + changed.len() > 2 * all.len() + SLACK_LINES {
             self.rewrite(all)?;
         } else if !changed.is_empty() {
             let mut out = Vec::new();
-            for (id, item) in &changed {
+            for (id, item) in changed {
                 let line = match item {
                     Some(i) => Line::Item(Box::new(i.clone())),
                     None => Line::Removed(*id),
@@ -183,7 +188,9 @@ impl Store {
                 Some(f) => f,
                 None => self.log.insert(private_file(&self.dir.join(LOG), true)?),
             };
+            self.broken = true;
             log.write_all(&out)?;
+            self.broken = false;
             self.lines += changed.len();
         }
         let data = serde_json::to_vec(meta)?;
@@ -207,6 +214,7 @@ impl Store {
             w.flush()
         })?;
         self.lines = lines;
+        self.broken = false;
         Ok(())
     }
 
@@ -269,11 +277,15 @@ mod tests {
         let mut s = Store::create(dir.path(), id).unwrap();
         let mut all = vec![item(1, "a"), item(2, "b"), item(3, "c")];
         let changed = |i: &ChatItem| (i.id, Some(i.clone()));
-        s.save(&meta(), all.iter().map(changed).collect(), all.iter())
-            .unwrap();
+        s.save(
+            &meta(),
+            &all.iter().map(changed).collect::<Vec<_>>(),
+            all.iter(),
+        )
+        .unwrap();
         all[1] = item(2, "b2");
         let gone = all.remove(0).id;
-        s.save(&meta(), vec![(gone, None), changed(&all[0])], all.iter())
+        s.save(&meta(), &[(gone, None), changed(&all[0])], all.iter())
             .unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let chat = dir.path().join("chats/7");
@@ -292,15 +304,31 @@ mod tests {
         let (mut s, _, items) = Store::load(dir.path(), id).unwrap();
         assert_eq!(items, all);
         all.push(item(4, "d"));
-        s.save(&meta(), vec![changed(&all[2])], all.iter()).unwrap();
+        s.save(&meta(), &[changed(&all[2])], all.iter()).unwrap();
         assert_eq!(Store::load(dir.path(), id).unwrap().2, all);
 
         // Many changes to few items don't pile up.
         for i in 0..3000 {
             all[0] = item(2, &i.to_string());
-            s.save(&meta(), vec![changed(&all[0])], all.iter()).unwrap();
+            s.save(&meta(), &[changed(&all[0])], all.iter()).unwrap();
         }
         assert!(s.lines <= SLACK_LINES + 7);
+        assert_eq!(Store::load(dir.path(), id).unwrap().2, all);
+
+        // A write that fails halfway: the next one mends the log.
+        OpenOptions::new()
+            .append(true)
+            .open(chat.join(LOG))
+            .unwrap()
+            .write_all(b"{\"i\":{")
+            .unwrap();
+        s.log = Some(File::open(chat.join(LOG)).unwrap());
+        all.push(item(5, "e"));
+        let last = [changed(all.last().unwrap())];
+        assert!(s.save(&meta(), &last, all.iter()).is_err(), "read-only");
+        s.save(&meta(), &last, all.iter()).unwrap();
+        let log = std::fs::read_to_string(chat.join(LOG)).unwrap();
+        assert_eq!(log.lines().count(), all.len());
         assert_eq!(Store::load(dir.path(), id).unwrap().2, all);
 
         assert_eq!(Store::ids(dir.path()), [id]);

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use civet_proto::{
     AgentStatus, BootstrapInfo, ChatBody, ChatChange, ChatInput, ChatPage, ClientId, CommandSpec,
     ErrorCode, Event, KillSignal, PaneId, PaneInfo, PromptTrigger, Request, Response,
-    SpawnPaneRequest, StartChatRequest, TermSize,
+    SpawnPaneRequest, StartChatRequest, TermSize, WorktreeId,
 };
 use civet_transport::{
     ClientSession, ClientSessionConfig, RequestError, SessionEvent, StreamDialer,
@@ -349,6 +349,35 @@ async fn older_clients_never_hear_of_chats() {
     assert!(heard.contains(&Event::PaneClosed { pane }));
     let heard = events(&mut eold, is_term).await;
     assert!(heard.iter().all(|e| e.pane() != Some(pane)), "{heard:?}");
+    f.daemon.shutdown("test").await;
+}
+
+/// A turn that failed is in the worktree's activity, whose reply an older
+/// client has to be able to read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn older_clients_read_the_activity_of_a_failed_turn() {
+    let f = Fixture::new().await;
+    let (new, _enew) = f.client(NOW).await;
+    let (old, _eold) = f.client(BEFORE).await;
+    let worktree = WorktreeId(make_repo(f.work.path()).display().to_string());
+    let Request::StartChat(mut start) = f.start("crash") else {
+        unreachable!()
+    };
+    start.worktree = Some(worktree.clone());
+    spawned(&new, Request::StartChat(start)).await;
+    let status = async |c: &ClientSession| {
+        let worktree = worktree.clone();
+        match c.request(Request::AgentActivity { worktree }).await {
+            Ok(Response::AgentActivity(a)) => a.turns.first().map(|t| t.status),
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let since = Instant::now();
+    while status(&new).await != Some(AgentStatus::Failed) {
+        assert!(since.elapsed() < WAIT, "{:?}", status(&new).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(status(&old).await, Some(AgentStatus::Unknown));
     f.daemon.shutdown("test").await;
 }
 

@@ -8,8 +8,11 @@ use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
-/// How much of a log's start is looked at for its first message.
+/// How much of a log's start is looked at for its first message: the lines
+/// that begin there.
 const HEAD_BYTES: u64 = 512 * 1024;
+/// The longest line read there. A message has its images in it.
+const MAX_LINE_BYTES: u64 = 32 * 1024 * 1024;
 /// How much of its end for its title.
 const TAIL_BYTES: u64 = 64 * 1024;
 /// Claude cuts longer directory names and adds a hash.
@@ -173,10 +176,20 @@ fn title(
     let mut given = None;
     let mut cwd_seen = false;
     let mut line = Vec::new();
-    let mut head = BufReader::new((&mut file).take(HEAD_BYTES));
-    while head.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-        let v: Value = serde_json::from_slice(&line).unwrap_or_default();
+    let mut head = BufReader::new(&mut file);
+    let mut at = 0;
+    let mut too_long = false;
+    while at < HEAD_BYTES && !too_long {
         line.clear();
+        let read = (&mut head)
+            .take(MAX_LINE_BYTES)
+            .read_until(b'\n', &mut line);
+        let Some(n) = read.ok().filter(|n| *n > 0) else {
+            break;
+        };
+        at += n as u64;
+        too_long = n as u64 == MAX_LINE_BYTES;
+        let v: Value = serde_json::from_slice(&line).unwrap_or_default();
         if !cwd_seen && let Some(cwd) = v["cwd"].as_str() {
             cwd_seen = true;
             if !cwds.iter().any(|c| c == Path::new(cwd)) {
@@ -189,7 +202,10 @@ fn title(
             break;
         }
     }
-    let first = first?;
+    // Too long to read, something was said all the same.
+    if first.is_none() && !too_long {
+        return None;
+    }
     file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
         .ok()?;
     let mut tail = Vec::new();
@@ -198,7 +214,7 @@ fn title(
         let v: Value = serde_json::from_slice(l).unwrap_or_default();
         given = given_title(&v).or(given);
     }
-    crate::chat::title_from(&given.unwrap_or(first))
+    crate::chat::title_from(&given.or(first)?)
 }
 
 fn given_title(v: &Value) -> Option<String> {
@@ -266,6 +282,16 @@ mod tests {
         );
         write("elsewhere", &[say("/no-such/repo.x", "Other")], 10);
         write("silent", &[serde_json::json!({"type": "mode"})], 10);
+        let image = "A".repeat(2 * HEAD_BYTES as usize);
+        write(
+            "picture",
+            &[
+                serde_json::json!({"type": "mode"}),
+                serde_json::json!({"type": "user", "image": image, "cwd": here,
+                    "say": "[Image #1] Like this"}),
+            ],
+            200,
+        );
         let prompt = |v: &Value| v["say"].as_str().map(str::to_owned);
         let got: Vec<_> = list(dir.path(), cwd, 9, prompt)
             .into_iter()
@@ -275,7 +301,8 @@ mod tests {
             got,
             [
                 ("named".to_owned(), "Its name".to_owned()),
-                ("old".to_owned(), "First".to_owned())
+                ("old".to_owned(), "First".to_owned()),
+                ("picture".to_owned(), "Like this".to_owned())
             ]
         );
         assert_eq!(list(dir.path(), cwd, 1, prompt).len(), 1);

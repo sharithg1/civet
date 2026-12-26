@@ -10,6 +10,7 @@ use civet_proto::{
     ChatBody, ChatCommand, ChatInput, ChatOption, ChatProcess, ChatSetting, ChatTodoState,
     without_image_marks,
 };
+use futures::channel::oneshot;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, ExternalPaths, PathPromptOptions, ScrollHandle,
@@ -118,14 +119,27 @@ impl ChatView {
             text,
             files: Vec::new(),
         };
-        self.send(input, files, window, cx);
+        self.send(input, files, true, window, cx);
     }
 
-    /// Sends `input` with `files`; what fails comes back to the composer.
-    pub(super) fn send(
+    /// Sends a message of the conversation again that was not delivered. If
+    /// that fails too, it is still there to try once more, with its files.
+    pub(super) fn send_again(
+        &mut self,
+        input: ChatInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.send(input, Vec::new(), false, window, cx);
+    }
+
+    /// Sends `input` with `files`, after the messages sent before; what
+    /// fails comes back to the composer if `back`.
+    fn send(
         &mut self,
         input: ChatInput,
         files: Vec<Attachment>,
+        back: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -152,6 +166,8 @@ impl ChatView {
         self.sync_rows(cx);
         self.jump_to_latest(cx);
         cx.emit(ChatEvent::Submitted);
+        let (gone, next) = oneshot::channel();
+        let before = self.last_send.replace(next);
         cx.spawn_in(window, async move |this, cx| {
             let sent = async {
                 let mut message = input.clone();
@@ -164,9 +180,14 @@ impl ChatView {
                     });
                     message.files.extend(paths);
                 }
+                if let Some(before) = before {
+                    // An error when it is through: its sender was dropped.
+                    let _ = before.await;
+                }
                 api.send(&host, pane, message).await
             }
             .await;
+            drop(gone);
             if sent.is_ok() {
                 cx.background_executor().timer(UNSEEN).await;
             }
@@ -174,7 +195,9 @@ impl ChatView {
                 this.sending.retain(|s| s.key != key);
                 this.sync_rows(cx);
                 if let Err(e) = sent {
-                    this.give_back(&input.text, files, window, cx);
+                    if back {
+                        this.give_back(&input.text, files, window, cx);
+                    }
                     cx.emit(ChatEvent::Error("Could not send".into(), e));
                 }
                 cx.notify();
@@ -228,13 +251,17 @@ impl ChatView {
         // The queue takes text only: the files go up now, and by path.
         let c = self.chat.read(cx);
         let up = c.api().upload(c.host(), files.clone());
+        self.queueing += 1;
         cx.spawn_in(window, async move |this, cx| {
             let up = up.await;
-            let _ = this.update_in(cx, |this, window, cx| match up {
-                Ok(paths) => cx.emit(ChatEvent::Queue(prompt_with(&text, &paths))),
-                Err(e) => {
-                    this.give_back(&text, files, window, cx);
-                    cx.emit(ChatEvent::Error("Could not upload the files".into(), e));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.queueing -= 1;
+                match up {
+                    Ok(paths) => cx.emit(ChatEvent::Queue(prompt_with(&text, &paths))),
+                    Err(e) => {
+                        this.give_back(&text, files, window, cx);
+                        cx.emit(ChatEvent::Error("Could not upload the files".into(), e));
+                    }
                 }
             });
         })

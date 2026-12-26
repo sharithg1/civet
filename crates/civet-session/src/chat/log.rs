@@ -271,6 +271,11 @@ impl Log {
         out
     }
 
+    /// What [`Self::take_dirty`] gave could not be stored: it gives it again.
+    pub(crate) fn still_dirty(&mut self, ids: impl IntoIterator<Item = u64>) {
+        self.dirty.extend(ids);
+    }
+
     /// Whether [`Self::read`] would have something for `since`.
     pub(crate) fn has_news(&self, epoch: u64, since: u64) -> bool {
         epoch != self.epoch || since == 0 || since != self.rev
@@ -672,6 +677,8 @@ mod tests {
         assert!(matches!(l.take_dirty(true)[..], [(i, Some(_))] if i == b));
         l.remove(a);
         assert!(matches!(l.take_dirty(false)[..], [(i, None)] if i == a));
+        l.still_dirty([a, b]);
+        assert!(matches!(l.take_dirty(true)[..], [(i, None), (j, Some(_))] if (i, j) == (a, b)));
     }
 
     #[test]
