@@ -26,7 +26,7 @@ use super::new_thread::{
 };
 use crate::app_state::AppState;
 use crate::client::Client;
-use crate::logic::attachments::{Attachment, AttachmentSource};
+use crate::logic::attachments::Attachment;
 use crate::logic::worktree_view::tests::pane;
 use crate::models::layout::NewWorktreeRequest;
 use crate::models::prefs::{CreateStep, PrefValues, Prefs, StepKind, ThreadProject};
@@ -197,13 +197,12 @@ fn prompt_text(c: &Entity<NewThreadView>, vcx: &mut VisualTestContext) -> String
 }
 
 #[gpui::test]
-fn new_thread_docks_under_the_workspace_and_keeps_its_draft(cx: &mut TestAppContext) {
+fn new_thread_is_a_page_in_place_of_the_work_area_and_keeps_its_draft(cx: &mut TestAppContext) {
     // Selecting a worktree asks the (never connected) client for its files.
     cx.executor().allow_parking();
     let state = seeded(cx);
     let (root, vcx) = open_root(cx);
-    assert!(drawn(vcx, "workspace"));
-    assert!(drawn(vcx, "right-panel"));
+    assert!(drawn(vcx, "workspace") && drawn(vcx, "right-panel"));
 
     click(vcx, "threads-new");
     vcx.update(|_, cx| {
@@ -217,13 +216,8 @@ fn new_thread_docks_under_the_workspace_and_keeps_its_draft(cx: &mut TestAppCont
         assert_eq!(state.layout.read(cx).new_worktree, None, "no dialog");
     });
     assert!(drawn(vcx, "new-thread"));
-    assert!(drawn(vcx, "workspace"), "the thread stays in view");
-    assert!(drawn(vcx, "right-panel"));
-    let (w, n) = (
-        vcx.debug_bounds("workspace").unwrap(),
-        vcx.debug_bounds("new-thread").unwrap(),
-    );
-    assert!(w.bottom() <= n.top(), "under it, not over it");
+    assert!(!drawn(vcx, "workspace") && !drawn(vcx, "right-panel"));
+    assert!(drawn(vcx, "threads-new"), "the sidebar stays");
     let c = composer(&root, vcx);
     vcx.update(|_, cx| {
         let c = c.read(cx);
@@ -232,92 +226,79 @@ fn new_thread_docks_under_the_workspace_and_keeps_its_draft(cx: &mut TestAppCont
         assert_eq!(c.agent(), StepKind::Agent);
         assert_eq!(c.base(cx), "develop");
     });
+    assert!(!drawn(vcx, "nt-agent"), "one agent has a chat");
+
+    // ↩ starts nothing empty.
+    vcx.simulate_keystrokes("enter");
+    draw(vcx);
+    vcx.update(|_, cx| assert!(!c.read(cx).is_provisioning()));
+    assert_eq!(prompt_text(&c, vcx), "");
 
     // The task field has the focus; the task doesn't name the branch.
     let auto = vcx.update(|_, cx| c.read(cx).auto_name().to_owned());
     vcx.simulate_input("Fix the login bug");
     draw(vcx);
-    vcx.update(|_, cx| {
-        assert_eq!(
-            c.read(cx).prompt_input().read(cx).value(),
-            "Fix the login bug"
-        );
-        assert_eq!(c.read(cx).branch(cx), (auto, true));
-    });
+    vcx.update(|_, cx| assert_eq!(c.read(cx).branch(cx), (auto, true)));
     assert!(drawn(vcx, "nt-hint"));
 
-    // A thread card: that thread shows, the composer stays under it, and
-    // the keys go to the thread.
-    click(vcx, "thread:h:1");
-    assert!(drawn(vcx, "new-thread"));
-    assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
     let on_pane = |vcx: &mut VisualTestContext| {
+        assert!(!drawn(vcx, "new-thread"));
+        assert!(drawn(vcx, "workspace") && drawn(vcx, "right-panel"));
         vcx.update(|window, cx| {
+            assert_eq!(state.layout.read(cx).new_thread, None);
             let h = root.read(cx).workspace().read(cx).focused_pane_handle(cx);
-            assert!(!c.read(cx).has_focus(window, cx));
-            h.expect("a pane").is_focused(window)
+            assert!(h.expect("a pane").is_focused(window));
         })
     };
-    assert!(on_pane(vcx));
-
-    // Also from the card or the tab of the thread already in front.
-    let tab = vcx.update(|_, cx| {
-        let s = state.store.read(cx);
-        s.workspaces[&crate::models::store::ws_key("h", "a")]
-            .active()
-            .expect("a tab")
-            .id()
-    });
-    let tab: &'static str = Box::leak(format!("title-tab-{tab}").into_boxed_str());
-    for front in ["thread:h:1", tab] {
+    let again = |vcx: &mut VisualTestContext| {
         click(vcx, "threads-new");
-        vcx.update(|window, cx| assert!(c.read(cx).has_focus(window, cx)));
-        click(vcx, front);
-        assert!(on_pane(vcx), "{front}");
         assert!(drawn(vcx, "new-thread"));
+        assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
+        vcx.update(|window, cx| assert!(c.read(cx).has_focus(window, cx)));
+    };
+
+    // A thread's card leaves the page, also the one that was in front.
+    for _ in 0..2 {
+        click(vcx, "thread:h:1");
+        on_pane(vcx);
+        again(vcx);
     }
-
-    // New thread again: just the focus back, on the draft.
-    click(vcx, "threads-new");
-    vcx.update(|window, cx| assert!(c.read(cx).has_focus(window, cx)));
-
-    // Esc hides it and gives the keys back; the draft stays.
-    vcx.simulate_keystrokes("escape");
-    draw(vcx);
-    assert!(!drawn(vcx, "new-thread"));
-    vcx.update(|window, cx| {
-        assert_eq!(state.layout.read(cx).new_thread, None);
-        let h = root.read(cx).workspace().read(cx).focused_pane_handle(cx);
-        assert!(h.expect("a pane").is_focused(window));
-    });
-    click(vcx, "threads-new");
-    assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
-
-    // ⌘W closes the composer, not a pane above it.
+    // Esc and ⌘W leave it too, and close no pane.
     let panes = |vcx: &mut VisualTestContext| {
         vcx.update(|_, cx| state.store.read(cx).panes.get("h").map_or(0, |p| p.len()))
     };
     let before = panes(vcx);
-    vcx.update(|_, cx| {
-        let s = state.store.read(cx);
-        assert!(
-            s.active_workspace().and_then(|w| w.active()).is_some(),
-            "a tab ⌘W could close"
-        );
-    });
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    on_pane(vcx);
+    again(vcx);
     vcx.dispatch_action(crate::actions::CloseFocused);
     draw(vcx);
-    vcx.update(|_, cx| assert_eq!(state.layout.read(cx).new_thread, None));
-    assert!(drawn(vcx, "workspace"));
+    on_pane(vcx);
     assert_eq!(panes(vcx), before, "no pane closed");
-    click(vcx, "threads-new");
-    assert_eq!(prompt_text(&c, vcx), "Fix the login bug");
+    again(vcx);
 
-    // Picking another worktree (⌘K, a notification…) leaves it open.
+    // As does picking another worktree (⌘K, a notification…).
     vcx.update(|_, cx| {
         state
             .store
             .update(cx, |s, cx| s.select_worktree("h", "smain", cx))
+    });
+    draw(vcx);
+    assert!(!drawn(vcx, "new-thread"));
+
+    // Something ending behind it doesn't.
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.select_worktree("h", "a", cx))
+    });
+    draw(vcx);
+    again(vcx);
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.forget_pane("h", PaneId(1), cx))
     });
     draw(vcx);
     assert!(drawn(vcx, "new-thread"));
@@ -461,6 +442,36 @@ fn the_options_edit_the_steps(cx: &mut TestAppContext) {
     });
     click(vcx, "nt-cmd-remove:0");
     vcx.update(|_, cx| assert!(c.read(cx).steps().is_empty()));
+}
+
+/// Codex and plain terminals are tabs: a project whose saved steps start
+/// one gets Claude here, and keeps its other commands.
+#[gpui::test]
+fn a_thread_is_always_an_agent_with_a_chat(cx: &mut TestAppContext) {
+    let state = seeded(cx);
+    state.prefs.update(cx, |p, cx| {
+        p.update(cx, |v| {
+            v.create_steps.insert(
+                crate::models::store::wt_key("h", "r"),
+                vec![
+                    step(StepKind::Codex, "codex"),
+                    step(StepKind::Terminal, "pnpm dev"),
+                ],
+            );
+        })
+    });
+    let (root, vcx) = open_root(cx);
+    click(vcx, "threads-new");
+    let c = composer(&root, vcx);
+    vcx.update(|_, cx| {
+        assert_eq!(
+            c.read(cx).steps(),
+            vec![
+                step(StepKind::Agent, "claude"),
+                step(StepKind::Terminal, "pnpm dev")
+            ]
+        );
+    });
 }
 
 #[gpui::test]
@@ -693,11 +704,16 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
         .enable_all()
         .build()
         .unwrap();
-    let mut opts = civetd::daemon::DaemonOptions::new(&state_dir);
-    opts.bind_ip = std::net::IpAddr::from([127, 0, 0, 1]);
-    opts.port_range = 0..=0;
-    opts.shell = Some("/bin/sh".into());
-    let _daemon = rt.block_on(civetd::daemon::Daemon::start(opts)).unwrap();
+    let options = || {
+        let mut opts = civetd::daemon::DaemonOptions::new(&state_dir);
+        opts.bind_ip = std::net::IpAddr::from([127, 0, 0, 1]);
+        opts.port_range = 0..=0;
+        opts.shell = Some("/bin/sh".into());
+        opts
+    };
+    let daemon = rt
+        .block_on(civetd::daemon::Daemon::start(options()))
+        .unwrap();
     let connector = Arc::new(DirConnector {
         state_dir: state_dir.clone(),
         client_id: ClientId::generate().unwrap(),
@@ -810,6 +826,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
                     base: None,
                     steps: vec![step(StepKind::Terminal, "echo again")],
                     prompt: String::new(),
+                    files: Vec::new(),
                     setup: false,
                     auto_branch: false,
                     reuse: Some(new_id.clone()),
@@ -887,7 +904,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
     vcx.update(|_, cx| {
         state.prefs.update(cx, |p, cx| {
             p.update(cx, |v| {
-                v.agent_command = format!("/bin/sh {}", script.display());
+                v.codex_command = format!("/bin/sh {}", script.display());
             })
         });
         state.layout.update(cx, |l, cx| {
@@ -903,8 +920,10 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
     draw(vcx);
     vcx.update(|window, cx| {
         c.update(cx, |c, cx| {
-            // The agent again (the draft before ran a terminal).
+            // An agent in a terminal (the draft before ran a plain one;
+            // Claude would be a chat).
             c.pick("local", &repo_id, window, cx);
+            c.set_agent(StepKind::Codex, cx);
             c.prompt_input()
                 .update(cx, |p, cx| p.set_value("Describe the image", window, cx));
             c.attach_files(vec![image.display().to_string()], cx);
@@ -944,7 +963,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
             .clone();
         let panes = s.panes_of_worktree("local", &w);
         assert_eq!(panes.len(), 1, "one agent");
-        assert_eq!(panes[0].agent.as_deref(), Some("claude"));
+        assert_eq!(panes[0].agent.as_deref(), Some("codex"));
     });
 
     // Hidden while it is prepared: the thread is made, and the user stays
@@ -961,6 +980,8 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
             )
         })
     });
+    draw(vcx);
+    vcx.update(|_, cx| c.update(cx, |c, cx| c.set_agent(StepKind::Codex, cx)));
     draw(vcx);
     vcx.simulate_input("Do it quietly");
     let quiet = vcx.update(|_, cx| c.read(cx).branch(cx).0);
@@ -992,6 +1013,7 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
     vcx.simulate_input("Right here");
     vcx.update(|window, cx| {
         c.update(cx, |c, cx| {
+            c.set_agent(StepKind::Codex, cx);
             c.set_existing(&here, cx);
             if c.shared_checkout(cx).is_some() {
                 c.start_anyway(window, cx);
@@ -1010,6 +1032,107 @@ fn live_a_thread_from_the_composer_and_the_store_stages(cx: &mut TestAppContext)
         assert_eq!(s.panes_of_worktree("local", &here).len(), 2);
         assert_eq!(s.focused_pane(), front);
     });
+
+    // Claude gets a chat: the task is its first message, an approval is
+    // given in it, and it is there after the daemon restarted.
+    let claude = tmp.path().join("claude");
+    std::fs::write(
+        &claude,
+        include_str!("../../../civet-session/tests/fixtures/fake-claude.sh"),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    vcx.update(|_, cx| {
+        state.prefs.update(cx, |p, cx| {
+            p.update(cx, |v| v.agent_command = claude.display().to_string())
+        });
+    });
+    click(vcx, "threads-new");
+    vcx.update(|window, cx| {
+        c.update(cx, |c, cx| {
+            c.pick("local", &repo_id, window, cx);
+            c.set_agent(StepKind::Agent, cx);
+            c.prompt_input()
+                .update(cx, |p, cx| p.set_value("write it, please", window, cx));
+        })
+    });
+    draw(vcx);
+    vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
+    wait_for(vcx, "the chat's thread", |cx| {
+        cx.update(|_, cx| {
+            let l = state.layout.read(cx);
+            l.new_thread.is_none() && l.pending_thread.is_none()
+        })
+    });
+    let (_, pane) = vcx
+        .update(|_, cx| state.store.read(cx).focused_pane())
+        .expect("it is in front");
+    let status = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            state
+                .store
+                .read(cx)
+                .pane("local", pane)
+                .unwrap()
+                .info
+                .status
+        })
+    };
+    let text = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            let w = root.read(cx).workspace().read(cx);
+            let v = w.chat_view("local", pane).expect("a chat");
+            v.read(cx).conversation_text(cx)
+        })
+    };
+    vcx.update(|_, cx| assert!(state.store.read(cx).is_chat("local", pane)));
+    wait_for(vcx, "the approval", |vcx| {
+        draw(vcx);
+        drawn(vcx, "chat-allow")
+    });
+    assert_eq!(status(vcx), AgentStatus::NeedsInput);
+    // Not in its first moment, so that a key meant for the text can't.
+    std::thread::sleep(Duration::from_millis(600));
+    click(vcx, "chat-allow");
+    wait_for(vcx, "its answer", |vcx| text(vcx).contains("went ahead"));
+    wait_for(vcx, "the end", |vcx| {
+        draw(vcx);
+        status(vcx) != AgentStatus::NeedsInput && !drawn(vcx, "chat-ask")
+    });
+    assert!(text(vcx).contains("write it, please"));
+
+    // The daemon ends and starts again.
+    rt.block_on(daemon.shutdown("test"));
+    wait_for(vcx, "the host to be lost", |cx| {
+        cx.update(|_, cx| !state.store.read(cx).is_connected("local"))
+    });
+    let daemon = rt
+        .block_on(civetd::daemon::Daemon::start(options()))
+        .unwrap();
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.reconnect_host("local", cx))
+            .detach()
+    });
+    wait_for(vcx, "the host again", |cx| {
+        cx.update(|_, cx| {
+            let s = state.store.read(cx);
+            s.is_connected("local") && s.is_chat("local", pane)
+        })
+    });
+    draw(vcx);
+    assert!(text(vcx).contains("went ahead"));
+    vcx.update(|window, cx| {
+        let v = root.read(cx).workspace().read(cx);
+        let v = v.chat_view("local", pane).expect("the same chat").clone();
+        v.update(cx, |v, cx| v.set_draft("and hi", window, cx));
+    });
+    draw(vcx);
+    click(vcx, "chat-send");
+    wait_for(vcx, "it to go on", |vcx| text(vcx).contains("Hello"));
+    drop(daemon);
     drop(rt);
 }
 
@@ -1282,7 +1405,7 @@ fn the_sentence_opens_its_pickers(cx: &mut TestAppContext) {
         vcx.debug_bounds("nt-dest:3").unwrap(),
         vcx.debug_bounds("nt-dest").unwrap(),
     );
-    assert!(menu.bottom() <= slot.top(), "above the sentence");
+    assert!(menu.top() >= slot.bottom(), "the task stays in view");
     // Esc closes the picker, not the composer.
     vcx.simulate_keystrokes("escape");
     draw(vcx);
@@ -1413,34 +1536,27 @@ fn files_and_images_attach_show_as_chips_and_come_off(cx: &mut TestAppContext) {
     assert!(drawn(vcx, "nt-attachment:shot.png"));
     assert!(drawn(vcx, "nt-attachment:spec.md"));
 
-    // ⌘V of a screenshot attaches it; text pastes as text.
+    // ⌘V of a screenshot puts it at the cursor; text pastes as text.
     let png = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
-    let took =
-        vcx.update(|_, cx| c.update(cx, |c, cx| c.paste(&ClipboardItem::new_image(&png), cx)));
-    assert!(took);
-    let took = vcx.update(|_, cx| {
-        c.update(cx, |c, cx| {
-            c.paste(&ClipboardItem::new_string("hi".into()), cx)
-        })
-    });
-    assert!(!took, "text goes in the task");
-    draw(vcx);
-    let names = attached(&c, vcx);
-    assert_eq!(names.len(), 3);
+    let paste = |item: ClipboardItem, vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| c.update(cx, |c, cx| c.paste(&item, window, cx)))
+    };
+    vcx.simulate_input("Like");
+    assert!(paste(ClipboardItem::new_image(&png), vcx));
+    vcx.simulate_input("please");
     assert!(
-        names[2].starts_with("clipboard-") && names[2].ends_with(".png"),
-        "{names:?}"
+        !paste(ClipboardItem::new_string("hi".into()), vcx),
+        "text goes in the task"
     );
-    vcx.update(|_, cx| {
-        let a = &c.read(cx).attachments()[2];
-        assert!(a.is_image());
-        assert_eq!(a.source, AttachmentSource::Bytes(Arc::new(vec![1, 2, 3])));
-    });
+    draw(vcx);
+    assert_eq!(prompt_text(&c, vcx), "Like [Image #1] please");
+    assert!(drawn(vcx, "pasted-image:1"), "in the text, not under it");
+    assert_eq!(attached(&c, vcx).len(), 2);
 
     // × takes one off.
     click(vcx, "nt-attachment-remove:spec.md");
     assert!(!drawn(vcx, "nt-attachment:spec.md"));
-    assert_eq!(attached(&c, vcx).len(), 2);
+    assert_eq!(attached(&c, vcx).len(), 1);
 
     // A plain terminal gets no task: no paperclip, no chips, no pastes.
     click(vcx, "nt-options");
@@ -1448,9 +1564,7 @@ fn files_and_images_attach_show_as_chips_and_come_off(cx: &mut TestAppContext) {
     draw(vcx);
     assert!(!drawn(vcx, "nt-attach"));
     assert!(!drawn(vcx, "nt-attachments"));
-    let took =
-        vcx.update(|_, cx| c.update(cx, |c, cx| c.paste(&ClipboardItem::new_image(&png), cx)));
-    assert!(!took);
+    assert!(!paste(ClipboardItem::new_image(&png), vcx));
     // Back to an agent: they are still there.
     vcx.update(|_, cx| c.update(cx, |c, cx| c.set_agent(StepKind::Agent, cx)));
     draw(vcx);
@@ -1465,11 +1579,9 @@ fn a_failed_upload_stops_before_the_worktree_and_keeps_the_files(cx: &mut TestAp
     click(vcx, "threads-new");
     let c = composer(&root, vcx);
     vcx.simulate_input("Fix the layout");
-    vcx.update(|_, cx| {
-        c.update(cx, |c, cx| {
-            c.attach_bytes("clipboard-1.png".into(), vec![1, 2, 3], cx)
-        })
-    });
+    let png = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+    let item = ClipboardItem::new_image(&png);
+    assert!(vcx.update(|window, cx| c.update(cx, |c, cx| c.paste(&item, window, cx))));
     draw(vcx);
     vcx.update(|window, cx| c.update(cx, |c, cx| c.submit(window, cx)));
     draw(vcx);
@@ -1499,14 +1611,13 @@ fn a_failed_upload_stops_before_the_worktree_and_keeps_the_files(cx: &mut TestAp
         );
         assert!(p.rows[2].state.is_none(), "no worktree was made");
         let err = p.error.clone().unwrap();
-        assert!(err.starts_with("Could not upload clipboard-1.png"), "{err}");
+        assert!(err.starts_with("Could not upload clipboard-"), "{err}");
     });
     assert!(drawn(vcx, "nt-retry"));
 
     // Back to the draft: the task and its files.
     click(vcx, "nt-back");
     assert!(drawn(vcx, "nt-composer"));
-    assert_eq!(prompt_text(&c, vcx), "Fix the layout");
-    assert_eq!(attached(&c, vcx), vec!["clipboard-1.png"]);
-    assert!(drawn(vcx, "nt-attachment:clipboard-1.png"));
+    assert_eq!(prompt_text(&c, vcx), "Fix the layout [Image #1] ");
+    assert!(drawn(vcx, "pasted-image:1"));
 }

@@ -95,6 +95,12 @@ scripts/check-version.sh                                  # version changes
 cargo deny --locked check licenses                        # dependency changes
 ```
 
+Run `export CARGO_INCREMENTAL=0` in the same shell command as these (CI sets it
+too): each mix of packages and features gets its own incremental cache, Cargo
+never deletes old ones, and `target/` grows by tens of GB in a day. Run
+`cargo clean` in a worktree you are done with, once nothing is running from its
+`target/`.
+
 Don't run the whole workspace's tests locally: the e2e tests make it slow and
 CI runs them on every PR. The `make-pr` skill has the full PR recipe
 (branch, checks, one release-notes label).

@@ -25,6 +25,7 @@ use gpui_component::{Disableable as _, Sizable as _};
 use super::folder_path_input::{FolderInputEvent, FolderPathInput};
 use super::new_worktree_dialog::NewWorktreeDialog;
 use super::remove_worktree_dialog::RemoveWorktreeDialog;
+use super::resume_chat_dialog::ResumeChatDialog;
 use super::workspace_dialog::WorkspaceDialog;
 use super::worktree_switcher::WorktreeSwitcher;
 use crate::actions::Dismiss;
@@ -559,6 +560,7 @@ pub struct DialogLayer {
     add_project: Option<(AddProjectRequest, Entity<AddProjectDialog>)>,
     workspace: Option<(WorkspaceDialogRequest, Entity<WorkspaceDialog>)>,
     remove: Option<(WorktreeRef, Entity<RemoveWorktreeDialog>)>,
+    resume: Option<(WorktreeRef, Entity<ResumeChatDialog>)>,
     _subs: Vec<Subscription>,
 }
 
@@ -599,6 +601,7 @@ impl DialogLayer {
             add_project: None,
             workspace: None,
             remove: None,
+            resume: None,
             _subs: subs,
         }
     }
@@ -622,17 +625,22 @@ impl DialogLayer {
     pub fn remove_worktree(&self) -> Option<&Entity<RemoveWorktreeDialog>> {
         self.remove.as_ref().map(|(_, v)| v)
     }
+
+    pub fn resume_chat(&self) -> Option<&Entity<ResumeChatDialog>> {
+        self.resume.as_ref().map(|(_, v)| v)
+    }
 }
 
 impl Render for DialogLayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (switcher, nw, ap, rm) = {
+        let (switcher, nw, ap, rm, resume) = {
             let l = self.state.layout.read(cx);
             (
                 l.switcher_open,
                 l.new_worktree.clone(),
                 l.add_project.clone(),
                 l.remove_worktree.clone(),
+                l.resume_chat.clone(),
             )
         };
         let ws = self.state.floating.read(cx).request.clone();
@@ -653,6 +661,9 @@ impl Render for DialogLayer {
         sync(&mut self.remove, rm, |r| {
             cx.new(|cx| RemoveWorktreeDialog::new(r, window, cx))
         });
+        sync(&mut self.resume, resume, |r| {
+            cx.new(|cx| ResumeChatDialog::new(r, window, cx))
+        });
         let views: Vec<AnyElement> = [
             self.new_worktree
                 .as_ref()
@@ -664,6 +675,9 @@ impl Render for DialogLayer {
                 .as_ref()
                 .map(|(_, v)| v.clone().into_any_element()),
             self.remove
+                .as_ref()
+                .map(|(_, v)| v.clone().into_any_element()),
+            self.resume
                 .as_ref()
                 .map(|(_, v)| v.clone().into_any_element()),
             self.switcher.clone().map(|v| v.into_any_element()),

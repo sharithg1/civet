@@ -23,13 +23,20 @@ pub enum AgentStatus {
     Done,
     /// Alive but quiet with no pending prompt (e.g. at a shell prompt).
     Idle,
+    /// Its process failed or a turn ended in an error. Only chats
+    /// ([`crate::PaneInfo::is_chat`]) report it, so only clients of
+    /// [`crate::CHAT_MIN_CLIENT_VERSION`] see it.
+    Failed,
 }
 
 impl AgentStatus {
     /// True for states that should draw the user's attention (and, on a
     /// transition into them, may trigger a desktop notification).
     pub fn wants_attention(self) -> bool {
-        matches!(self, AgentStatus::NeedsInput | AgentStatus::Done)
+        matches!(
+            self,
+            AgentStatus::NeedsInput | AgentStatus::Done | AgentStatus::Failed
+        )
     }
 
     /// Stable lowercase label (same as the JSON form).
@@ -40,6 +47,7 @@ impl AgentStatus {
             AgentStatus::NeedsInput => "needsInput",
             AgentStatus::Done => "done",
             AgentStatus::Idle => "idle",
+            AgentStatus::Failed => "failed",
         }
     }
 }

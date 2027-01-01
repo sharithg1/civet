@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "content_shots"
 required-features = ["screenshot"]
 
+[[example]]
+name = "chat_shots"
+required-features = ["screenshot"]
+
 [dependencies]
 anyhow.workspace = true
 # Local days for the usage roll-ups (logic/usage.rs). MIT / Apache-2.0.
@@ -61,6 +65,9 @@ markdown = "1.0.0"
 tree-sitter = "=0.26.13"
 # Find-in-terminal regexes, path / URL detection (MIT / Apache-2.0).
 regex = "1.13"
+# Thumbnails of the images in a chat's messages (views/pictures.rs), in the
+# formats agents take. Already in the graph via GPUI; MIT / Apache-2.0.
+image = { version = "0.25.9", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 rust-embed.workspace = true
 # The one-time import of the Tauri app's WebKit localStorage (saved hosts,
 # prefs), as Boa does. MIT.

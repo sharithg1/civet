@@ -778,9 +778,7 @@ impl HostManager {
     }
 
     fn agent_attention(&self, host: &Arc<Host>, e: &AgentStatusEvent) {
-        if !matches!(e.status, AgentStatus::Done | AgentStatus::NeedsInput)
-            || e.previous == e.status
-        {
+        if !e.status.wants_attention() || e.previous == e.status {
             return;
         }
         let (title, worktree) = {
@@ -837,6 +835,7 @@ impl HostManager {
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| match e.status {
                 AgentStatus::Done => "Agent finished".to_string(),
+                AgentStatus::Failed => "Agent failed".to_string(),
                 _ => "Agent needs input".to_string(),
             });
         self.inner.ui.notify(&title, &body);
@@ -1693,6 +1692,27 @@ impl HostManager {
         )
     }
 
+    /// The contents of the regular file at `path` on the host (absolute),
+    /// anywhere on it. `invalidArgument` when it is larger than one slice
+    /// ([`civet_proto::MAX_FILE_CHUNK_BYTES`]).
+    pub async fn read_host_file(&self, host_id: &str, path: String) -> Result<Vec<u8>, CmdError> {
+        self.check_daemon_version(host_id, civet_proto::HOST_FILE_MIN_DAEMON_VERSION)?;
+        let request = Request::ReadHostFile {
+            path,
+            cwd: None,
+            offset: 0,
+            len: civet_proto::MAX_FILE_CHUNK_BYTES,
+        };
+        let (size, data) = expect_response!(
+            self.request(host_id, request).await?,
+            Response::HostFileChunk(c) => (c.size, c.data)
+        )?;
+        if data.len() as u64 != size {
+            return Err(CmdError::new("invalidArgument", "the file is too large"));
+        }
+        Ok(data)
+    }
+
     /// Copy a file from anywhere on the host into `dir` on this Mac, under
     /// its own name or "name (2).ext"… when that is taken (nothing is
     /// replaced). A failed download leaves nothing behind. The new file.
@@ -1983,6 +2003,131 @@ impl HostManager {
             trigger,
         };
         expect_response!(self.request(host_id, request).await?, Response::QueuedPrompt(p) => p)
+    }
+
+    // ----- chats (docs/CHAT.md) -----
+
+    /// Whether the host's daemon runs agent chats; without them Claude
+    /// starts in a terminal.
+    pub fn has_chats(&self, host_id: &str) -> bool {
+        self.check_daemon_version(host_id, civet_proto::CHAT_MIN_DAEMON_VERSION)
+            .is_ok()
+    }
+
+    async fn chat_request(&self, host_id: &str, request: Request) -> Result<Response, CmdError> {
+        self.check_daemon_version(host_id, civet_proto::CHAT_MIN_DAEMON_VERSION)?;
+        self.request(host_id, request).await
+    }
+
+    /// Start (or resume) an agent chat.
+    pub async fn start_chat(
+        &self,
+        host_id: &str,
+        req: civet_proto::StartChatRequest,
+    ) -> Result<PaneInfo, CmdError> {
+        let resp = self
+            .chat_request(host_id, Request::StartChat(Box::new(req)))
+            .await?;
+        expect_response!(resp, Response::PaneSpawned(p) => p)
+    }
+
+    /// What changed in a chat since `since` of `epoch`, waiting up to
+    /// `wait_ms` for a change.
+    pub async fn read_chat(
+        &self,
+        host_id: &str,
+        pane: PaneId,
+        epoch: u64,
+        since: u64,
+        wait_ms: u32,
+    ) -> Result<civet_proto::ChatPage, CmdError> {
+        let req = Request::ReadChat {
+            pane,
+            epoch,
+            since,
+            wait_ms,
+        };
+        expect_response!(self.chat_request(host_id, req).await?, Response::Chat(p) => *p)
+    }
+
+    /// Items of a chat older than `before`.
+    pub async fn read_chat_before(
+        &self,
+        host_id: &str,
+        pane: PaneId,
+        before: u64,
+    ) -> Result<civet_proto::ChatPage, CmdError> {
+        let req = Request::ReadChatBefore { pane, before };
+        expect_response!(self.chat_request(host_id, req).await?, Response::Chat(p) => *p)
+    }
+
+    /// Send a message to a chat's agent.
+    pub async fn send_chat(
+        &self,
+        host_id: &str,
+        pane: PaneId,
+        input: civet_proto::ChatInput,
+    ) -> Result<(), CmdError> {
+        let req = Request::SendChat { pane, input };
+        expect_response!(self.chat_request(host_id, req).await?, Response::Ok => ())
+    }
+
+    /// Stop a chat's turn.
+    pub async fn interrupt_chat(&self, host_id: &str, pane: PaneId) -> Result<(), CmdError> {
+        let req = Request::InterruptChat { pane };
+        expect_response!(self.chat_request(host_id, req).await?, Response::Ok => ())
+    }
+
+    /// Answer what a chat asks.
+    pub async fn answer_chat(
+        &self,
+        host_id: &str,
+        pane: PaneId,
+        ask: String,
+        answer: civet_proto::ChatAnswer,
+    ) -> Result<(), CmdError> {
+        let req = Request::AnswerChat { pane, ask, answer };
+        expect_response!(self.chat_request(host_id, req).await?, Response::Ok => ())
+    }
+
+    /// Change a chat's model or permission mode.
+    pub async fn set_chat_option(
+        &self,
+        host_id: &str,
+        pane: PaneId,
+        setting: civet_proto::ChatSetting,
+    ) -> Result<(), CmdError> {
+        let req = Request::SetChatOption { pane, setting };
+        expect_response!(self.chat_request(host_id, req).await?, Response::Ok => ())
+    }
+
+    /// End a chat's process, keeping the chat.
+    pub async fn stop_chat(&self, host_id: &str, pane: PaneId) -> Result<(), CmdError> {
+        let req = Request::StopChat { pane };
+        expect_response!(self.chat_request(host_id, req).await?, Response::Ok => ())
+    }
+
+    /// Past conversations in a worktree, newest first; `env` is that of the
+    /// agent's command.
+    pub async fn list_chat_sessions(
+        &self,
+        host_id: &str,
+        worktree: WorktreeId,
+        env: Vec<(String, String)>,
+    ) -> Result<Vec<civet_proto::ChatSession>, CmdError> {
+        let req = Request::ListChatSessions { worktree, env };
+        expect_response!(self.chat_request(host_id, req).await?, Response::ChatSessions(s) => s)
+    }
+
+    /// Hand a chat's session to the agent's own terminal UI.
+    pub async fn open_chat_in_terminal(
+        &self,
+        host_id: &str,
+        pane: PaneId,
+        size: TermSize,
+    ) -> Result<PaneInfo, CmdError> {
+        let req = Request::OpenChatInTerminal { pane, size };
+        expect_response!(self.chat_request(host_id, req).await?, Response::PaneSpawned(p) => p)
     }
 
     /// `edit_queued_prompt`

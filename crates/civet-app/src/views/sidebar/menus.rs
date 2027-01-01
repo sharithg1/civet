@@ -114,6 +114,11 @@ pub enum MenuAction {
     },
     /// "Rename…": the card's title turns into a field.
     RenameThread(String),
+    /// "Resume a conversation…" in the thread's worktree.
+    ResumeChat {
+        host_id: String,
+        worktree: String,
+    },
     /// Closes a thread's pane (asking first while its agent works).
     DeleteThread {
         host_id: String,
@@ -470,6 +475,10 @@ pub struct ThreadMenuCtx {
     /// way); not pinned: None.
     pub pin: Option<PinMoves>,
     pub kind: ThreadKind,
+    /// A chat: Ask or Task is what it was started as.
+    pub chat: bool,
+    /// Its host runs chats: past conversations can be resumed.
+    pub resume: bool,
     pub pr: Option<PullRequestInfo>,
     /// Its own worktree's branch (None: the main checkout or a folder).
     pub branch: Option<String>,
@@ -570,17 +579,19 @@ pub fn thread_menu(c: &ThreadMenuCtx) -> Vec<MenuEntry> {
     if !c.archived {
         m.push(MenuEntry::Separator);
     }
-    m.push(item(
-        label,
-        Some(match kind {
-            ThreadKind::Ask => IconName::MessageCircleQuestionMark,
-            ThreadKind::Task => IconName::SquarePen,
-        }),
-        MenuAction::SetThreadKind {
-            key: c.snooze_key.clone(),
-            kind,
-        },
-    ));
+    if !c.chat {
+        m.push(item(
+            label,
+            Some(match kind {
+                ThreadKind::Ask => IconName::MessageCircleQuestionMark,
+                ThreadKind::Task => IconName::SquarePen,
+            }),
+            MenuAction::SetThreadKind {
+                key: c.snooze_key.clone(),
+                kind,
+            },
+        ));
+    }
     if !c.archived {
         m.push(item(
             "Archive thread",
@@ -588,6 +599,17 @@ pub fn thread_menu(c: &ThreadMenuCtx) -> Vec<MenuEntry> {
             MenuAction::ArchiveThread {
                 key: key.clone(),
                 archived: true,
+            },
+        ));
+    }
+    if c.resume {
+        m.push(MenuEntry::Separator);
+        m.push(item(
+            "Resume a conversation…",
+            Some(IconName::RotateCcwClock),
+            MenuAction::ResumeChat {
+                host_id: h.clone(),
+                worktree: c.worktree.clone(),
             },
         ));
     }
@@ -639,6 +661,9 @@ pub fn run(action: &MenuAction, cx: &mut App) {
     match action.clone() {
         MenuAction::AddProject(h) => layout.update(cx, |l, cx| {
             l.set_add_project(Some(AddProjectRequest { host_id: Some(h) }), cx)
+        }),
+        MenuAction::ResumeChat { host_id, worktree } => layout.update(cx, |l, cx| {
+            l.set_resume_chat(Some(WorktreeRef { host_id, worktree }), cx)
         }),
         MenuAction::NewWorkspace(h) => state.floating.update(cx, |f, cx| f.open(Some(h), None, cx)),
         MenuAction::ConnectHost => layout.update(cx, |l, cx| l.set_show_connect(true, cx)),

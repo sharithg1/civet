@@ -20,6 +20,8 @@
 //!   queued until the agent is next done
 //!   ([`SessionManager::queue_prompt`]), pushed as
 //!   [`civet_proto::Event::PromptQueue`].
+//! * **Agent chats**: conversations with an agent run headless, read as a
+//!   log (`chat`, [`SessionManager::start_chat`]).
 //! * **Agent activity timeline** per worktree: each turn's times, status and
 //!   the files it changed (see `activity.rs`).
 //!
@@ -29,6 +31,7 @@
 
 mod activity;
 mod changes;
+mod chat;
 mod error;
 mod fileops;
 mod files;
@@ -44,6 +47,7 @@ mod status;
 mod subscription;
 mod sys;
 mod templates;
+pub mod transcripts;
 mod watch;
 mod workspaces;
 
@@ -93,6 +97,15 @@ pub struct SessionConfig {
     /// civet`, e.g. `civet handoff`): the daemon's own binary. None = no
     /// `civet` shim. Default None.
     pub cli_program: Option<PathBuf>,
+    /// A chat's idle process is stopped after this long; the next message
+    /// resumes it. Default 30 min.
+    pub chat_idle_stop: Duration,
+    /// A chat's process that has not ended its turn this long after an
+    /// interrupt is ended. Default 10 s.
+    pub chat_interrupt_grace: Duration,
+    /// Where Claude Code keeps its sessions. Default:
+    /// [`transcripts::claude_projects_dir`].
+    pub claude_projects: Option<PathBuf>,
 }
 
 impl SessionConfig {
@@ -106,6 +119,9 @@ impl SessionConfig {
             git: PathBuf::from("git"),
             worktree_poll: Duration::from_secs(2),
             cli_program: None,
+            chat_idle_stop: Duration::from_secs(30 * 60),
+            chat_interrupt_grace: Duration::from_secs(10),
+            claude_projects: transcripts::claude_projects_dir(),
         }
     }
 

@@ -756,11 +756,8 @@ impl Sidebar {
         let now = now_ms();
         let f = c.facts;
         let bright = f.selected || f.status.is_live();
-        // The composer showing a thread it prepares: that card is lit.
-        let lit = f.selected && {
-            let l = self.state.layout.read(cx);
-            l.new_thread.is_none() || l.pending_thread.is_none()
-        };
+        // The New thread page is what shows, not this thread.
+        let lit = f.selected && self.state.layout.read(cx).new_thread.is_none();
         let hover = p.hover;
         let age_color = if f.status.wants_attention() {
             p.status_wait
@@ -977,9 +974,8 @@ impl Sidebar {
             .when(renaming.is_none(), |d| {
                 d.on_click(move |_, window, cx| {
                     // The thread in focus and shown already: just the keys
-                    // back from the composer (the host stats over it aside).
-                    let covered =
-                        AppState::try_global(cx).is_some_and(|s| s.layout.read(cx).stats_open);
+                    // back.
+                    let covered = AppState::try_global(cx).is_some_and(|s| s.tab_covered(cx));
                     if focused && !covered {
                         window.dispatch_action(Box::new(crate::actions::FocusPane), cx);
                         return;
@@ -1007,6 +1003,8 @@ impl Sidebar {
             archived: f.archived.is_some(),
             pin: pin_moves,
             kind: c.kind,
+            chat: self.state.store.read(cx).is_chat(&c.host_id, c.pane),
+            resume: self.state.store.read(cx).has_chats(&c.host_id),
             pr: c.pull.clone(),
             branch: c.linked.then(|| c.branch.clone()),
         })));
@@ -1162,8 +1160,8 @@ impl Sidebar {
                 (format!("No agent threads in {name}."), open)
             }
             None => (
-                "No agent threads yet. A thread is a Claude Code or Codex session in \
-                 any project: start one with New thread (⌥N) above."
+                "No threads yet. A thread is a chat with Claude in any project: \
+                 start one with New thread (⌥N) above."
                     .to_owned(),
                 None,
             ),

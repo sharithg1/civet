@@ -55,6 +55,7 @@
 pub mod activity;
 pub mod agent;
 pub mod bootstrap;
+pub mod chat;
 pub mod control;
 pub mod error;
 pub mod frame;
@@ -75,6 +76,14 @@ pub use agent::{
     parse_status_file,
 };
 pub use bootstrap::{BOOTSTRAP_FORMAT, BootstrapInfo};
+pub use chat::{
+    ChatAnswer, ChatAsk, ChatAskKind, ChatBody, ChatCatalog, ChatChange, ChatCommand, ChatContext,
+    ChatDelivery, ChatEdit, ChatInput, ChatItem, ChatLimit, ChatNotice, ChatNoticeKind, ChatOption,
+    ChatOutcome, ChatPage, ChatProcess, ChatQuestion, ChatSession, ChatSetting, ChatState,
+    ChatTask, ChatText, ChatTodo, ChatTodoState, ChatTool, ChatToolDetail, ChatToolState,
+    MAX_CHAT_ITEMS, MAX_CHAT_TEXT_BYTES, MAX_CHAT_WAIT_MS, StartChatRequest, image_mark,
+    image_marks, without_image_marks,
+};
 pub use control::{
     AgentStatusEvent, CheckState, CommandSpec, ConflictSide, ControlRequest, ControlResponse,
     CreatePullRequest, DaemonInfo, DirListing, ErrorCode, Event, FileChunk, FileEntry, FileKind,
@@ -243,6 +252,16 @@ pub const MAX_WORKSPACE_ROOTS: usize = 32;
 /// protocol 1 after [`Request::SetWorkspaceRoots`]); older ones keep file
 /// tabs read-only.
 pub const SAVE_FILE_MIN_DAEMON_VERSION: &str = "0.11.0";
+
+/// Oldest daemon that runs agent chats: [`Request::StartChat`] and the
+/// requests after it (appended within protocol 1 after
+/// [`Request::SaveFile`]). Older ones run the agent in a terminal.
+pub const CHAT_MIN_DAEMON_VERSION: &str = "0.23.0";
+
+/// Oldest client that knows chats ([`PaneInfo::is_chat`],
+/// [`AgentStatus::Failed`]). Older ones are never told about them: the
+/// daemon leaves chat panes out of [`Response::Panes`] and of events.
+pub const CHAT_MIN_CLIENT_VERSION: &str = "0.23.0";
 
 /// The hash [`Request::SaveFile`] compares: SHA-256 of `data`, lower-case
 /// hex. Client and daemon must compute it the same way, so it lives here.

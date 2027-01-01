@@ -19,7 +19,7 @@ use gpui::{AppContext as _, Entity, TestAppContext};
 use super::*;
 use crate::app_state::AppState;
 use crate::logic::worktree_view::tests::pane;
-use crate::models::prefs::{PrefValues, Prefs};
+use crate::models::prefs::{AgentKind, PrefValues, Prefs};
 use crate::models::saved_hosts::SavedHosts;
 
 /// A connector that never connects.
@@ -552,10 +552,7 @@ fn closing_a_busy_agent_asks_first(cx: &mut TestAppContext) {
     });
     let confirm = cx.read(|cx| state.layout.read(cx).confirm.clone()).unwrap();
     assert_eq!(confirm.title, "Stop running agent?");
-    assert_eq!(
-        confirm.body,
-        "claude is still working. Closing sends SIGHUP to it."
-    );
+    assert_eq!(confirm.body, "claude is still working. Closing ends it.");
     assert_eq!(confirm.confirm_label, "Close anyway");
 }
 
@@ -635,6 +632,7 @@ fn a_folder_project_has_no_worktrees(cx: &mut TestAppContext) {
                 base: None,
                 steps: vec![],
                 prompt: String::new(),
+                files: Vec::new(),
                 setup: false,
                 auto_branch: false,
                 reuse: None,
@@ -862,4 +860,104 @@ fn restored_tabs_on_this_mac_need_no_forward(cx: &mut TestAppContext) {
             assert!(!b.needs_forward, "{key:?}");
         }
     });
+}
+
+/// [`pane_in`] as a chat.
+fn chat_in(id: u64, worktree: &str) -> Pane {
+    let mut p = pane_in(id, worktree);
+    p.info.agent = Some("claude".into());
+    p.info.size.cols = 0;
+    p.info.size.rows = 0;
+    p
+}
+
+#[gpui::test]
+fn a_chat_outlives_its_daemon_with_its_tab_and_prefs(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (state, store) = seeded(cx);
+    let chat = chat_in(3, "a").info;
+    let key = crate::logic::threads::thread_key("h", chat.id, chat.created_at_ms);
+    state.prefs.update(cx, |p, cx| {
+        p.update(cx, |v| {
+            v.pinned_threads.push(key.clone());
+            v.chat_drafts.insert(key.clone(), "half a thought".into());
+        })
+    });
+    let kept = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let v = state.prefs.read(cx).get();
+            (v.pinned_threads.len(), v.chat_drafts.len())
+        })
+    };
+    let restart = |s: &mut Store, id: &str, cx: &mut gpui::Context<Store>| {
+        let mut e = host_event(HostState::Connected);
+        e.instance_id = Some(id.into());
+        s.on_host_state(e, cx);
+    };
+    store.update(cx, |s, cx| {
+        restart(s, "one", cx);
+        s.add_pane_snapshot("h", chat.clone(), cx);
+        s.select_worktree("h", "a", cx);
+        assert_eq!(tab_panes(s, "a").len(), 3);
+        restart(s, "two", cx);
+        // The terminals went; the chat waits for the new list.
+        assert_eq!(tab_panes(s, "a"), [[PaneId(3)]]);
+        s.apply_pane_list("h", vec![chat.clone()], cx);
+        assert_eq!(tab_panes(s, "a"), [[PaneId(3)]]);
+        assert!(s.is_chat("h", PaneId(3)));
+        // At rest it loses nothing in a restart; working, it does.
+        s.panes
+            .get_mut("h")
+            .unwrap()
+            .get_mut(&PaneId(3))
+            .unwrap()
+            .info
+            .status = AgentStatus::Done;
+        assert_eq!(s.live_pane_count("h"), 0);
+        s.panes
+            .get_mut("h")
+            .unwrap()
+            .get_mut(&PaneId(3))
+            .unwrap()
+            .info
+            .status = AgentStatus::Running;
+        assert_eq!(s.live_pane_count("h"), 1);
+    });
+    assert_eq!(kept(cx), (1, 1));
+    // Its id went to another pane: that one gets none of it.
+    store.update(cx, |s, cx| {
+        let mut other = pane_in(3, "b").info;
+        other.created_at_ms = chat.created_at_ms + 5;
+        s.apply_pane_list("h", vec![other], cx);
+        assert!(tab_panes(s, "a").is_empty());
+        assert!(s.pane("h", PaneId(3)).is_some_and(|p| !p.is_chat()));
+    });
+    assert_eq!(kept(cx), (0, 0));
+}
+
+#[gpui::test]
+fn claude_is_a_chat_in_the_threads_view_on_daemons_that_have_them(cx: &mut TestAppContext) {
+    let (state, store) = seeded(cx);
+    let chat = |kind, cx: &mut TestAppContext| {
+        store.read_with(cx, |s, cx| s.starts_chat("h", Some(kind), cx))
+    };
+    let threads = |on, cx: &mut TestAppContext| {
+        state
+            .prefs
+            .update(cx, |p, cx| p.update(cx, |v| v.threads_sidebar = on))
+    };
+    let version = |v: Option<&str>, cx: &mut TestAppContext| {
+        let v = v.map(str::to_owned);
+        store.update(cx, |s, _| s.hosts.get_mut("h").unwrap().daemon_version = v)
+    };
+    threads(true, cx);
+    version(None, cx);
+    assert!(!chat(AgentKind::Claude, cx), "a daemon that hasn't said");
+    version(Some("0.22.0"), cx);
+    assert!(!chat(AgentKind::Claude, cx), "an old daemon: the terminal");
+    version(Some(civet_proto::CHAT_MIN_DAEMON_VERSION), cx);
+    assert!(chat(AgentKind::Claude, cx));
+    assert!(!chat(AgentKind::Codex, cx));
+    threads(false, cx);
+    assert!(!chat(AgentKind::Claude, cx), "the classic sidebar");
 }

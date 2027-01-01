@@ -73,6 +73,7 @@ pub fn pane_dot(p: Option<&Pane>, connected: bool) -> DotKind {
     }
     match p.status {
         AgentStatus::NeedsInput => DotKind::Wait,
+        AgentStatus::Failed => DotKind::Err,
         AgentStatus::Running => DotKind::Run,
         _ => DotKind::Idle,
     }
@@ -92,6 +93,7 @@ pub fn worktree_dot<'a>(
     match unread {
         Some(AgentStatus::Done) => kinds.push(DotKind::Ok),
         Some(AgentStatus::NeedsInput) => kinds.push(DotKind::Wait),
+        Some(AgentStatus::Failed) => kinds.push(DotKind::Err),
         _ => {}
     }
     [DotKind::Wait, DotKind::Err, DotKind::Run, DotKind::Ok]

@@ -15,7 +15,8 @@ pub enum IndicatorStatus {
 pub fn indicator_for(status: AgentStatus) -> IndicatorStatus {
     match status {
         AgentStatus::Running => IndicatorStatus::Working,
-        AgentStatus::NeedsInput => IndicatorStatus::Permission,
+        // A failed chat waits for the user as a prompt does.
+        AgentStatus::NeedsInput | AgentStatus::Failed => IndicatorStatus::Permission,
         AgentStatus::Done => IndicatorStatus::Done,
         AgentStatus::Idle => IndicatorStatus::Active,
         AgentStatus::Unknown => IndicatorStatus::Inactive,
@@ -24,7 +25,8 @@ pub fn indicator_for(status: AgentStatus) -> IndicatorStatus {
 
 fn priority(s: AgentStatus) -> u8 {
     match s {
-        AgentStatus::NeedsInput => 4,
+        AgentStatus::NeedsInput => 5,
+        AgentStatus::Failed => 4,
         AgentStatus::Running => 3,
         AgentStatus::Done => 2,
         AgentStatus::Idle => 1,
@@ -48,6 +50,7 @@ pub fn status_label(status: AgentStatus) -> &'static str {
         AgentStatus::Running => "Running",
         AgentStatus::NeedsInput => "Needs input",
         AgentStatus::Done => "Done",
+        AgentStatus::Failed => "Failed",
         AgentStatus::Idle => "Idle",
         AgentStatus::Unknown => "No agent activity",
     }

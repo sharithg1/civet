@@ -1,11 +1,12 @@
 //! The experimental threads view's "New thread" (`threadsSidebar` pref): a
-//! task-first composer docked under the thread in front, which stays in
-//! view and usable (the classic sidebar keeps the "New worktree" dialog).
+//! page in place of the work area, the chat before its first message (the
+//! classic sidebar keeps the "New worktree" dialog). Going to any thread or
+//! tab leaves it, and the draft stays.
 //!
 //! What to do goes in the box; where and how is one sentence under it,
 //! "Claude works on civet in a new worktree on This Mac.", whose underlined
-//! words are pickers: the agent (Claude / Codex / a plain terminal), the
-//! project (one entry per project, whatever hosts have it), where it runs
+//! words are pickers: the agent (once more than one has a chat,
+//! [`CHAT_AGENTS`]; the others run in tabs), the project (one entry per project, whatever hosts have it), where it runs
 //! (a new worktree, one of the project's, or its original checkout, only
 //! ever when picked) and the machine. The line under it says exactly which
 //! branch or directory that is. A folder project or a workspace has no
@@ -17,11 +18,11 @@
 //!
 //! "Options" edits the branch and its base, the startup commands, the
 //! worktree template's setup, and "Save as default for <project>" (steps
-//! and base, `create_steps` / `create_bases`). ⌘↩ or the button starts it
+//! and base, `create_steps` / `create_bases`). ↩ (⇧↩ is a new line) or the button starts it
 //! through `Store::create_worktree_with_steps`; on a disconnected machine
 //! it reconnects first.
 //!
-//! Then the panel shows the store's real stages as they start and end, with
+//! Then the page shows the store's real stages as they start and end, with
 //! the thread listed on top of the sidebar (`Layout::pending_thread`).
 //! Ready: the composer closes on the new thread, unless it was hidden
 //! meanwhile (the user is elsewhere: the thread is just listed). A failure
@@ -45,11 +46,12 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use civet_client::events::RepoKind;
+use civet_proto::without_image_marks;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardEntry, ClipboardItem, Context, Div, Entity, ExternalPaths,
-    FocusHandle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, PathPromptOptions, SharedString,
-    Stateful, StyledText, Subscription, Window, div, px,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, ExternalPaths, FocusHandle, FontWeight,
+    HighlightStyle, Hsla, KeyDownEvent, PathPromptOptions, SharedString, Stateful, StyledText,
+    Subscription, Window, div, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -65,7 +67,6 @@ use super::sidebar::threads::{busy_task, last_thread_in, project_home};
 use crate::app_state::AppState;
 use crate::logic::attachments::{self, Attachment};
 use crate::logic::branch_name::{branch_name_error, free_branch};
-use crate::logic::file_drop::clipboard_image_name;
 use crate::logic::worktree_view::{short_path, worktree_branch};
 use crate::models::layout::{NewWorktreeRequest, PendingThread, WorktreeRef};
 use crate::models::prefs::{
@@ -79,6 +80,7 @@ use crate::theme::{ActivePalette as _, ButtonDisabledExt as _};
 use crate::views::chrome::{
     IconName, agent_logo, icon, icon_button, kbd, project_tile, ring_glyph,
 };
+use crate::views::pasted_images::{Paste, PastedImages};
 
 const TASK_HINT: &str = "What should it do?";
 const ASK_HINT: &str = "What do you want to know?";
@@ -94,6 +96,12 @@ pub enum Destination {
     /// project's or workspace's root).
     Main,
 }
+
+/// The agents a thread can be: those Civet has a chat for.
+pub const CHAT_AGENTS: [StepKind; 1] = [StepKind::Agent];
+
+/// How wide the page's column is.
+const PAGE_WIDTH: f32 = 720.;
 
 /// The composer's agent and the steps after it: the first agent step
 /// (Claude / Codex), else a plain terminal; the rest stay in order.
@@ -167,6 +175,7 @@ pub fn name_list(names: &[String]) -> String {
 /// The thread's title: the task's first line (75 characters), else
 /// `fallback` (the branch).
 pub fn thread_title(prompt: &str, fallback: &str) -> String {
+    let prompt = without_image_marks(prompt);
     let first = prompt.trim().lines().next().unwrap_or("").trim();
     if first.is_empty() {
         return fallback.to_owned();
@@ -322,7 +331,10 @@ pub struct NewThreadView {
     /// The draft's attachments, and the last id given to one.
     attachments: Vec<Attachment>,
     attachment_id: u64,
+    /// The images in the task.
+    pasted: Entity<PastedImages>,
     focus: FocusHandle,
+    drag: kit::chrome::WindowDrag,
     _subs: Vec<Subscription>,
 }
 
@@ -390,12 +402,15 @@ impl NewThreadView {
         let state = AppState::global(cx).clone();
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .rows(3)
+                .auto_grow(4, 16)
+                .submit_on_enter(true)
                 .placeholder(TASK_HINT)
         });
+        let pasted = cx.new(|cx| PastedImages::new(prompt.clone(), cx));
         let branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("Auto-generated"));
         let base_input = cx.new(|cx| InputState::new(window, cx).placeholder("HEAD"));
         let subs = vec![
+            cx.observe(&pasted, |_, _, cx| cx.notify()),
             cx.subscribe_in(
                 &prompt,
                 window,
@@ -404,9 +419,13 @@ impl NewThreadView {
                         this.touched_prompt = true;
                         cx.notify();
                     }
-                    InputEvent::PressEnter {
-                        secondary: true, ..
-                    } => this.submit(window, cx),
+                    InputEvent::PressEnter { shift: true, .. } => {}
+                    // ↩ alone starts nothing empty.
+                    InputEvent::PressEnter { secondary, .. }
+                        if *secondary || !this.prompt_text(cx).trim().is_empty() =>
+                    {
+                        this.submit(window, cx)
+                    }
                     _ => {}
                 },
             ),
@@ -471,7 +490,9 @@ impl NewThreadView {
             provision: None,
             attachments: Vec::new(),
             attachment_id: 0,
+            pasted,
             focus: cx.focus_handle(),
+            drag: kit::chrome::WindowDrag::new(),
             _subs: subs,
         };
         this.open(req, ask, window, cx);
@@ -671,6 +692,22 @@ impl NewThreadView {
             Destination::Existing => self.existing.clone(),
             Destination::Main => home(),
         }
+    }
+
+    /// The checkout whose past conversations "Resume" lists: the one the
+    /// thread would run in, else the original one. None when its Claude
+    /// wouldn't be a chat.
+    pub fn resume_target(&self, cx: &App) -> Option<WorktreeRef> {
+        let store = self.state.store.read(cx);
+        if self.ask || !store.starts_chat(&self.host_id, step_agent(self.agent), cx) {
+            return None;
+        }
+        Some(WorktreeRef {
+            host_id: self.host_id.clone(),
+            worktree: self
+                .target_worktree(cx)
+                .or_else(|| project_home(store, &self.host_id, &self.repo))?,
+        })
     }
 
     /// Another Task working in the target checkout: (where, its title).
@@ -929,7 +966,9 @@ impl NewThreadView {
             .into_iter()
             .map(|s| self.cmd_row(s, window, cx))
             .collect();
-        if self.ask && step_agent(self.agent).is_none() {
+        // Codex or a plain terminal (a default the dialog saved) is a tab,
+        // not a thread.
+        if !CHAT_AGENTS.contains(&self.agent) {
             self.set_agent(StepKind::Agent, cx);
             self.touched_steps = false;
         }
@@ -1102,55 +1141,30 @@ impl NewThreadView {
         }
     }
 
-    /// Attaches pasted data (a screenshot) as `name`.
-    pub fn attach_bytes(&mut self, name: String, data: Vec<u8>, cx: &mut Context<Self>) {
-        if self.provision.is_some() || !self.takes_attachments() || data.is_empty() {
-            return;
-        }
-        self.attachment_id += 1;
-        self.attachments
-            .push(Attachment::bytes(self.attachment_id, name, data));
-        cx.notify();
-    }
-
     pub fn remove_attachment(&mut self, id: u64, cx: &mut Context<Self>) {
         self.attachments.retain(|a| a.id != id);
         cx.notify();
     }
 
-    /// ⌘V in the task: files copied in the Finder, or an image with no
-    /// text (a screenshot), become attachments; whether it took the paste
-    /// (text pastes as text).
-    pub fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
-        if !self.takes_attachments() {
+    /// ⌘V in the task: images (a screenshot, or copied in the Finder) go
+    /// in the text at the cursor, other files with it; whether it took the
+    /// paste (text pastes as text).
+    pub fn paste(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.provision.is_some() || !self.takes_attachments() {
             return false;
         }
-        let paths: Vec<String> = item
-            .entries()
-            .iter()
-            .filter_map(|e| match e {
-                ClipboardEntry::ExternalPaths(p) => Some(p.paths().to_vec()),
-                _ => None,
-            })
-            .flatten()
-            .map(|p| p.display().to_string())
-            .collect();
-        if !paths.is_empty() {
-            self.attach_files(paths, cx);
-            return true;
+        match self.pasted.update(cx, |p, cx| p.paste(item, window, cx)) {
+            Paste::Text => false,
+            Paste::Taken(files) => {
+                self.attach_files(files, cx);
+                true
+            }
         }
-        if item.text().is_some_and(|t| !t.is_empty()) {
-            return false;
-        }
-        let Some(image) = item.entries().iter().find_map(|e| match e {
-            ClipboardEntry::Image(i) => Some(i.clone()),
-            _ => None,
-        }) else {
-            return false;
-        };
-        let name = clipboard_image_name(image.format.mime_type(), std::time::SystemTime::now());
-        self.attach_bytes(name, image.bytes, cx);
-        true
     }
 
     /// The paperclip: the system's file picker (several at once).
@@ -1193,7 +1207,12 @@ impl NewThreadView {
         } else {
             self.steps()
         };
-        let prompt = self.prompt_text(cx);
+        let (prompt, attachments) = if self.takes_attachments() {
+            let others = self.attachments.clone();
+            self.pasted.read(cx).message(&self.prompt_text(cx), others)
+        } else {
+            (self.prompt_text(cx), Vec::new())
+        };
         let key = wt_key(&self.host_id, &self.repo);
         let base = self.base(cx);
         let (save, host_id, repo) = (
@@ -1251,6 +1270,7 @@ impl NewThreadView {
             base: (new && !base.is_empty()).then_some(base),
             steps: steps.clone(),
             prompt: prompt.clone(),
+            files: Vec::new(),
             setup,
             auto_branch: auto,
             reuse: self.target_worktree(cx),
@@ -1266,11 +1286,6 @@ impl NewThreadView {
                     .repo(&self.host_id, &self.repo)
                     .map_or_else(|| self.repo.clone(), |r| r.repo.name.clone()),
             )
-        };
-        let attachments = if self.takes_attachments() {
-            self.attachments.clone()
-        } else {
-            Vec::new()
         };
         let mut rows = self.progress_rows(&host_label, connected, &shown_branch, setup, &steps);
         if !attachments.is_empty() {
@@ -1490,8 +1505,8 @@ impl NewThreadView {
         }
     }
 
-    /// Uploads the attachments to the host, then ends the task with their
-    /// paths there and launches; a failure stops before the worktree.
+    /// Uploads the attachments to the host, then launches with their paths
+    /// there; a failure stops before the worktree.
     fn upload(
         &mut self,
         host_id: &str,
@@ -1506,8 +1521,7 @@ impl NewThreadView {
             let _ = this.update_in(cx, |this, window, cx| match r {
                 Ok(paths) => {
                     if let Some(p) = this.provision.as_mut() {
-                        p.prompt = attachments::prompt_with(&p.prompt, &paths);
-                        p.params.prompt = p.prompt.clone();
+                        p.params.files = paths.clone();
                         p.uploaded = Some(paths);
                     }
                     this.set_row(RowKey::Attachments, StageState::Done(None));
@@ -1588,7 +1602,8 @@ impl NewThreadView {
         self.set_row(step, StageState::Running);
         let worktree = params.reuse.clone().unwrap_or_default();
         let task = self.state.store.update(cx, |s, cx| {
-            s.start_ask(&params.host_id, &worktree, kind, &params.prompt, cx)
+            let files = params.files.clone();
+            s.start_ask(&params.host_id, &worktree, kind, &params.prompt, files, cx)
         });
         cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
@@ -1676,10 +1691,10 @@ impl NewThreadView {
                 .all_steps
                 .iter()
                 .position(|s| step_agent(s.kind).is_some());
-            p.params.prompt = if first_agent.is_some_and(|f| left.contains(&f)) {
-                p.prompt.clone()
+            (p.params.prompt, p.params.files) = if first_agent.is_some_and(|f| left.contains(&f)) {
+                (p.prompt.clone(), p.uploaded.clone().unwrap_or_default())
             } else {
-                String::new()
+                (String::new(), Vec::new())
             };
             p.params.steps = left.iter().map(|&i| p.all_steps[i].clone()).collect();
             p.step_map = left;
@@ -1725,6 +1740,7 @@ impl NewThreadView {
             });
         self.provision = None;
         self.attachments.clear();
+        self.pasted.update(cx, |p, _| p.clear());
         self.touched_prompt = false;
         self.options_open = false;
         self.set_ask(false, window, cx);
@@ -2006,7 +2022,7 @@ impl NewThreadView {
         self.focus(window, cx);
     }
 
-    /// Underlined words of the sentence that open a picker above them.
+    /// Underlined words of the sentence that open a picker under them.
     fn slot(
         &self,
         id: &'static str,
@@ -2031,7 +2047,7 @@ impl NewThreadView {
                     .text_color(p.body)
                     .child(words),
             )
-            .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |m: PopupMenu, _, _| {
+            .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |m: PopupMenu, _, _| {
                 let mut m = m
                     .min_w(px(PICKER_WIDTH))
                     .max_w(px(PICKER_WIDTH))
@@ -2051,11 +2067,8 @@ impl NewThreadView {
     }
 
     fn agent_choices(&self) -> Vec<Choice> {
-        STEP_KINDS
-            .iter()
-            .map(|(k, _)| *k)
-            // A question needs an agent.
-            .filter(|k| !self.ask || step_agent(*k).is_some())
+        CHAT_AGENTS
+            .into_iter()
             .map(|k| Choice {
                 pick: Pick::Agent(k),
                 lead: Lead::Agent(k),
@@ -2254,7 +2267,11 @@ impl NewThreadView {
             .text_size(kit::theme::text::BASE)
             .line_height(px(26.))
             .text_color(quiet)
-            .child(self.slot("nt-agent", agent, "Agent", agents, cx))
+            .map(|d| match agents.len() {
+                // Nothing to pick.
+                0 | 1 => d.child(agent),
+                _ => d.child(self.slot("nt-agent", agent, "Agent", agents, cx)),
+            })
             .child(verb)
             .child(self.slot("nt-project", project, "Project", projects, cx))
             .when_some(place, |d, w| {
@@ -2492,7 +2509,6 @@ impl NewThreadView {
         div()
             .debug_selector(|| "nt-options-body".into())
             .mt(px(12.))
-            .mx(px(12.))
             .px(px(14.))
             .py(px(12.))
             .flex()
@@ -2567,7 +2583,7 @@ impl NewThreadView {
         }
     }
 
-    /// Task | Ask, and Esc.
+    /// The page's name, and Task | Ask.
     fn render_top(&self, cx: &mut Context<Self>) -> Div {
         let p = cx.palette().clone();
         let seg = [("nt-task", "Task", false), ("nt-ask", "Ask", true)].map(|(id, label, ask)| {
@@ -2589,23 +2605,52 @@ impl NewThreadView {
                 }))
                 .child(label)
         });
-        let hover = p.hover_strong;
         div()
-            .pt(px(10.))
-            .pl(px(12.))
-            .pr(px(10.))
             .flex()
             .items_center()
             .justify_between()
-            .text_size(kit::theme::text::SM)
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .line_height(px(28.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.body)
+                    .child("New thread"),
+            )
             .child(
                 div()
                     .flex()
                     .p(px(2.))
                     .rounded(px(7.))
                     .bg(p.muted)
+                    .text_size(kit::theme::text::SM)
                     .children(seg),
             )
+    }
+
+    /// In place of the title bar: drags the window, closes the page.
+    fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = cx.palette().clone();
+        let hover = p.hover_strong;
+        let sidebar = self.state.layout.read(cx).sidebar_open;
+        let row = div()
+            .id("nt-bar")
+            .flex_none()
+            .h(px(super::title_bar::TITLE_BAR_HEIGHT))
+            .flex()
+            .items_center()
+            .pr(px(10.))
+            .pl(if sidebar {
+                px(12.)
+            } else {
+                kit::chrome::traffic_lights_inset(window)
+            });
+        self.drag
+            .apply(row)
+            .when(!sidebar, |d| {
+                d.child(crate::views::chrome::sidebar_toggle(false, cx))
+            })
+            .child(div().flex_1())
             .child(
                 div()
                     .id("nt-close")
@@ -2616,6 +2661,7 @@ impl NewThreadView {
                     .items_center()
                     .rounded(px(5.))
                     .cursor_pointer()
+                    .text_size(kit::theme::text::SM)
                     .text_color(p.quiet)
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(|this, _, _, cx| this.hide(cx)))
@@ -2676,13 +2722,33 @@ impl NewThreadView {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_options(cx))),
                 )
             })
+            .when_some(self.resume_target(cx), |d, target| {
+                d.child(
+                    tool("nt-resume", IconName::RotateCcwClock, "Resume", false)
+                        .tooltip(crate::views::chrome::tooltip(
+                            "Go on with one of Claude's past conversations here",
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state
+                                .layout
+                                .update(cx, |l, cx| l.set_resume_chat(Some(target.clone()), cx))
+                        })),
+                )
+            })
             .child(div().flex_1())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(kbd("⌘↩", cx))
+                    .child(kbd(
+                        if self.prompt_text(cx).trim().is_empty() {
+                            "⌘↩"
+                        } else {
+                            "↩"
+                        },
+                        cx,
+                    ))
                     .child(
                         Button::new("nt-start")
                             .debug_selector(|| "nt-start".into())
@@ -2694,6 +2760,15 @@ impl NewThreadView {
                             .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
                     ),
             )
+    }
+
+    fn card(&self, cx: &App) -> Div {
+        let p = cx.palette();
+        div()
+            .rounded(kit::theme::radius::XL)
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.card)
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> Div {
@@ -2716,6 +2791,9 @@ impl NewThreadView {
         let away = (store.repo(&self.host_id, &self.repo).is_some()
             && !store.is_connected(&self.host_id))
         .then(|| store.host_label(&self.host_id));
+        let in_terminal = (store.is_connected(&self.host_id)
+            && !store.starts_chat(&self.host_id, step_agent(self.agent), cx))
+        .then(|| store.host_label(&self.host_id));
         div()
             .debug_selector(|| "nt-composer".into())
             .flex()
@@ -2730,24 +2808,45 @@ impl NewThreadView {
             })
             .child(self.render_top(cx))
             .child(
-                // The textarea pads its text by 10.
-                div().px(px(6.)).pt(px(5.)).pb(px(2.)).child(
-                    Textarea::new(&self.prompt)
-                        .appearance(false)
-                        .text_size(kit::theme::text::BASE)
-                        .line_height(px(21.))
-                        .on_paste(move |item, _, cx| {
-                            this.update(cx, |v, cx| v.paste(item, cx)).unwrap_or(false)
-                        }),
-                ),
+                self.card(cx)
+                    .mt(px(14.))
+                    .mb(px(14.))
+                    // The textarea pads its text by 10.
+                    .child(
+                        div().px(px(6.)).pt(px(8.)).pb(px(2.)).child(
+                            Textarea::new(&self.prompt)
+                                .appearance(false)
+                                .text_size(kit::theme::text::BASE)
+                                .line_height(px(21.))
+                                .on_paste(move |item, window, cx| {
+                                    this.update(cx, |v, cx| v.paste(item, window, cx))
+                                        .unwrap_or(false)
+                                })
+                                .token({
+                                    let pasted = self.pasted.clone();
+                                    move |token, _, cx| {
+                                        PastedImages::render_token(&pasted, token, cx)
+                                    }
+                                }),
+                        ),
+                    )
+                    .children(self.attachment_chips(cx))
+                    .child(self.render_footer(cx)),
             )
-            .children(self.attachment_chips(cx).map(|c| c.pb(px(8.))))
             .child(self.render_sentence(cx))
             .child(self.render_place(cx))
             .when(self.options_open && !self.ask, |d| {
                 d.child(self.render_options(cx))
             })
             .children(self.share_warning(cx))
+            .children(in_terminal.map(|host| {
+                notice(
+                    "nt-in-terminal",
+                    host,
+                    " runs an older Civet without chats: Claude opens in a terminal there.",
+                    cx,
+                )
+            }))
             .children(away.map(|host| {
                 notice(
                     "nt-offline",
@@ -2764,7 +2863,6 @@ impl NewThreadView {
                     .text_color(p.status_err_text)
                     .child(e)
             }))
-            .child(self.render_footer(cx))
     }
 
     fn render_progress(&self, prov: &Provision, cx: &mut Context<Self>) -> Div {
@@ -2952,11 +3050,9 @@ impl Render for NewThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
         let body = match self.provision.clone() {
-            Some(prov) => self.render_progress(&prov, cx),
+            Some(prov) => self.card(cx).child(self.render_progress(&prov, cx)),
             None => self.render_composer(cx),
         };
-        // Under the workspace, which keeps the rest of the height: a short
-        // window scrolls the panel rather than losing the thread.
         div()
             .debug_selector(|| "new-thread".into())
             .track_focus(&self.focus)
@@ -2966,24 +3062,30 @@ impl Render for NewThreadView {
                     this.escape(window, cx);
                 }
             }))
-            .flex_none()
-            .max_h(window.viewport_size().height * 0.7)
+            // The task passes ↩ on, and one nobody takes is typed.
+            .on_action(|_: &gpui_component::input::Enter, _, _| {})
+            .size_full()
             .flex()
             .flex_col()
-            .px(px(14.))
-            .pt(px(4.))
-            .pb(px(14.))
-            .bg(p.term.background)
+            .bg(p.background)
+            .child(self.render_bar(window, cx))
             .child(
+                // A short window scrolls it.
                 div()
-                    .id("nt-panel")
+                    .id("nt-page")
+                    .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .rounded(kit::theme::radius::XL)
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.card)
-                    .child(body),
+                    .px(px(24.))
+                    .pb(px(24.))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(PAGE_WIDTH))
+                            .mx_auto()
+                            .pt(window.viewport_size().height * 0.16)
+                            .child(body),
+                    ),
             )
     }
 }

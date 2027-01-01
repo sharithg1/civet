@@ -958,3 +958,214 @@ fn add_project_and_workspace_close_with_their_x(cx: &mut TestAppContext) {
     click(vcx, "workspace-close");
     vcx.update(|_, cx| assert!(state.floating.read(cx).request.is_none()));
 }
+
+#[gpui::test]
+fn past_conversations_are_filtered_and_resumed(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    state.store.update(cx, |s, cx| {
+        let mut p = pane(7);
+        p.info.worktree = Some(WorktreeId("a".into()));
+        (p.info.size.cols, p.info.size.rows) = (0, 0);
+        s.panes.entry("h".into()).or_default().insert(PaneId(7), p);
+        cx.notify();
+    });
+    let (root, vcx) = open_root(cx);
+    vcx.update(|_, cx| {
+        state.layout.update(cx, |l, cx| {
+            l.set_resume_chat(
+                Some(WorktreeRef {
+                    host_id: "h".into(),
+                    worktree: "a".into(),
+                }),
+                cx,
+            )
+        })
+    });
+    draw(vcx);
+    let dialog = vcx.update(|_, cx| {
+        root.read(cx)
+            .dialogs()
+            .read(cx)
+            .resume_chat()
+            .cloned()
+            .unwrap()
+    });
+    let session = |id: &str, title: &str, pane| civet_proto::ChatSession {
+        id: id.into(),
+        title: title.into(),
+        updated_ms: 1,
+        pane,
+    };
+    dialog.update(vcx, |d, cx| {
+        d.loaded(
+            Ok(vec![
+                session("s1", "Fix the login", None),
+                session("s2", "Write the docs", Some(PaneId(7))),
+            ]),
+            cx,
+        )
+    });
+    draw(vcx);
+    assert!(vcx.debug_bounds(sel("resume-1")).is_some());
+    vcx.simulate_input("docs");
+    draw(vcx);
+    assert_eq!(dialog.read_with(vcx, |d, cx| d.shown(cx).len()), 1);
+    // A thread has it already: that one shows, and the dialog closes.
+    vcx.simulate_keystrokes("enter");
+    draw(vcx);
+    vcx.update(|_, cx| {
+        assert!(state.layout.read(cx).resume_chat.is_none());
+        assert_eq!(
+            state.store.read(cx).focused_pane(),
+            Some(("h".to_owned(), PaneId(7)))
+        );
+    });
+}
+
+#[gpui::test]
+fn a_chat_mounts_in_its_tab_and_keeps_its_draft(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    let chat = |id, wt: &str| {
+        let mut p = pane(id);
+        p.info.worktree = Some(WorktreeId(wt.into()));
+        p.info.agent = Some("claude".into());
+        (p.info.size.cols, p.info.size.rows) = (0, 0);
+        p
+    };
+    state.store.update(cx, |s, cx| {
+        let m = s.panes.get_mut("h").unwrap();
+        m.insert(PaneId(7), chat(7, "main"));
+        for id in 20..30 {
+            let wt = format!("w{id}");
+            s.worktrees
+                .get_mut(&wt_key("h", "r"))
+                .unwrap()
+                .push(crate::models::store::tests::wt(&wt, "r", false));
+            let m = s.panes.get_mut("h").unwrap();
+            m.insert(PaneId(id), chat(id, &wt));
+        }
+        cx.notify();
+    });
+    let (root, vcx) = open_root(cx);
+    let select = |wt: &str, vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            state
+                .store
+                .update(cx, |s, cx| s.select_worktree("h", wt, cx))
+        });
+        draw(vcx);
+    };
+    let ws = vcx.update(|_, cx| root.read(cx).workspace().clone());
+    select("main", vcx);
+    let view = ws
+        .read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).cloned())
+        .expect("mounted");
+    assert_eq!(ws.read_with(vcx, |w, _| w.pane_views().count()), 0);
+    // It has the keys.
+    vcx.simulate_input("half a thought");
+    let draft = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            let v = state.prefs.read(cx).get();
+            v.chat_drafts.values().next().cloned()
+        })
+    };
+    assert_eq!(draft(vcx).as_deref(), Some("half a thought"));
+    // Another tab and back: the same view.
+    select("w20", vcx);
+    select("main", vcx);
+    let same = ws.read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).cloned());
+    assert_eq!(same.as_ref(), Some(&view));
+    // Many others later it was dropped; the draft comes back with it.
+    for id in 20..30 {
+        select(&format!("w{id}"), vcx);
+    }
+    assert!(ws.read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).is_none()));
+    select("main", vcx);
+    ws.read_with(vcx, |w, cx| {
+        let v = w.chat_view("h", PaneId(7)).unwrap();
+        assert_eq!(v.read(cx).draft(cx), "half a thought");
+    });
+    // With a file it stays: only the text is saved.
+    let view = ws
+        .read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).cloned())
+        .unwrap();
+    view.update(vcx, |v, cx| v.attach_files(&["/a/b.txt".into()], cx));
+    for id in 20..30 {
+        select(&format!("w{id}"), vcx);
+    }
+    let kept = ws.read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).cloned());
+    assert_eq!(kept.as_ref(), Some(&view));
+    // Its pane closed: gone, with its draft.
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.forget_pane("h", PaneId(7), cx))
+    });
+    draw(vcx);
+    assert!(ws.read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).is_none()));
+    assert_eq!(draft(vcx), None);
+}
+
+#[gpui::test]
+fn a_changed_file_of_a_chat_opens_its_diff_or_itself(cx: &mut TestAppContext) {
+    use crate::models::changes::install_git_models;
+    use crate::models::changes::tests::{FakeGit, modified, ok, status};
+    use crate::models::layout::Layout;
+    use crate::models::prefs::RightTab;
+    use crate::models::store::Tab;
+    use crate::views::chat::ChatEvent;
+
+    cx.executor().allow_parking();
+    let state = seeded(cx);
+    let git = Rc::new(FakeGit::default());
+    git.on_status(|| {
+        ok(civet_proto::GitStatusInfo {
+            staged: vec![modified("both.rs")],
+            unstaged: vec![modified("both.rs")],
+            ..status()
+        })
+    });
+    cx.update(|cx| install_git_models(git.clone(), cx));
+    state.store.update(cx, |s, cx| {
+        let mut p = pane(7);
+        p.info.worktree = Some(WorktreeId("main".into()));
+        p.info.agent = Some("claude".into());
+        (p.info.size.cols, p.info.size.rows) = (0, 0);
+        s.panes.get_mut("h").unwrap().insert(PaneId(7), p);
+        cx.notify();
+    });
+    let (root, vcx) = open_root(cx);
+    vcx.update(|_, cx| {
+        state
+            .store
+            .update(cx, |s, cx| s.select_worktree("h", "main", cx))
+    });
+    draw(vcx);
+    let ws = vcx.update(|_, cx| root.read(cx).workspace().clone());
+    let view = ws
+        .read_with(vcx, |w, _| w.chat_view("h", PaneId(7)).cloned())
+        .expect("mounted");
+    let open = |path: &str, vcx: &mut VisualTestContext| {
+        view.update(vcx, |_, cx| cx.emit(ChatEvent::OpenDiff(path.into())));
+        draw(vcx);
+        state.store.read_with(vcx, |s, _| {
+            let Some(Tab::File(t)) = s.workspaces[&ws_key("h", "main")].active() else {
+                panic!("no file tab")
+            };
+            (t.path.clone(), t.diff.as_ref().map(|d| d.side))
+        })
+    };
+    // What isn't staged yet is the latest.
+    let (path, side) = open("both.rs", vcx);
+    assert_eq!(path, "both.rs");
+    assert_eq!(side, Some(crate::models::store::DiffSide::Unstaged));
+    // Committed since: the file.
+    assert_eq!(open("gone.rs", vcx), ("gone.rs".into(), None));
+
+    view.update(vcx, |_, cx| cx.emit(ChatEvent::ReviewChanges));
+    draw(vcx);
+    let tab = state.layout.read_with(vcx, |l: &Layout, _| l.right_tab);
+    assert_eq!(tab, RightTab::Changes);
+}

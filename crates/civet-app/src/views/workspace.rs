@@ -1,8 +1,9 @@
 //! Workspace.tsx: the work area for the selected worktree. The connection
-//! banner, then the active tab: its split layout of [`TerminalPane`]s, or a
-//! file / diff tab, or the host stats view while open. Only the active
+//! banner, then the active tab: its split layout of [`TerminalPane`]s and
+//! [`ChatView`]s, or a file / diff tab, or the host stats view while open. Only the active
 //! tab's panes are mounted: switching tabs drops (detaches) the hidden ones
-//! and re-attaching replays a Full. While the worktree is being removed its
+//! and re-attaching replays a Full. A few chats stay, with what is typed
+//! and attached in them. While the worktree is being removed its
 //! panes are inert under a "Removing this worktree…" veil.
 
 use std::collections::{HashMap, HashSet};
@@ -11,8 +12,8 @@ use std::rc::Rc;
 use civet_proto::PaneId;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable as _, MouseButton, MouseMoveEvent,
-    Subscription, Window, div, px,
+    AnyElement, App, Context, Entity, FocusHandle, MouseButton, MouseMoveEvent, Subscription,
+    Window, div, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::spinner::Spinner;
@@ -32,6 +33,8 @@ use kit::toasts::NewToast;
 
 use crate::app_state::AppState;
 use crate::logic::pane_tree::SplitDirection;
+use crate::logic::threads::thread_key;
+use crate::models::changes::{find_diff, git_models};
 use crate::models::prefs::RightTab;
 use crate::models::store::{BrowserTab, FileTab, Store, Tab, TabId, ws_key};
 use crate::terminal::TerminalPane;
@@ -39,12 +42,18 @@ use crate::terminal::events::{
     OpenFileIn, TerminalEvent, ToastKind as TerminalToastKind, paste_as_file_tip,
 };
 use crate::theme::ActivePalette as _;
+use crate::views::chat::{ChatEvent, ChatView};
+use crate::views::pane_view::PaneView;
+use civet_client::error::CmdError;
 
 /// The work area.
 pub struct WorkspaceView {
     store: Entity<Store>,
     /// Mounted panes of the active tab, by (host, pane).
-    panes: HashMap<(String, PaneId), Entity<TerminalPane>>,
+    panes: HashMap<(String, PaneId), PaneView>,
+    /// Chats shown lately, the last one last ([`KEPT_CHATS`]): mounted or
+    /// not, they keep their place, attachments and connection.
+    chats: Vec<((String, PaneId), Entity<ChatView>, Subscription)>,
     /// Their `TerminalEvent` subscriptions.
     pane_subs: HashMap<(String, PaneId), Subscription>,
     /// The host link each was last told (`set_host_connected`).
@@ -83,6 +92,9 @@ impl std::fmt::Debug for WorkspaceView {
     }
 }
 
+/// Hidden chats kept, so switching threads is instant.
+const KEPT_CHATS: usize = 6;
+
 impl WorkspaceView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = AppState::global(cx).clone();
@@ -97,10 +109,12 @@ impl WorkspaceView {
                 this.sync(window, cx);
                 cx.notify();
             }),
+            cx.observe(&state.prompts, |this, _, cx| this.sync_queues(cx)),
         ];
         Self {
             store: state.store,
             panes: HashMap::new(),
+            chats: Vec::new(),
             pane_subs: HashMap::new(),
             pane_connected: HashMap::new(),
             bounds: SplitBounds::default(),
@@ -117,14 +131,23 @@ impl WorkspaceView {
         }
     }
 
-    /// The mounted pane views (tests, dev hooks).
+    /// The mounted terminals (tests, dev hooks).
     pub fn pane_views(&self) -> impl Iterator<Item = &Entity<TerminalPane>> {
-        self.panes.values()
+        self.panes.values().filter_map(PaneView::terminal)
     }
 
-    /// The pane view of (host, pane), when mounted.
+    /// The chat of (host, pane), when it is mounted or kept.
+    pub fn chat_view(&self, host: &str, pane: PaneId) -> Option<&Entity<ChatView>> {
+        let (_, v, _) = self
+            .chats
+            .iter()
+            .find(|((h, p), _, _)| h == host && *p == pane)?;
+        Some(v)
+    }
+
+    /// The terminal of (host, pane), when mounted.
     pub fn pane_view(&self, host: &str, pane: PaneId) -> Option<&Entity<TerminalPane>> {
-        self.panes.get(&(host.to_owned(), pane))
+        self.panes.get(&(host.to_owned(), pane))?.terminal()
     }
 
     /// The focus handle of the focused pane of the active tab.
@@ -134,7 +157,7 @@ impl WorkspaceView {
             let s = store.active_workspace()?.active()?.as_server()?;
             Some((s.host_id.clone(), s.pane))
         })?;
-        Some(self.panes.get(&(h, p))?.read(cx).focus_handle(cx))
+        Some(self.panes.get(&(h, p))?.focus_handle(cx))
     }
 
     /// Brings the mounted panes in line with the store: the active tab's
@@ -144,6 +167,7 @@ impl WorkspaceView {
         self.sync_browsers(window, cx);
         self.sync_file_view(window, cx);
         self.sync_diff_tab(cx);
+        self.sync_chats(cx);
         let store = self.store.read(cx);
         let Some(active) = store.active.clone() else {
             self.panes.clear();
@@ -154,12 +178,12 @@ impl WorkspaceView {
         };
         let host = active.host_id;
         let connected = store.is_connected(&host);
-        let stats = AppState::global(cx).layout.read(cx).stats_open;
+        let covered = AppState::global(cx).tab_covered(cx);
         let tab = store
             .workspaces
             .get(&ws_key(&host, &active.worktree))
             .and_then(|w| w.active())
-            .filter(|_| !stats);
+            .filter(|_| !covered);
         let (host, connected, leaves, focused) = match tab {
             Some(Tab::Panes(t)) => (host, connected, t.root.leaves(), t.focused),
             // Its pane may be on another host than the worktree.
@@ -181,7 +205,7 @@ impl WorkspaceView {
         if self.focused.as_ref() != Some(&want)
             && let Some(view) = self.panes.get(&want)
         {
-            let handle = view.read(cx).focus_handle(cx);
+            let handle = view.focus_handle(cx);
             window.focus(&handle, cx);
             self.focused = Some(want);
         }
@@ -192,12 +216,12 @@ impl WorkspaceView {
     /// of one as it hides.
     fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        let stats = AppState::global(cx).layout.read(cx).stats_open;
+        let covered = AppState::global(cx).tab_covered(cx);
         let tabs: HashMap<TabId, (String, BrowserTab)> = store
             .browser_tabs_by_host()
             .map(|(h, t)| (t.id, (h.to_owned(), t.clone())))
             .collect();
-        let shown = store.shown_browser_tab(stats).cloned();
+        let shown = store.shown_browser_tab(covered).cloned();
         let connected = shown
             .as_ref()
             .and_then(|t| tabs.get(&t.id))
@@ -334,6 +358,17 @@ impl WorkspaceView {
         let client = AppState::global(cx).client.clone();
         for &p in leaves {
             let key = (host.to_owned(), p);
+            let info = self.store.read(cx).pane(host, p).map(|p| p.info.clone());
+            if let Some(info) = info.as_ref().filter(|i| i.is_chat()) {
+                if connected || self.chat_view(host, p).is_some() {
+                    let view = self.mount_chat(&key, info, window, cx);
+                    view.update(cx, |v, cx| {
+                        v.set_multi_pane(leaves.len() > 1, cx);
+                        v.set_focused(focused == Some(p), window, cx);
+                    });
+                }
+                continue;
+            }
             if connected && !self.panes.contains_key(&key) {
                 let (c, h) = (client.clone(), host.to_owned());
                 let view = cx.new(|cx| TerminalPane::new(c, h, p, window, cx));
@@ -342,12 +377,11 @@ impl WorkspaceView {
                     this.on_pane_event(&h, pane, e, window, cx)
                 });
                 self.pane_subs.insert(key.clone(), sub);
-                self.panes.insert(key.clone(), view);
+                self.panes.insert(key.clone(), PaneView::Terminal(view));
             }
-            let Some(view) = self.panes.get(&key).cloned() else {
+            let Some(view) = self.panes.get(&key).and_then(PaneView::terminal).cloned() else {
                 continue;
             };
-            let info = self.store.read(cx).pane(host, p).map(|p| p.info.clone());
             let was_connected = self.pane_connected.insert(key, connected);
             view.update(cx, |v, cx| {
                 v.set_multi_pane(leaves.len() > 1, cx);
@@ -412,6 +446,226 @@ impl WorkspaceView {
     }
 
     /// What a pane asks of the workspace (`TerminalEvent`).
+    /// The chat of `key`, made or kept, mounted.
+    fn mount_chat(
+        &mut self,
+        key: &(String, PaneId),
+        info: &civet_proto::PaneInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ChatView> {
+        let (host, pane) = (key.0.clone(), key.1);
+        if let Some(i) = self.chats.iter().position(|(k, _, _)| k == key) {
+            let kept = self.chats.remove(i);
+            self.chats.push(kept);
+        } else {
+            let state = AppState::global(cx).clone();
+            let api = Rc::new(state.client.clone());
+            let draft = state
+                .prefs
+                .read(cx)
+                .get()
+                .chat_drafts
+                .get(&thread_key(&host, pane, info.created_at_ms))
+                .cloned();
+            let queued = state.prompts.read(cx).queue(&host, pane).to_vec();
+            let (h, i) = (host.clone(), info.clone());
+            let view = cx.new(|cx| {
+                let mut v = ChatView::new(api, h, i, window, cx);
+                if let Some(d) = draft {
+                    v.set_draft(&d, window, cx);
+                }
+                v.set_queued(queued, cx);
+                v
+            });
+            let sub = cx.subscribe_in(&view, window, move |this, view, e, window, cx| {
+                this.on_chat_event(&host, pane, view, e, window, cx)
+            });
+            self.chats.push((key.clone(), view, sub));
+            // The oldest hidden ones go; their drafts are saved. Not those
+            // with more than that to lose.
+            let mut over = self.chats.len().saturating_sub(KEPT_CHATS);
+            let shown = &self.panes;
+            self.chats.retain(|(k, v, _)| {
+                let drop =
+                    over > 0 && k != key && !shown.contains_key(k) && !v.read(cx).holds_unsent(cx);
+                over -= usize::from(drop);
+                !drop
+            });
+        }
+        let view = self.chats.last().expect("just put there").1.clone();
+        self.panes.insert(key.clone(), PaneView::Chat(view.clone()));
+        view
+    }
+
+    /// Tells every chat its pane's news and its host's link, and drops those
+    /// whose pane is gone.
+    fn sync_chats(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        self.chats.retain(|((h, p), view, _)| {
+            let s = store.read(cx);
+            let connected = s.is_connected(h);
+            let Some(info) = s.pane(h, *p).map(|p| p.info.clone()) else {
+                return false;
+            };
+            view.update(cx, |v, cx| {
+                v.set_info(info, cx);
+                v.set_host_connected(connected, cx);
+            });
+            true
+        });
+    }
+
+    /// Tells every chat its queued prompts.
+    fn sync_queues(&mut self, cx: &mut Context<Self>) {
+        let prompts = AppState::global(cx).prompts.clone();
+        for ((h, p), view, _) in &self.chats {
+            let queued = prompts.read(cx).queue(h, *p).to_vec();
+            view.update(cx, |v, cx| v.set_queued(queued, cx));
+        }
+    }
+
+    fn on_chat_event(
+        &mut self,
+        host: &str,
+        pane: PaneId,
+        view: &Entity<ChatView>,
+        event: &ChatEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = AppState::global(cx).clone();
+        let info = self.store.read(cx).pane(host, pane).map(|p| p.info.clone());
+        let worktree = info
+            .as_ref()
+            .and_then(|i| i.worktree.as_ref())
+            .map(|w| w.0.clone());
+        let failed = |title: &'static str, task: gpui::Task<Result<(), CmdError>>, cx: &mut App| {
+            let toaster = state.toaster.clone();
+            cx.spawn(async move |cx| {
+                if let Err(e) = task.await {
+                    cx.update(|cx| toaster.error(cx, title, &e));
+                }
+            })
+            .detach();
+        };
+        match event {
+            ChatEvent::Focus => self.store.update(cx, |s, cx| {
+                s.note_pane_interaction(host, pane, cx);
+                s.focus_pane(host, pane, cx)
+            }),
+            ChatEvent::Submitted => self
+                .store
+                .update(cx, |s, cx| s.note_pane_keys(host, pane, true, cx)),
+            ChatEvent::DraftChanged => {
+                let Some(info) = info else { return };
+                let (key, text) = (
+                    thread_key(host, pane, info.created_at_ms),
+                    view.read(cx).draft(cx),
+                );
+                state.prefs.update(cx, |p, cx| {
+                    p.update(cx, |v| {
+                        if text.is_empty() {
+                            v.chat_drafts.remove(&key);
+                        } else {
+                            v.chat_drafts.insert(key, text);
+                        }
+                    })
+                });
+            }
+            ChatEvent::ModePicked(mode) => state
+                .prefs
+                .update(cx, |p, cx| p.update(cx, |v| v.pick_chat_mode(mode))),
+            ChatEvent::OpenFile { path, line } => {
+                let Some(w) = worktree.filter(|_| !path.starts_with('/')) else {
+                    return open_host_file(&state, host, path, cx);
+                };
+                if line.is_some() {
+                    let key = crate::models::files::file_key(host, &w, path);
+                    state
+                        .files
+                        .update(cx, |f, cx| f.set_pending_line(&key, *line, cx));
+                }
+                self.store
+                    .update(cx, |s, cx| s.open_file_tab(host, &w, path, false, cx));
+            }
+            ChatEvent::OpenDiff(path) => {
+                let Some(w) = worktree.filter(|_| !path.starts_with('/')) else {
+                    return open_host_file(&state, host, path, cx);
+                };
+                // Asked for now: the panel's list is only kept up while it
+                // shows.
+                let status = git_models(cx).changes.read(cx).api().status(host, &w);
+                let (store, host, path) = (self.store.clone(), host.to_owned(), path.clone());
+                cx.spawn(async move |_, cx| {
+                    let diff = status.await.ok().and_then(|s| find_diff(&s, &path));
+                    cx.update(|cx| {
+                        store.update(cx, |s, cx| match diff {
+                            Some(d) => s.open_diff_tab(&host, &w, &path, d, false, cx),
+                            // Committed since, or no repository.
+                            None => s.open_file_tab(&host, &w, &path, false, cx),
+                        })
+                    });
+                })
+                .detach();
+            }
+            ChatEvent::ReviewChanges => state
+                .layout
+                .update(cx, |l, cx| l.show_right_tab(RightTab::Changes, cx)),
+            ChatEvent::OpenWeb(url) => {
+                if !self.open_url_in_civet(host, pane, url, cx) {
+                    open_web(&state, url.clone(), cx);
+                }
+            }
+            ChatEvent::SignIn => {
+                let Some(w) = worktree else { return };
+                let task = self
+                    .store
+                    .update(cx, |s, cx| s.sign_in_to_claude(host, &w, cx));
+                failed("Could not open a terminal", task, cx);
+            }
+            ChatEvent::OpenInTerminal(new) => {
+                let (new, id) = (new.clone(), new.id);
+                self.store.update(cx, |s, cx| {
+                    s.add_pane_snapshot(host, new, cx);
+                    if let Some(w) = worktree {
+                        s.show_agent_pane(host, &w, id, cx);
+                    }
+                });
+            }
+            ChatEvent::OpenTerminalPane(id) => {
+                let Some(w) = worktree else { return };
+                self.store
+                    .update(cx, |s, cx| s.show_agent_pane(host, &w, *id, cx));
+            }
+            ChatEvent::Queue(text) => {
+                let (h, t) = (host.to_owned(), text.clone());
+                let call = state.client.call(move |m| async move {
+                    let when = civet_proto::PromptTrigger::Done;
+                    m.queue_prompt(&h, pane, t, when).await.map(|_| ())
+                });
+                // Refused: the text goes back where it was typed.
+                let (view, text) = (view.downgrade(), text.clone());
+                let toaster = state.toaster.clone();
+                cx.spawn_in(window, async move |_, cx| {
+                    let Err(e) = call.await else { return };
+                    let _ = view.update_in(cx, |v, window, cx| {
+                        if v.is_blank(cx) {
+                            v.set_draft(&text, window, cx);
+                        }
+                        toaster.error(cx, "Could not queue the message", &e);
+                    });
+                })
+                .detach();
+            }
+            ChatEvent::EditQueued(id) => crate::models::prompts::open_edit(host, *id, cx),
+            ChatEvent::CancelQueued(id) => state
+                .prompts
+                .update(cx, |p, cx| p.cancel(host, *id, cx).detach()),
+            ChatEvent::Error(title, e) => state.toaster.error(cx, title.clone(), e),
+        }
+    }
+
     fn on_pane_event(
         &mut self,
         host: &str,
@@ -426,17 +680,7 @@ impl WorkspaceView {
                 if self.open_url_in_civet(host, pane, url, cx) {
                     return;
                 }
-                let url = url.clone();
-                let toaster = state.toaster.clone();
-                let open = state
-                    .client
-                    .call(move |_| async move { civet_client::open::open_web_url(&url).await });
-                cx.spawn(async move |_, cx| {
-                    if let Err(err) = open.await {
-                        cx.update(|cx| toaster.error(cx, "Could not open the link", &err));
-                    }
-                })
-                .detach();
+                open_web(&state, url.clone(), cx);
             }
             TerminalEvent::OpenFile {
                 host,
@@ -555,7 +799,7 @@ impl WorkspaceView {
     /// a view made in render would load only once one is drawn.
     fn sync_diff_tab(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        let stats = AppState::global(cx).layout.read(cx).stats_open;
+        let covered = AppState::global(cx).tab_covered(cx);
         let want = store.active.as_ref().and_then(|a| {
             let ws = store.workspaces.get(&ws_key(&a.host_id, &a.worktree))?;
             match ws.active()? {
@@ -563,7 +807,7 @@ impl WorkspaceView {
                     path,
                     diff: Some(target),
                     ..
-                }) if !stats => Some((
+                }) if !covered => Some((
                     a.host_id.clone(),
                     a.worktree.clone(),
                     path.clone(),
@@ -620,7 +864,7 @@ impl WorkspaceView {
                     let h = host_id.clone();
                     store_entity.update(app, |s, cx| s.focus_pane(&h, pane, cx));
                 });
-                let panes: HashMap<PaneId, Entity<TerminalPane>> = self
+                let panes: HashMap<PaneId, PaneView> = self
                     .panes
                     .iter()
                     .map(|((_, p), v)| (*p, v.clone()))
@@ -672,7 +916,7 @@ impl WorkspaceView {
                 Some(v) => div()
                     .debug_selector(move || format!("server-log:{}", s.kind.label()))
                     .size_full()
-                    .child(v.clone())
+                    .child(v.element())
                     .into_any_element(),
                 None => div().into_any_element(),
             },
@@ -709,6 +953,20 @@ impl WorkspaceView {
             }
         }
     }
+}
+
+/// Opens a link in the browser.
+fn open_web(state: &AppState, url: String, cx: &mut App) {
+    let toaster = state.toaster.clone();
+    let open = state
+        .client
+        .call(move |_| async move { civet_client::open::open_web_url(&url).await });
+    cx.spawn(async move |cx| {
+        if let Err(err) = open.await {
+            cx.update(|cx| toaster.error(cx, "Could not open the link", &err));
+        }
+    })
+    .detach();
 }
 
 /// fileops.ts `openHostFile`: the host's file in this Mac's default app

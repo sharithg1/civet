@@ -997,6 +997,14 @@ pub struct PaneInfo {
     pub state: u64,
 }
 
+impl PaneInfo {
+    /// An agent chat: no terminal, its contents are read with
+    /// [`Request::ReadChat`]. A terminal always has a size.
+    pub fn is_chat(&self) -> bool {
+        self.size.cols == 0 && self.size.rows == 0
+    }
+}
+
 /// Signal used by [`Request::KillPane`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1519,6 +1527,84 @@ pub enum Request {
         /// (None: overwrite whatever is there).
         expected: Option<String>,
     },
+    /// Start (or resume) an agent chat → [`Response::PaneSpawned`]
+    /// ([`PaneInfo::is_chat`]). This and the requests after it need
+    /// [`crate::CHAT_MIN_DAEMON_VERSION`] (docs/CHAT.md).
+    StartChat(Box<crate::chat::StartChatRequest>),
+    /// What changed in a chat → [`Response::Chat`]. Answers at once when
+    /// something did, else at the first change or after `wait_ms`.
+    ReadChat {
+        /// Chat.
+        pane: PaneId,
+        /// [`crate::chat::ChatPage::epoch`] of the last answer (0 at first).
+        epoch: u64,
+        /// [`crate::chat::ChatPage::rev`] of the last answer (0: from the
+        /// start: the newest items).
+        since: u64,
+        /// Longest wait, at most [`crate::chat::MAX_CHAT_WAIT_MS`].
+        wait_ms: u32,
+    },
+    /// Older items of a chat → [`Response::Chat`].
+    ReadChatBefore {
+        /// Chat.
+        pane: PaneId,
+        /// Items before this one.
+        before: u64,
+    },
+    /// Send a message → [`Response::Ok`]. While the agent works it takes it
+    /// at its next step; without a process, one starts first.
+    SendChat {
+        /// Chat.
+        pane: PaneId,
+        /// Message.
+        input: crate::chat::ChatInput,
+    },
+    /// Stop the turn; the chat goes on → [`Response::Ok`].
+    InterruptChat {
+        /// Chat.
+        pane: PaneId,
+    },
+    /// Answer a [`crate::chat::ChatAsk`] → [`Response::Ok`]; `NotFound`
+    /// when it no longer waits (another client answered).
+    AnswerChat {
+        /// Chat.
+        pane: PaneId,
+        /// [`crate::chat::ChatAsk::id`].
+        ask: String,
+        /// Answer.
+        answer: crate::chat::ChatAnswer,
+    },
+    /// Change a setting → [`Response::Ok`].
+    SetChatOption {
+        /// Chat.
+        pane: PaneId,
+        /// Setting.
+        setting: crate::chat::ChatSetting,
+    },
+    /// End a chat's process and keep the chat → [`Response::Ok`].
+    StopChat {
+        /// Chat.
+        pane: PaneId,
+    },
+    /// Past conversations in a worktree, newest first →
+    /// [`Response::ChatSessions`].
+    ListChatSessions {
+        /// Worktree.
+        worktree: WorktreeId,
+        /// Environment of the agent's command, as
+        /// [`crate::chat::StartChatRequest::env`]: it can say where the
+        /// agent keeps them.
+        env: Vec<(String, String)>,
+    },
+    /// Hand a chat's session to the agent's own terminal UI →
+    /// [`Response::PaneSpawned`], the terminal. The chat waits until that
+    /// pane exits ([`crate::chat::ChatState::terminal`]).
+    OpenChatInTerminal {
+        /// Chat.
+        pane: PaneId,
+        /// Terminal size.
+        size: TermSize,
+    },
 }
 
 /// Successful responses. Append-only.
@@ -1623,6 +1709,10 @@ pub enum Response {
     Workspace(WorkspaceInfo),
     /// Reply to [`Request::SaveFile`].
     FileSaved(FileSaveResult),
+    /// Reply to [`Request::ReadChat`] and [`Request::ReadChatBefore`].
+    Chat(Box<crate::chat::ChatPage>),
+    /// Reply to [`Request::ListChatSessions`].
+    ChatSessions(Vec<crate::chat::ChatSession>),
 }
 
 /// Error category for a failed request.

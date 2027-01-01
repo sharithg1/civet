@@ -585,6 +585,7 @@ impl NewWorktreeDialog {
             base: (!base.is_empty()).then_some(base),
             steps,
             prompt: self.prompt.read(cx).value().to_string(),
+            files: Vec::new(),
             setup,
             auto_branch: self.branch_edit.is_none(),
             reuse: None,

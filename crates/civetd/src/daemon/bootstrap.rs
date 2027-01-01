@@ -324,7 +324,10 @@ async fn health_check(paths: &StatePaths, info: &BootstrapInfo) -> Result<usize,
         match rx.recv().await? {
             Some(ServerMessage::Response(r)) => match (r.id, r.result) {
                 (1, Ok(Response::Pong { .. })) => pong = true,
-                (2, Ok(Response::Panes(p))) => panes = Some(p.len()),
+                // A chat without a process loses nothing in a restart.
+                (2, Ok(Response::Panes(p))) => {
+                    panes = Some(p.iter().filter(|p| !p.is_chat() || p.state != 0).count());
+                }
                 (id, other) => {
                     connected.conn.close().await;
                     return Err(TransportError::ProtocolViolation(format!(

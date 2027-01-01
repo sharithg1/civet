@@ -8,14 +8,15 @@ use civet_client::error::CmdError;
 use civet_client::events::{HostTarget, RepoView, TransportChoice};
 use civet_proto::{
     CommandSpec, LaunchAgentRequest, PaneId, RepoId, SpawnPaneRequest, WorktreeId, WorktreeInfo,
-    WorktreeSetup,
+    WorktreeSetup, without_image_marks,
 };
 use gpui::{Context, Task};
 
+use super::chats::AgentStart;
 use super::{DEFAULT_SPAWN_SIZE, Store, gone, is_folder_repo, is_workspace_repo, ws_key, wt_key};
-use crate::logic::attachments::{Attachment, AttachmentSource};
+use crate::logic::attachments::{Attachment, AttachmentSource, prompt_with};
 use crate::logic::shell_words::{agent_of, parse_command};
-use crate::logic::threads::{ThreadKind, ask_args, thread_key};
+use crate::logic::threads::{ThreadKind, thread_key};
 use crate::logic::working_set::Section;
 use crate::logic::worktree_view::{ClearedLabel, worktree_branch};
 use crate::models::layout::ConfirmRequest;
@@ -50,8 +51,11 @@ pub struct CreateWorktree {
     pub branch: String,
     pub base: Option<String>,
     pub steps: Vec<CreateStep>,
-    /// The first task, given to the first agent step as its last argument.
+    /// The first task, for the first agent step: a chat's first message, or
+    /// the command's last argument.
     pub prompt: String,
+    /// Files on the host that go with it.
+    pub files: Vec<String>,
     /// Apply the project's worktree template first (copied files,
     /// `CIVET_PORT`, a Setup tab); the agents then start after the copies.
     pub setup: bool,
@@ -115,8 +119,9 @@ fn err(code: &str, msg: impl Into<String>) -> CmdError {
     CmdError::new(code, msg.into())
 }
 
+/// The start of a prompt, for a title.
 fn first_chars(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
+    without_image_marks(s).trim().chars().take(n).collect()
 }
 
 impl Store {
@@ -408,19 +413,20 @@ impl Store {
             );
             return Task::ready(());
         };
-        let req = SpawnPaneRequest {
-            worktree: Some(WorktreeId::from(worktree)),
+        let start = AgentStart {
+            mode: self.chat_mode(&parsed, cx),
+            worktree: WorktreeId::from(worktree),
             cwd: self.worktree(host_id, worktree).map(|w| w.path.clone()),
-            agent: agent_of(&parsed.command, Some(kind.as_str())),
-            command: Some(parsed.command),
-            env: parsed.env,
-            size: DEFAULT_SPAWN_SIZE,
+            agent: Some(kind),
+            command: parsed,
+            prompt: String::new(),
+            files: Vec::new(),
+            read_only: false,
             title: None,
         };
+        let chat = self.starts_chat(host_id, Some(kind), cx);
         let h = host_id.to_owned();
-        let call = self
-            .client
-            .call(move |m| async move { m.spawn_pane(&h, req).await });
+        let call = self.client.call(move |m| start.run(m, h, chat));
         let (host_id, worktree) = (host_id.to_owned(), worktree.to_owned());
         cx.spawn(async move |this, cx| {
             let result = call.await;
@@ -479,8 +485,9 @@ impl Store {
         })
     }
 
-    /// The new-thread composer's Ask: `kind`'s agent, read-only
-    /// (`logic::threads::ask_args`), asked `prompt` in `worktree` (a
+    /// The new-thread composer's Ask: `kind`'s agent, read-only (a chat's
+    /// `read_only`, or `logic::threads::ask_args`), asked `prompt` about
+    /// `files` in `worktree` (a
     /// project's main checkout or a workspace's root), listed as an Ask.
     /// Resolves to the pane once it runs; a failure is the caller's to show.
     pub fn start_ask(
@@ -489,34 +496,34 @@ impl Store {
         worktree: &str,
         kind: AgentKind,
         prompt: &str,
+        files: Vec<String>,
         cx: &mut Context<Self>,
     ) -> Task<Result<PaneId, CmdError>> {
         let prompt = prompt.trim().to_owned();
-        if prompt.is_empty() {
+        if prompt.is_empty() && files.is_empty() {
             return Task::ready(Err(err("invalid", "Type a question")));
         }
         let Some(wt) = self.worktree(host_id, worktree).cloned() else {
             return Task::ready(Err(err("notFound", "That checkout is gone")));
         };
         let line = self.prefs.read(cx).get().agent_command_for(kind).to_owned();
-        let Some(mut parsed) = parse_command(&line) else {
+        let Some(parsed) = parse_command(&line) else {
             return Task::ready(Err(err("invalid", "No agent command configured")));
         };
-        parsed.command.args = ask_args(&parsed.command.program, &parsed.command.args);
-        parsed.command.push_prompt(prompt.clone());
-        let req = SpawnPaneRequest {
-            worktree: Some(wt.id.clone()),
+        let start = AgentStart {
+            worktree: wt.id.clone(),
             cwd: Some(wt.path.clone()),
-            agent: agent_of(&parsed.command, Some(kind.as_str())),
-            command: Some(parsed.command),
-            env: parsed.env,
-            size: DEFAULT_SPAWN_SIZE,
-            title: Some(first_chars(&prompt, 80)),
+            agent: Some(kind),
+            command: parsed,
+            title: Some(first_chars(&prompt, 80)).filter(|t| !t.is_empty()),
+            prompt,
+            files,
+            read_only: true,
+            mode: None,
         };
+        let chat = self.starts_chat(host_id, Some(kind), cx);
         let h = host_id.to_owned();
-        let call = self
-            .client
-            .call(move |m| async move { m.spawn_pane(&h, req).await });
+        let call = self.client.call(move |m| start.run(m, h, chat));
         let (host_id, worktree) = (host_id.to_owned(), worktree.to_owned());
         cx.spawn(async move |this, cx| {
             let pane = call.await?;
@@ -635,21 +642,22 @@ impl Store {
             let spec = match agent {
                 None => None,
                 Some(_) => {
-                    let Some(mut spec) = parse_command(&cmd) else {
+                    let Some(spec) = parse_command(&cmd) else {
                         return Task::ready(Err(err(
                             "invalid",
                             format!("Step {}: enter a command", i + 1),
                         )));
                     };
-                    if Some(i) == first_agent && !prompt.is_empty() {
-                        spec.command.push_prompt(prompt.clone());
-                    }
                     Some(spec)
                 }
             };
             resolved.push(Step { agent, cmd, spec });
         }
         let steps = resolved;
+        // A chat starts in a worktree that exists: no `launch_agent`.
+        let first_is_chat =
+            first_agent.is_some_and(|i| self.starts_chat(&p.host_id, steps[i].agent, cx));
+        let task_text = prompt_with(&prompt, &p.files);
         let client = self.client.clone();
         let main = self
             .worktrees_of(&p.host_id)
@@ -677,11 +685,9 @@ impl Store {
             let mut branch = p.branch.trim().to_owned();
             let mut launched = false;
             let title_for = |name: &str| {
-                if prompt.is_empty() {
-                    name.to_owned()
-                } else {
-                    first_chars(&prompt, 80)
-                }
+                Some(first_chars(&prompt, 80))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| name.to_owned())
             };
 
             report(&this, cx, CreateStage::Workspace, StageState::Running);
@@ -713,7 +719,7 @@ impl Store {
                 let stem = branch.clone();
                 let mut n = 1;
                 loop {
-                    let result = if p.setup || first_agent.is_none() {
+                    let result = if p.setup || first_agent.is_none() || first_is_chat {
                         let (h, r, b, base) = (
                             host_id.clone(),
                             p.repo.clone(),
@@ -727,7 +733,10 @@ impl Store {
                             .await
                     } else {
                         let i = first_agent.unwrap_or_default();
-                        let spec = steps[i].spec.clone().unwrap_or_else(|| unreachable!());
+                        let mut spec = steps[i].spec.clone().unwrap_or_else(|| unreachable!());
+                        if !task_text.is_empty() {
+                            spec.command.push_prompt(task_text.clone());
+                        }
                         let req = LaunchAgentRequest {
                             repo: RepoId(p.repo.clone()),
                             branch: branch.clone(),
@@ -776,7 +785,7 @@ impl Store {
                                 CreateStage::Workspace,
                                 StageState::Failed(e.message.clone()),
                             );
-                            if !p.setup && first_agent.is_some() {
+                            if !p.setup && first_agent.is_some() && !first_is_chat {
                                 // The agent never started either.
                                 let i = first_agent.unwrap_or_default();
                                 report(
@@ -866,30 +875,51 @@ impl Store {
                 }
                 let title = (Some(i) == first_agent)
                     .then(|| {
-                        if prompt.is_empty() {
-                            (!branch.is_empty()).then(|| branch.clone())
-                        } else {
-                            Some(first_chars(&prompt, 80))
-                        }
+                        // One that is only images has no words.
+                        Some(first_chars(&prompt, 80))
+                            .filter(|t| !t.is_empty())
+                            .or_else(|| (!branch.is_empty()).then(|| branch.clone()))
                     })
                     .flatten();
-                let req = SpawnPaneRequest {
-                    worktree: Some(worktree.id.clone()),
-                    cwd: Some(worktree.path.clone()),
-                    command: st.spec.as_ref().map(|s| s.command.clone()),
-                    env: st.spec.as_ref().map(|s| s.env.clone()).unwrap_or_default(),
-                    size: DEFAULT_SPAWN_SIZE,
-                    title,
-                    agent: st
-                        .spec
-                        .as_ref()
-                        .and_then(|s| agent_of(&s.command, st.agent.map(AgentKind::as_str))),
-                };
                 let h = host_id.clone();
                 report(&this, cx, CreateStage::Step(i), StageState::Running);
-                let result = client
-                    .call(move |m| async move { m.spawn_pane(&h, req).await })
-                    .await;
+                let result = match st.spec.clone() {
+                    Some(command) => {
+                        let mine = Some(i) == first_agent;
+                        let (chat, mode) = this
+                            .update(cx, |s, cx| {
+                                let chat = s.starts_chat(&host_id, st.agent, cx);
+                                (chat, s.chat_mode(&command, cx))
+                            })
+                            .map_err(gone)?;
+                        let start = AgentStart {
+                            worktree: worktree.id.clone(),
+                            cwd: Some(worktree.path.clone()),
+                            agent: st.agent,
+                            command,
+                            prompt: if mine { prompt.clone() } else { String::new() },
+                            files: if mine { p.files.clone() } else { Vec::new() },
+                            read_only: false,
+                            title,
+                            mode,
+                        };
+                        client.call(move |m| start.run(m, h, chat)).await
+                    }
+                    None => {
+                        let req = SpawnPaneRequest {
+                            worktree: Some(worktree.id.clone()),
+                            cwd: Some(worktree.path.clone()),
+                            command: None,
+                            env: Vec::new(),
+                            size: DEFAULT_SPAWN_SIZE,
+                            title,
+                            agent: None,
+                        };
+                        client
+                            .call(move |m| async move { m.spawn_pane(&h, req).await })
+                            .await
+                    }
+                };
                 let result = match result {
                     Ok(pane) => {
                         let id = pane.id;

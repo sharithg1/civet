@@ -131,6 +131,8 @@ pub struct Layout {
     pub add_project_after_connect: bool,
     pub confirm: Option<ConfirmRequest>,
     pub remove_worktree: Option<WorktreeRef>,
+    /// "Resume a conversation" in this worktree.
+    pub resume_chat: Option<WorktreeRef>,
     /// A thread card's "Rename…": the threads view turns that thread's
     /// title into a field (and clears this).
     pub rename_thread: Option<String>,
@@ -164,6 +166,7 @@ impl Layout {
             add_project_after_connect: false,
             confirm: None,
             remove_worktree: None,
+            resume_chat: None,
             rename_thread: None,
         }
     }
@@ -317,6 +320,11 @@ impl Layout {
 
     pub fn set_remove_worktree(&mut self, req: Option<WorktreeRef>, cx: &mut Context<Self>) {
         self.remove_worktree = req;
+        cx.notify();
+    }
+
+    pub fn set_resume_chat(&mut self, req: Option<WorktreeRef>, cx: &mut Context<Self>) {
+        self.resume_chat = req;
         cx.notify();
     }
 

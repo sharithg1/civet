@@ -294,6 +294,10 @@ shell exiting (`exit`) never notifies. Native notifications are limited to
 one per (pane, status) per 10 s, so "needs input" right after "done" still
 shows.
 
+An agent chat ([CHAT.md](CHAT.md)) has no terminal and no hook file: its
+status comes from the agent's own protocol, and `Failed` (a crash, an error,
+signed out) exists only there.
+
 ## Security notes
 
 - Trust anchor: SSH. The fingerprint and session key travel only over SSH
@@ -319,7 +323,7 @@ shows.
 | Long sleep (> 6 h, < 24 h) | New connection + resume, ~2 RTT |
 | > 24 h away | Fresh session: Full repaint per pane; panes still running |
 | Client app restart | Fresh session; reattach panes with Full repaints; unsent input lost |
-| Daemon crash / host reboot | Panes lost; bootstrap starts a new daemon |
+| Daemon crash / host reboot | Panes lost, chats kept (an open turn is interrupted; the next message resumes the session); bootstrap starts a new daemon |
 | UDP blocked | SSH stdio tunnel, same features, more latency under loss |
 | Huge output burst | Coalesced to ≤ 1 update / 8 ms per pane; history replay capped, rest fetchable |
 | Daemon upgrade | New binary installed side by side (version-checked locally and on the remote). An older daemon with no panes is replaced at once; a compatible older daemon with live panes is kept and reattached, and the bootstrap line reports `upgrade_available` + `live_panes`: the desktop shows "civetd vN running · vM available · K live panes" (banner, host popover, one toast) with "Restart daemon (closes K panes)", which confirms and re-bootstraps with `replace` (`restart_daemon`). An incompatible daemon with live panes fails the connect with `daemonBusy`, which offers the same restart |

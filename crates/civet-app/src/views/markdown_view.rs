@@ -10,12 +10,13 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
-    StyleRefinement, Styled as _, WeakEntity, Window, canvas, div, px, relative, rems, svg,
+    StyleRefinement, Styled as _, Window, canvas, div, px, relative, rems, svg,
 };
 use gpui_base::text::{
     CodeBlock, MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView,
@@ -254,7 +255,7 @@ impl std::fmt::Debug for MarkdownView {
 }
 
 /// `main.css`'s `.markdown-body` on gpui-base's text view style.
-fn markdown_style(p: &Palette) -> TextViewStyle {
+pub(crate) fn markdown_style(p: &Palette) -> TextViewStyle {
     let border = p.border;
     let soft = p.soft;
     TextViewStyle::default()
@@ -341,7 +342,7 @@ fn markdown_style(p: &Palette) -> TextViewStyle {
 }
 
 /// Fenced code in the theme's colours (plain for an unknown info string).
-fn highlight_fence(
+pub(crate) fn highlight_fence(
     block: &CodeBlock,
     syntax: &kit::theme::Syntax,
 ) -> Vec<(Range<usize>, gpui::HighlightStyle)> {
@@ -359,10 +360,26 @@ struct ImagePlaceholder {
     file: Option<String>,
 }
 
-/// Turns non-`data:` images into [`ImagePlaceholder`]s.
-struct ImagePlaceholders {
+type OpenImage = Arc<dyn Fn(&str, &mut Window, &mut App) + Send + Sync>;
+
+/// Turns non-`data:` images into [`ImagePlaceholder`]s: nothing is fetched
+/// because a text names it.
+pub(crate) struct ImagePlaceholders {
+    /// What relative paths are relative to (a file of the worktree).
     path: String,
-    view: WeakEntity<MarkdownView>,
+    open: OpenImage,
+}
+
+impl ImagePlaceholders {
+    pub(crate) fn new(
+        path: impl Into<String>,
+        open: impl Fn(&str, &mut Window, &mut App) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            open: Arc::new(open),
+        }
+    }
 }
 
 impl MarkdownPlugin for ImagePlaceholders {
@@ -406,7 +423,7 @@ impl MarkdownPlugin for ImagePlaceholders {
         let p = cx.palette();
         let data = node.data::<ImagePlaceholder>().cloned();
         let (label, file) = data.map_or((String::new(), None), |d| (d.label, d.file));
-        let view = self.view.clone();
+        let open = self.open.clone();
         div()
             .id(SharedString::from(format!("md-image-{label}")))
             .flex()
@@ -433,10 +450,7 @@ impl MarkdownPlugin for ImagePlaceholders {
                     .child(label),
             )
             .when_some(file, move |s, file| {
-                s.on_click(move |_, window, cx| {
-                    view.update(cx, |v, cx| v.open_image(&file, window, cx))
-                        .ok();
-                })
+                s.on_click(move |_, window, cx| open(&file, window, cx))
             })
     }
 }
@@ -447,10 +461,12 @@ impl Render for MarkdownView {
         let width = self.width.get();
         let pad_x = px(PAD_X).max((width - px(MAX_WIDTH)) / 2. + px(PAD_X));
         let view = cx.entity().downgrade();
-        let images = ImagePlaceholders {
-            path: self.path.clone(),
-            view: view.clone(),
-        };
+        let images = ImagePlaceholders::new(self.path.clone(), {
+            let view = view.clone();
+            move |file, window, cx| {
+                view.update(cx, |v, cx| v.open_image(file, window, cx)).ok();
+            }
+        });
         let measured = self.width.clone();
         let entity = cx.entity().downgrade();
         div()

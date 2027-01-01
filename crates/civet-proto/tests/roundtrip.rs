@@ -1686,3 +1686,257 @@ fn read_host_file_is_appended() {
     assert_eq!(v["hostFileChunk"]["path"], "/a");
     assert_eq!(v["hostFileChunk"]["size"], 1);
 }
+
+#[test]
+fn chat_messages() {
+    let pane = PaneId(9);
+    let input = ChatInput {
+        text: "/review it".into(),
+        files: vec!["/tmp/shot.png".into()],
+    };
+    let clip = |t: &str| ChatText {
+        text: t.into(),
+        clipped: 3,
+    };
+    for r in [
+        Request::StartChat(Box::new(StartChatRequest {
+            worktree: Some(WorktreeId::from("/w")),
+            cwd: None,
+            command: CommandSpec {
+                program: "claude".into(),
+                args: vec!["--model".into(), "haiku".into()],
+            },
+            env: vec![("A".into(), "1".into())],
+            agent: "claude".into(),
+            title: None,
+            input: Some(input.clone()),
+            read_only: true,
+            resume: Some("s-1".into()),
+        })),
+        Request::ReadChat {
+            pane,
+            epoch: 5,
+            since: 7,
+            wait_ms: 100,
+        },
+        Request::ReadChatBefore { pane, before: 3 },
+        Request::SendChat {
+            pane,
+            input: input.clone(),
+        },
+        Request::InterruptChat { pane },
+        Request::AnswerChat {
+            pane,
+            ask: "a".into(),
+            answer: ChatAnswer::Allow {
+                always: true,
+                mode: Some("acceptEdits".into()),
+            },
+        },
+        Request::AnswerChat {
+            pane,
+            ask: "a".into(),
+            answer: ChatAnswer::Deny {
+                message: "no".into(),
+            },
+        },
+        Request::AnswerChat {
+            pane,
+            ask: "a".into(),
+            answer: ChatAnswer::Answers(vec![vec!["Red".into()], vec![]]),
+        },
+        Request::SetChatOption {
+            pane,
+            setting: ChatSetting::Model("haiku".into()),
+        },
+        Request::SetChatOption {
+            pane,
+            setting: ChatSetting::Mode("plan".into()),
+        },
+        Request::StopChat { pane },
+        Request::ListChatSessions {
+            worktree: WorktreeId::from("/w"),
+            env: vec![("CLAUDE_CONFIG_DIR".into(), "/c".into())],
+        },
+        Request::OpenChatInTerminal {
+            pane,
+            size: TermSize::default(),
+        },
+    ] {
+        rt(&r);
+    }
+
+    let question = ChatQuestion {
+        question: "Which?".into(),
+        header: "Colour".into(),
+        multi: false,
+        options: vec![ChatOption {
+            value: "Red".into(),
+            label: "Red".into(),
+            description: String::new(),
+        }],
+    };
+    let details = [
+        ChatToolDetail::Command {
+            command: "ls".into(),
+            description: None,
+            background: true,
+        },
+        ChatToolDetail::Read {
+            path: "/a".into(),
+            offset: Some(1),
+            limit: None,
+        },
+        ChatToolDetail::Search {
+            query: "x".into(),
+            path: None,
+        },
+        ChatToolDetail::Edit {
+            path: "/a".into(),
+            edits: vec![ChatEdit {
+                old: clip("a"),
+                new: clip("b"),
+                all: false,
+                line: Some(4),
+            }],
+        },
+        ChatToolDetail::Write {
+            path: "/a".into(),
+            content: clip("a"),
+        },
+        ChatToolDetail::Web {
+            target: "https://x.dev".into(),
+        },
+        ChatToolDetail::Todos(vec![ChatTodo {
+            text: "a".into(),
+            state: ChatTodoState::Active,
+        }]),
+        ChatToolDetail::Agent {
+            description: "look".into(),
+            kind: Some("Explore".into()),
+            prompt: clip("p"),
+        },
+        ChatToolDetail::Question(vec![question.clone()]),
+        ChatToolDetail::Plan { plan: "# P".into() },
+        ChatToolDetail::Other {
+            server: Some("x".into()),
+            label: "y".into(),
+            input: clip("{}"),
+        },
+    ];
+    let mut bodies = vec![
+        ChatBody::User {
+            input,
+            state: ChatDelivery::Waiting,
+        },
+        ChatBody::Text {
+            text: "hi".into(),
+            streaming: true,
+        },
+        ChatBody::Thinking {
+            text: String::new(),
+            streaming: false,
+            duration_ms: Some(4),
+        },
+        ChatBody::Notice(ChatNotice {
+            kind: ChatNoticeKind::SignedOut,
+            text: "x".into(),
+        }),
+        ChatBody::TurnEnd {
+            outcome: ChatOutcome::Interrupted,
+            duration_ms: 5,
+        },
+    ];
+    bodies.extend(details.iter().cloned().map(|detail| {
+        ChatBody::Tool(ChatTool {
+            call: "t1".into(),
+            name: "Bash".into(),
+            detail,
+            state: ChatToolState::Asking,
+            output: Some(clip("out")),
+            duration_ms: None,
+        })
+    }));
+    let mut changes: Vec<ChatChange> = bodies
+        .into_iter()
+        .zip(1..)
+        .map(|(body, id)| {
+            ChatChange::Item(ChatItem {
+                id,
+                parent: (id % 2 == 0).then(|| "t0".into()),
+                at_ms: 1,
+                body,
+            })
+        })
+        .collect();
+    changes.push(ChatChange::Append {
+        id: 2,
+        at: 2,
+        text: "é".into(),
+    });
+    changes.push(ChatChange::Removed { id: 1 });
+    let ask = |kind| ChatAsk {
+        id: "a".into(),
+        call: Some("t1".into()),
+        kind,
+    };
+    rt(&Response::Chat(Box::new(ChatPage {
+        epoch: 1,
+        rev: 2,
+        reset: true,
+        more_before: false,
+        changes,
+        state: Some(ChatState {
+            process: ChatProcess::Ready,
+            pending: vec![
+                ask(ChatAskKind::Approval {
+                    tool: "Bash".into(),
+                    detail: details[0].clone(),
+                    reason: None,
+                    always: Some("edits".into()),
+                }),
+                ask(ChatAskKind::Question(vec![question])),
+                ask(ChatAskKind::Plan { plan: "p".into() }),
+            ],
+            context: Some(ChatContext { used: 1, max: 2 }),
+            limits: vec![ChatLimit {
+                label: "5 hours".into(),
+                used_percent: 8,
+                resets_at_ms: None,
+                reached: false,
+            }],
+            background: vec![ChatTask {
+                id: "b".into(),
+                title: "sleep".into(),
+                started_ms: 1,
+            }],
+            terminal: Some(PaneId(3)),
+            ..Default::default()
+        }),
+        catalog: Some(ChatCatalog {
+            commands: vec![ChatCommand {
+                name: "compact".into(),
+                description: String::new(),
+                hint: String::new(),
+            }],
+            ..Default::default()
+        }),
+    })));
+    rt(&Response::ChatSessions(vec![ChatSession {
+        id: "s".into(),
+        title: "t".into(),
+        updated_ms: 1,
+        pane: None,
+    }]));
+
+    let chat = PaneInfo {
+        size: TermSize {
+            cols: 0,
+            rows: 0,
+            pixel_width: 0,
+            pixel_height: 0,
+        },
+        ..pane_info()
+    };
+    assert!(chat.is_chat() && !pane_info().is_chat());
+}

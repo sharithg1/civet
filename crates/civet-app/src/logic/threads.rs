@@ -78,7 +78,7 @@ pub fn is_thread(
 pub enum ThreadStatus {
     /// Blocked on the user (a permission prompt, a question).
     NeedsInput,
-    /// Exited with a non-zero code.
+    /// Exited with a non-zero code, or a chat that failed.
     Failed,
     /// Running now.
     Working,
@@ -113,6 +113,7 @@ impl ThreadStatus {
         match status {
             AgentStatus::NeedsInput => Self::NeedsInput,
             AgentStatus::Running => Self::Working,
+            AgentStatus::Failed => Self::Failed,
             AgentStatus::Done if unread == Some(AgentStatus::Done) => Self::Finished,
             _ => Self::Idle,
         }

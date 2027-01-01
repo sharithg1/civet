@@ -235,6 +235,14 @@ pub struct PrefValues {
     /// Threads the user renamed: their names, by thread key.
     #[serde(default)]
     pub thread_titles: BTreeMap<String, String>,
+    /// What is typed but not sent in a chat, by thread key.
+    #[serde(default)]
+    pub chat_drafts: BTreeMap<String, String>,
+    /// The permission mode last picked in a chat, which new ones start in
+    /// ([`PrefValues::pick_chat_mode`]); None: what the agent's command and
+    /// settings say.
+    #[serde(default)]
+    pub chat_mode: Option<String>,
     /// What Run starts for a project's threads, by `wtKey(host, repo)`
     /// (`models::servers`).
     #[serde(default)]
@@ -309,6 +317,8 @@ impl Default for PrefValues {
             pinned_threads: Vec::new(),
             archived_threads: BTreeMap::new(),
             thread_titles: BTreeMap::new(),
+            chat_drafts: BTreeMap::new(),
+            chat_mode: None,
             servers: BTreeMap::new(),
             live_servers: None,
             server_leftovers: Vec::new(),
@@ -352,6 +362,17 @@ impl PrefValues {
         match kind {
             AgentKind::Claude => &self.agent_command,
             AgentKind::Codex => &self.codex_command,
+        }
+    }
+
+    /// Keeps a permission mode picked in a chat for the next ones. Planning
+    /// is for the task at hand, so it changes nothing; bypassing is only ever
+    /// the command's to grant, so it goes back to what the command says.
+    pub fn pick_chat_mode(&mut self, mode: &str) {
+        match mode {
+            "plan" => {}
+            "bypassPermissions" => self.chat_mode = None,
+            _ => self.chat_mode = Some(mode.to_owned()),
         }
     }
 
@@ -412,17 +433,20 @@ impl PrefValues {
             + self.thread_activity.len()
             + self.pinned_threads.len()
             + self.archived_threads.len()
-            + self.thread_titles.len();
+            + self.thread_titles.len()
+            + self.chat_drafts.len();
         self.thread_kinds.retain(|k, _| !stale(k));
         self.thread_activity.retain(|k, _| !stale(k));
         self.pinned_threads.retain(|k| !stale(k));
         self.archived_threads.retain(|k, _| !stale(k));
         self.thread_titles.retain(|k, _| !stale(k));
+        self.chat_drafts.retain(|k, _| !stale(k));
         let after = self.thread_kinds.len()
             + self.thread_activity.len()
             + self.pinned_threads.len()
             + self.archived_threads.len()
-            + self.thread_titles.len();
+            + self.thread_titles.len()
+            + self.chat_drafts.len();
         after != before
     }
 
@@ -440,6 +464,7 @@ impl PrefValues {
             pinned_threads: self.pinned_threads.clone(),
             archived_threads: self.archived_threads.clone(),
             thread_titles: self.thread_titles.clone(),
+            chat_drafts: self.chat_drafts.clone(),
             servers: self.servers.clone(),
             live_servers: self.live_servers.clone(),
             server_leftovers: self.server_leftovers.clone(),
@@ -657,6 +682,19 @@ mod tests {
         );
         // Reset to defaults resets the theme too.
         assert_eq!(p.reset().theme, kit::theme::DEFAULT_THEME);
+    }
+
+    #[test]
+    fn keeps_the_permission_mode_picked_in_a_chat() {
+        let mut p = PrefValues::default();
+        assert_eq!(p.chat_mode, None);
+        p.pick_chat_mode("auto");
+        p.pick_chat_mode("plan");
+        assert_eq!(p.chat_mode.as_deref(), Some("auto"));
+        assert_eq!(PrefValues::from_json(&p.to_json()), p);
+        assert_eq!(p.reset().chat_mode, None);
+        p.pick_chat_mode("bypassPermissions");
+        assert_eq!(p.chat_mode, None);
     }
 
     #[test]

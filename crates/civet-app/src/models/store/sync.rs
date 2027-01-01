@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use civet_proto::{PaneId, PullRequestInfo, RepoId, WorktreeInfo};
+use civet_proto::{AgentStatus, PaneId, PullRequestInfo, RepoId, WorktreeInfo};
 use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui::{Context, Task};
@@ -379,11 +379,21 @@ impl Store {
             .iter()
             .filter(|(k, _)| on_host(k, host_id))
             .flat_map(|(_, ws)| ws.tabs.iter().flat_map(|t| t.panes()))
-            .filter(|p| !map.contains_key(p))
+            .filter(|p| match (map.get(p), prev.get(p)) {
+                (None, _) => true,
+                // Another pane took the id of a chat that is gone.
+                (Some(new), Some(old)) => old.is_chat() && new.created_at_ms != old.created_at_ms,
+                (Some(_), None) => false,
+            })
             .collect();
+        // Before the removals: they forget the prefs of panes not listed.
         self.panes.insert(host_id.to_owned(), map);
         for pane in stale {
+            let reused = self.pane(host_id, pane).cloned();
             self.remove_pane_everywhere(host_id, pane, cx);
+            if let (Some(p), Some(m)) = (reused, self.panes.get_mut(host_id)) {
+                m.insert(pane, p);
+            }
         }
         let gone: Vec<PaneId> = self
             .workspaces
@@ -397,34 +407,44 @@ impl Store {
         cx.notify();
     }
 
-    /// `dropHostPanes`: the host's daemon restarted, none of its panes
+    /// `dropHostPanes`: the host's daemon restarted, none of its terminals
     /// exist any more. Drops them and their tab leaves now (file tabs stay).
+    /// Chats come back with their id and start time, so they stay, with
+    /// their tabs and prefs, until the new list says otherwise.
     /// Why: a new daemon numbers its panes from 1 again, so a leftover leaf
     /// would claim the next new pane with the same id.
     pub(super) fn drop_host_panes(&mut self, host_id: &str, cx: &mut Context<Self>) {
-        let mut stale: HashSet<PaneId> = self
-            .panes
-            .get(host_id)
-            .map(|m| m.keys().copied().collect())
-            .unwrap_or_default();
+        let mut chats = self.panes.remove(host_id).unwrap_or_default();
+        let mut stale: HashSet<PaneId> = chats.keys().copied().collect();
+        chats.retain(|_, p| p.is_chat());
+        stale.retain(|p| !chats.contains_key(p));
+        self.panes.insert(host_id.to_owned(), chats.clone());
         for (key, ws) in &self.workspaces {
             if on_host(key, host_id) {
-                stale.extend(ws.tabs.iter().flat_map(|t| t.panes()));
+                let tabs = ws.tabs.iter().flat_map(|t| t.panes());
+                stale.extend(tabs.filter(|p| !chats.contains_key(p)));
             }
         }
         for pane in stale {
             self.remove_pane_everywhere(host_id, pane, cx);
         }
         self.sync.setup_panes.retain(|k, _| !on_host(k, host_id));
-        self.panes.insert(host_id.to_owned(), BTreeMap::new());
         self.prune_thread_prefs(host_id, cx);
         cx.notify();
     }
 
-    /// `livePaneCount`: as the UI knows them, else the bootstrap's count.
+    /// `livePaneCount`: the panes a daemon restart would end, as the UI
+    /// knows them, else the bootstrap's count.
     pub fn live_pane_count(&self, host_id: &str) -> usize {
         match self.panes.get(host_id) {
-            Some(m) => m.len(),
+            // A chat at rest loses nothing in a restart.
+            Some(m) => m
+                .values()
+                .filter(|p| {
+                    !p.is_chat()
+                        || matches!(p.status, AgentStatus::Running | AgentStatus::NeedsInput)
+                })
+                .count(),
             None => self
                 .hosts
                 .get(host_id)

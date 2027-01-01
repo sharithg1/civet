@@ -299,11 +299,12 @@ impl Store {
             e.title.clone()
         };
         let body = e.message.clone().unwrap_or_else(|| {
-            if e.status == AgentStatus::Done {
-                "Agent finished".into()
-            } else {
-                "Agent needs input".into()
+            match e.status {
+                AgentStatus::Done => "Agent finished",
+                AgentStatus::Failed => "Agent failed",
+                _ => "Agent needs input",
             }
+            .into()
         });
         self.toaster.push_with(
             cx,

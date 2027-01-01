@@ -588,6 +588,18 @@ pub fn diff_target(side: ChangeSide, change: &GitFileChange) -> DiffTarget {
     }
 }
 
+/// Where the diff of `path` is: what isn't staged before what is.
+pub fn find_diff(status: &GitStatusInfo, path: &str) -> Option<DiffTarget> {
+    [
+        ChangeSide::Conflicted,
+        ChangeSide::Unstaged,
+        ChangeSide::Untracked,
+        ChangeSide::Staged,
+    ]
+    .into_iter()
+    .find_map(|side| Some(diff_target(side, find_change(Some(status), side, path)?)))
+}
+
 /// `+a −d` totals over every group (the list header's counts).
 pub fn total_counts(status: Option<&GitStatusInfo>) -> (u64, u64) {
     let Some(s) = status else { return (0, 0) };

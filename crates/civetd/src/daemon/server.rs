@@ -16,7 +16,7 @@ use civet_proto::{
 };
 use civet_session::{InputOutcome, PaneOutput, SessionManager, Subscription};
 use civet_transport::{ServerConnection, ServerIncoming, ServerSender, close_code};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
 /// How long a disconnected client's resume state (subscriptions, retained
@@ -107,6 +107,11 @@ struct ConnCtx {
     client: ClientId,
     conn_id: u64,
     sender: ServerSender,
+    /// The client knows chats ([`civet_proto::CHAT_MIN_CLIENT_VERSION`]).
+    chats_ok: bool,
+    /// Messages and other commands for chats: they take effect in the order
+    /// the client sent them ([`Server::chat_commands`]).
+    chat_commands: mpsc::UnboundedSender<ControlRequest>,
 }
 
 impl Server {
@@ -275,6 +280,10 @@ impl Server {
             civet_proto::PROMPT_QUEUE_EVENT_MIN_CLIENT_VERSION,
             &hello.client_version,
         );
+        let chats_ok = !super::bootstrap::version_newer(
+            civet_proto::CHAT_MIN_CLIENT_VERSION,
+            &hello.client_version,
+        );
         let event_task = tokio::spawn(forward_events(
             events,
             sender.clone(),
@@ -283,6 +292,7 @@ impl Server {
             EventFilter {
                 clipboard_ok,
                 prompts_ok,
+                chats_ok,
             },
         ))
         .abort_handle();
@@ -327,11 +337,15 @@ impl Server {
             }
         }
 
+        let (chat_commands, commands) = mpsc::unbounded_channel();
         let ctx = ConnCtx {
             client,
             conn_id,
             sender: sender.clone(),
+            chats_ok,
+            chat_commands,
         };
+        tokio::spawn(self.clone().chat_commands(ctx.clone(), commands));
         loop {
             match receiver.recv().await {
                 Ok(Some(ServerIncoming::Message(msg))) => match msg {
@@ -514,7 +528,7 @@ impl Server {
                 server_time_ms: now_ms(),
             }),
             Request::GetDaemonInfo => Ok(Response::DaemonInfo(self.daemon_info())),
-            Request::ListPanes => Ok(Response::Panes(sessions.list_panes())),
+            Request::ListPanes => Ok(Response::Panes(panes_for(sessions, ctx.chats_ok))),
             Request::SubscribePane { pane, known_state } => self
                 .subscribe(ctx, pane, known_state)
                 .map(Response::Subscribed),
@@ -558,20 +572,89 @@ impl Server {
                 .cancel_queued_prompt(id)
                 .map(|()| Response::Ok)
                 .map_err(RpcError::from),
-            Request::ListQueuedPrompts => Ok(Response::QueuedPrompts(sessions.queued_prompts())),
+            Request::ListQueuedPrompts => {
+                let mut prompts = sessions.queued_prompts();
+                prompts.retain(|p| ctx.chats_ok || !sessions.is_chat(p.pane));
+                Ok(Response::QueuedPrompts(prompts))
+            }
+            request @ (Request::SendChat { .. }
+            | Request::InterruptChat { .. }
+            | Request::AnswerChat { .. }
+            | Request::SetChatOption { .. }
+            | Request::StopChat { .. }) => {
+                let _ = ctx.chat_commands.send(ControlRequest { id, request });
+                return;
+            }
+            // Waits for news; for nobody once the connection is gone.
+            Request::ReadChat {
+                pane,
+                epoch,
+                since,
+                wait_ms,
+            } => {
+                let this = self.clone();
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        page = this.sessions.read_chat(pane, epoch, since, wait_ms) => {
+                            let page = page
+                                .map(|p| Response::Chat(Box::new(p)))
+                                .map_err(RpcError::from);
+                            this.reply(&ctx, id, page).await;
+                        }
+                        _ = ctx.sender.closed() => {}
+                    }
+                });
+                return;
+            }
             // Slow ones (git, fork/exec) run in their own task so input and
             // acks are never stuck behind them.
             slow => {
                 let this = self.clone();
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    let result = this.slow_request(slow).await;
+                    let mut result = this.slow_request(slow).await;
+                    if let Ok(r) = &mut result
+                        && !ctx.chats_ok
+                    {
+                        without_failed(r);
+                    }
                     this.reply(&ctx, id, result).await;
                 });
                 return;
             }
         };
         self.reply(ctx, id, result).await;
+    }
+
+    /// Carry out a connection's chat commands one after the other, until it
+    /// is gone (what it sent before that still counts).
+    async fn chat_commands(
+        self: Arc<Self>,
+        ctx: ConnCtx,
+        mut commands: mpsc::UnboundedReceiver<ControlRequest>,
+    ) {
+        loop {
+            let next = tokio::select! {
+                biased;
+                c = commands.recv() => c,
+                _ = ctx.sender.closed() => commands.try_recv().ok(),
+            };
+            let Some(ControlRequest { id, request }) = next else {
+                return;
+            };
+            let s = &self.sessions;
+            let done = match request {
+                Request::SendChat { pane, input } => s.send_chat(pane, input).await,
+                Request::InterruptChat { pane } => s.interrupt_chat(pane),
+                Request::AnswerChat { pane, ask, answer } => s.answer_chat(pane, &ask, &answer),
+                Request::SetChatOption { pane, setting } => s.set_chat_option(pane, setting),
+                Request::StopChat { pane } => s.stop_chat(pane),
+                _ => Ok(()),
+            };
+            let result = done.map(|()| Response::Ok).map_err(RpcError::from);
+            self.reply(&ctx, id, result).await;
+        }
     }
 
     async fn slow_request(&self, request: Request) -> Result<Response, RpcError> {
@@ -760,6 +843,18 @@ impl Server {
                     .await
                     .map(|(worktree, pane)| Response::AgentLaunched { worktree, pane })
             }
+            Request::StartChat(req) => s.start_chat(*req).await.map(Response::PaneSpawned),
+            Request::ReadChatBefore { pane, before } => s
+                .read_chat_before(pane, before)
+                .map(|p| Response::Chat(Box::new(p))),
+            Request::ListChatSessions { worktree, env } => s
+                .list_chat_sessions(&worktree, &env)
+                .await
+                .map(Response::ChatSessions),
+            Request::OpenChatInTerminal { pane, size } => s
+                .open_chat_in_terminal(pane, clamp_size(size))
+                .await
+                .map(Response::PaneSpawned),
             other => {
                 return Err(RpcError::new(
                     ErrorCode::Internal,
@@ -926,12 +1021,34 @@ struct EventFilter {
     clipboard_ok: bool,
     /// [`Event::PromptQueue`].
     prompts_ok: bool,
+    /// Anything about a chat.
+    chats_ok: bool,
+}
+
+/// [`civet_proto::AgentStatus::Failed`], which chats' turns can end in, as a
+/// status that clients which don't know chats can decode.
+fn without_failed(response: &mut Response) {
+    if let Response::AgentActivity(a) = response {
+        for t in &mut a.turns {
+            if t.status == civet_proto::AgentStatus::Failed {
+                t.status = civet_proto::AgentStatus::Unknown;
+            }
+        }
+    }
+}
+
+/// The panes a client is told about: no chats unless it knows them.
+fn panes_for(sessions: &SessionManager, chats_ok: bool) -> Vec<civet_proto::PaneInfo> {
+    let mut panes = sessions.list_panes();
+    panes.retain(|p| chats_ok || !p.is_chat());
+    panes
 }
 
 /// Push daemon events to one connection. Everything goes to every client
 /// except [`Event::Clipboard`] (OSC 52), which only goes to clients that
-/// can decode it and are subscribed to that pane, and
-/// [`Event::PromptQueue`], which only goes to clients that can decode it.
+/// can decode it and are subscribed to that pane,
+/// [`Event::PromptQueue`], which only goes to clients that can decode it,
+/// and events about chats, which only go to clients that know them.
 ///
 /// If this connection falls behind the daemon's event broadcast (lagged
 /// receiver), the missed events are replaced by a resync: `PaneClosed` for
@@ -949,7 +1066,10 @@ async fn forward_events(
     // Panes this client knows about (to tell it which ones vanished while
     // it lagged).
     let mut known: std::collections::HashSet<PaneId> = match server.upgrade() {
-        Some(s) => s.sessions.list_panes().iter().map(|p| p.id).collect(),
+        Some(s) => panes_for(&s.sessions, filter.chats_ok)
+            .iter()
+            .map(|p| p.id)
+            .collect(),
         None => return,
     };
     loop {
@@ -965,6 +1085,12 @@ async fn forward_events(
                     }
                 }
                 if matches!(ev, Event::PromptQueue { .. }) && !filter.prompts_ok {
+                    continue;
+                }
+                if !filter.chats_ok
+                    && let Some(pane) = ev.pane()
+                    && server.upgrade().is_none_or(|s| s.sessions.is_chat(pane))
+                {
                     continue;
                 }
                 match &ev {
@@ -983,7 +1109,7 @@ async fn forward_events(
                     return;
                 };
                 tracing::warn!(client = %client.to_hex(), lost = n, "client lagging behind daemon events; resyncing");
-                resync_events(&server, &mut known, filter.prompts_ok)
+                resync_events(&server, &mut known, filter)
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
@@ -1004,9 +1130,9 @@ async fn forward_events(
 fn resync_events(
     server: &Server,
     known: &mut std::collections::HashSet<PaneId>,
-    prompts_ok: bool,
+    filter: EventFilter,
 ) -> Vec<Event> {
-    let panes = server.sessions.list_panes();
+    let panes = panes_for(&server.sessions, filter.chats_ok);
     let live: std::collections::HashSet<PaneId> = panes.iter().map(|p| p.id).collect();
     let mut gone: Vec<PaneId> = known.difference(&live).copied().collect();
     gone.sort();
@@ -1015,7 +1141,7 @@ fn resync_events(
         .map(|pane| Event::PaneClosed { pane })
         .collect();
     out.extend(panes.into_iter().map(Event::PaneCreated));
-    if prompts_ok {
+    if filter.prompts_ok {
         let mut live: Vec<PaneId> = live.iter().copied().collect();
         live.sort();
         out.extend(live.into_iter().map(|pane| Event::PromptQueue {
